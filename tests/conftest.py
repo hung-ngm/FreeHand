@@ -21,6 +21,15 @@ def pytest_addoption(parser):
                      help="Run all tests, non-browser tests, or real-browser tests")
     parser.addoption("--shard", type=shard, help="Run one deterministic shard, e.g. 1/3")
     parser.addoption("--require-browser", action="store_true", help="Fail instead of skipping missing browser tests")
+    parser.addoption("--impl", choices=("python", "binary", "compare"), default="python",
+                     help="Run conformance scenarios on the Python runtime, the compiled runtime, or both and compare")
+    parser.addoption("--update-expected", action="store_true",
+                     help="Rewrite each conformance scenario's expected output from the Python runtime")
+
+
+def pytest_configure(config):
+    if config.getoption("--update-expected") and config.getoption("--impl") != "python":
+        raise pytest.UsageError("--update-expected records the Python runtime; use it with --impl=python")
 
 
 @pytest.hookimpl(tryfirst=True)
