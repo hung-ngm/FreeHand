@@ -1,0 +1,180 @@
+import { expect, it } from "@effect/vitest"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
+import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
+import * as runtime from "../src/freehand/runtime/agent.ts"
+import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
+import { FakeChat } from "./fake_providers.ts"
+import {
+  agent_layer,
+  alive,
+  fetch_client,
+  group_alive,
+  interrupt_fixture,
+  make_session,
+  meta,
+  saved,
+  serve,
+  transcript,
+  until
+} from "./fakes.ts"
+
+const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => mkdtempSync(join(tmpdir(), "freehand-interactive-"))),
+    use,
+    (tmp_path) => Effect.sync(() => rmSync(tmp_path, { recursive: true, force: true }))
+  )
+
+const chat_session = (tmp_path: string, url: string, cfg: Dict = {}) =>
+  make_session(tmp_path, url, { provider: "openai-chat", ...cfg })
+
+const started = (h: string) => Effect.tap(runtime.Agent.make(h), (agent) => agent.start())
+
+const interrupted_only = <A, E>(exit: Exit.Exit<A, E>) => Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+
+const said_by_the_person = (h: string) =>
+  transcript(h).filter((i) => i.role === "user" && !String(i.content).startsWith("[harness]")).map((i) => i.content)
+
+it.effect("test_a_reply_without_tools_ends_the_turn_and_the_next_message_continues", () =>
+  temporary((tmp_path) => {
+    const srv = new FakeChat([
+      { content: "Hi! What should I do?" },
+      { tool_calls: [["bash", { command: "echo hello > hello.txt" }]] },
+      { content: "Created hello.txt." }
+    ])
+    const h = chat_session(tmp_path, srv.url, { max_turns: null })
+    return Effect.gen(function*() {
+      const agent = yield* started(h)
+      expect(yield* agent.submit("hello")).toEqual(["replied", "Hi! What should I do?"])
+      expect(yield* agent.submit("create hello.txt")).toEqual(["replied", "Created hello.txt."])
+      expect(readFileSync(join(tmp_path, "work", "hello.txt"), "utf8")).toBe("hello\n")
+      expect(said_by_the_person(h)).toEqual(["hello", "create hello.txt"])
+      const sent = srv.requests[1]!.messages as Array<Dict>
+      expect(sent.some((m) => String(m.content).includes("no tool was called"))).toBe(false)
+      expect(meta(h).status).toBe("idle")
+    }).pipe(Effect.provide(agent_layer(h, srv.client)))
+  }))
+
+it.effect("test_finish_is_not_a_tool_and_a_reply_ends_the_turn", () =>
+  temporary((tmp_path) => {
+    const srv = new FakeChat([{ tool_calls: [["finish", { summary: "all done" }]] }, { content: "all done" }])
+    const h = chat_session(tmp_path, srv.url)
+    return Effect.gen(function*() {
+      const agent = yield* started(h)
+      expect(yield* agent.submit("go")).toEqual(["replied", "all done"])
+      const tools = srv.requests[0]!.tools as Array<Dict>
+      expect(tools.map((t) => (t.function as Dict).name)).toEqual(["bash"])
+      expect(transcript(h).filter((i) => i.role === "tool").map((i) => i.content)).toEqual(["unknown tool finish"])
+    }).pipe(Effect.provide(agent_layer(h, srv.client)))
+  }))
+
+it.effect("test_an_interrupt_closes_open_tool_calls_and_tells_the_model", () =>
+  temporary((tmp_path) => {
+    const srv = new FakeChat([
+      { tool_calls: [["bash", { command: "echo one" }], ["bash", { command: "echo two" }]] },
+      { content: "ok" }
+    ])
+    const h = chat_session(tmp_path, srv.url)
+    return Effect.gen(function*() {
+      const agent = yield* started(h)
+      let turn: Fiber.Fiber<unknown> | undefined
+      agent.observer = (kind, data) => {
+        if (kind === "tool_start" && (data.args as Dict).command === "echo two") turn?.interruptUnsafe()
+      }
+      turn = yield* Effect.forkChild(agent.submit("run two commands"))
+      expect(interrupted_only(yield* Fiber.await(turn))).toBe(true)
+      expect(saved(h, tmp_path)).toEqual(interrupt_fixture("tool_start"))
+      expect(meta(h).status).toBe("idle")
+      agent.observer = null
+      expect(yield* agent.submit("never mind")).toEqual(["replied", "ok"])
+      const sent = srv.requests[1]!.messages as Array<Dict>
+      const calls = sent.flatMap((m) => (m.tool_calls as Array<Dict> | undefined) ?? []).map((c) => c.id)
+      const outputs = Object.fromEntries(sent.filter((m) => m.role === "tool").map((m) => [m.tool_call_id, m.content]))
+      expect(calls).toEqual(Object.keys(outputs))
+      expect(outputs.call_0_1).toContain("interrupted by the user")
+      expect(sent.some((m) => m.role === "user" && String(m.content).includes("interrupted your previous turn")))
+        .toBe(true)
+    }).pipe(Effect.provide(agent_layer(h, srv.client)))
+  }))
+
+it.effect("test_ctrl_c_during_a_command_kills_its_process_group", () =>
+  temporary((tmp_path) => {
+    const srv = new FakeChat([{ tool_calls: [["bash", { command: "echo $$ > pid; sleep 30" }]] }])
+    const h = chat_session(tmp_path, srv.url)
+    const pid_file = join(tmp_path, "work", "pid")
+    return Effect.gen(function*() {
+      const agent = yield* started(h)
+      const turn = yield* Effect.forkChild(agent.submit("sleep"))
+      yield* until(() => existsSync(pid_file) && readFileSync(pid_file, "utf8").endsWith("\n"))
+      const pid = Number(readFileSync(pid_file, "utf8"))
+      expect(group_alive(pid)).toBe(true)
+      yield* Fiber.interrupt(turn)
+      expect(interrupted_only(yield* Fiber.await(turn))).toBe(true)
+      expect(alive(pid)).toBe(false)
+      expect(group_alive(pid)).toBe(false)
+      expect(saved(h, tmp_path)).toEqual(interrupt_fixture("running_command"))
+      expect(meta(h).status).toBe("idle")
+    }).pipe(Effect.provide(agent_layer(h, srv.client)))
+  }))
+
+const sse = (chunks: ReadonlyArray<unknown>) =>
+  utf8_encode(chunks.map((chunk) => `data: ${typeof chunk === "string" ? chunk : dumps(chunk)}\n\n`).join(""))
+
+const delta = (content: string) => ({ choices: [{ index: 0, delta: { role: "assistant", content } }] })
+
+it.effect("an interrupt cuts a reply that is still streaming and the next message continues", () =>
+  temporary((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const cut = yield* Deferred.make<void>()
+      const bodies: Array<Dict> = []
+      const server = yield* serve(async (request) => {
+        bodies.push(await request.json() as Dict)
+        const headers = { "Content-Type": "text/event-stream" }
+        if (bodies.length > 1) {
+          const end = [{ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }, "[DONE]"]
+          return new Response(sse([delta("complete"), ...end]), { headers })
+        }
+        request.signal.addEventListener("abort", () => Deferred.doneUnsafe(cut, Effect.void))
+        return new Response(new ReadableStream({ start: (body) => body.enqueue(sse([delta("partial")])) }), { headers })
+      })
+      const h = chat_session(tmp_path, `http://127.0.0.1:${server.port}`)
+      const client = yield* fetch_client
+      yield* Effect.gen(function*() {
+        const agent = yield* started(h)
+        const streaming = yield* Deferred.make<void>()
+        agent.stream_listener = (kind) => {
+          if (kind === "response.output_text.delta") Deferred.doneUnsafe(streaming, Effect.void)
+        }
+        const turn = yield* Effect.forkChild(agent.submit("say something long"))
+        yield* Deferred.await(streaming)
+        yield* Fiber.interrupt(turn)
+        expect(interrupted_only(yield* Fiber.await(turn))).toBe(true)
+        yield* Deferred.await(cut)
+        expect(saved(h, tmp_path)).toEqual(interrupt_fixture("mid_stream"))
+        expect(meta(h).status).toBe("idle")
+        agent.stream_listener = null
+        expect(yield* agent.submit("again")).toEqual(["replied", "complete"])
+        const sent = bodies[1]!.messages as Array<Dict>
+        expect(sent.slice(1).map((m) => m.content)).toEqual([
+          "say something long",
+          "[harness] the user interrupted your previous turn.",
+          "again"
+        ])
+      }).pipe(Effect.provide(agent_layer(h, client)))
+    }))
+  ))
+
+it.effect("test_bash_tool_names_the_real_account", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      expect(runtime.TOOLS[0]!.description).toContain("as root in the workdir")
+      const agent = yield* runtime.Agent.make(join(tmp_path, "s"))
+      expect(agent.tools[0]!.description).toContain("as tester in the workdir")
+    }).pipe(Effect.provide(agent_layer(join(tmp_path, "s"), new FakeChat([]).client)))
+  ))

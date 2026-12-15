@@ -764,6 +764,19 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     })
   }
 
+  sync(): Effect.Effect<boolean, never, FileSystem.FileSystem | Digest.Digest> {
+    return Effect.gen({ self: this }, function*() {
+      const disk = yield* read_json(path_join(this.state_dir, "meta.json"), null)
+      const theirs = isDict(disk) ? field(disk, "transcript_sha") : null
+      if (!truthy(theirs) || theirs === this.transcript_sha) return false
+      const raw = yield* read_optional(path_join(this.h, "transcript.json"))
+      if (raw === null || (yield* sha(raw)) !== theirs) return false
+      yield* this.load_state()
+      this.context_est = null
+      return true
+    })
+  }
+
   save_meta(): Effect.Effect<void, never, FileSystem.FileSystem> {
     return Effect.gen({ self: this }, function*() {
       this.meta.elapsed_s = float_(round_((yield* now) - py_float(this.meta.t0), 1))
@@ -991,6 +1004,44 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       const [status, summary] = yield* this.run_turn(false)
       yield* this.finish(status, summary)
       return status === "error" || status === "stopped_usage_limit" ? 1 : 0
+    })
+  }
+
+  submit(
+    text: string,
+    images: ReadonlyArray<Dict> = []
+  ): Effect.Effect<readonly [string, string], never, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this._session_lock()
+      return yield* Effect.gen({ self: this }, function*() {
+        yield* this.sync()
+        yield* this.load_transcript_if_edited("between turns")
+        this.flush_notes()
+        this.items.push(this.provider.user([{ type: "input_text", text }, ...images]))
+        yield* this.journal("user", { text, images: images.length })
+        this.meta.status = "running"
+        yield* this.save_transcript()
+        const [status, summary] = yield* this.run_turn(true)
+        const ended = status === "replied" || status === "done"
+        this.meta.status = ended ? "idle" : status
+        this.meta.finish_summary = ended ? null : summary
+        if (status === "error") yield* this.journal("turn_end", { status, summary })
+        yield* this.save_meta()
+        return [status, summary] as const
+      }).pipe(Effect.onInterrupt(() => this.interrupted()))
+    })
+  }
+
+  interrupted(): Effect.Effect<void, never, FileSystem.FileSystem | Digest.Digest> {
+    return Effect.gen({ self: this }, function*() {
+      for (const call_id of this.provider.open_calls(this.items)) {
+        this.items.push(this.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
+      }
+      this.notes.push("[harness] the user interrupted your previous turn.")
+      yield* this.journal("interrupt")
+      this.meta.status = "idle"
+      yield* this.save_transcript()
+      yield* this.save_meta()
     })
   }
 
