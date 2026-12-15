@@ -1,0 +1,897 @@
+# Implementation plan: port the FreeHand harness to TypeScript on Effect
+
+This plan breaks `SPEC.md` into 34 tickets. Each ticket is a vertical slice: it makes one observable behaviour work
+end to end, with its tests, and can be verified on its own. Read `SPEC.md` and `docs/adr/0001` to `0004` first.
+
+## How to use this plan
+
+- Work the **frontier**: any ticket whose blockers are all done. The dependency graph is at the end.
+- One ticket is sized for one fresh context window. Do not start a second ticket in the same session.
+- A ticket is done only when every item under **Verify** passes. Tick the box in this file in the same commit.
+- If a ticket turns out to be wrong or too large, change this plan in its own commit before changing code.
+
+## Rules for every ticket
+
+These apply to all tickets and are not repeated in them.
+
+1. **Read before writing.** Read the Python original in full. For every Effect API you use, read its source and
+   tests under `repos/effect` (start with `repos/effect/LLMS.md`) and use the `effect` and `effect-program-design`
+   skills. Effect v4 differs from v3; do not write Effect code from memory.
+2. **Same path, same shape.** A Python module becomes one TypeScript module beside it, with the same top-level
+   function and class names. Do not split or redesign modules. Leave the Python file in place and working.
+3. **Translate the tests with the code.** Each Python test file that covers the module becomes a TypeScript test
+   file with the same name and the same test names. Use the test clock for anything that waits; no test sleeps.
+   Never call a real model service.
+4. **Nothing the model sees changes.** The system prompt, tool descriptions, status line, harness notes and context
+   block stay byte-identical. If a ticket seems to need a change there, stop and ask the maintainer.
+5. **Runtime dependency rule.** Modules under the runtime import only `effect` and Effect's Bun platform package.
+6. **No behaviour change.** A difference from the Python harness is a bug. Do not fix Python bugs in passing; note
+   them in the ticket's commit message instead.
+7. **Errors are tagged types** in function signatures. Cancellation is fiber interruption. Background work is
+   forked in a scope. Pure data transformation is plain TypeScript without Effect.
+8. **House rules still apply:** lines at most 120 characters, comments say why, no credentials in logs or fixtures,
+   no debugging artifacts committed, commit after each verified ticket.
+
+## Standard verification
+
+Ticket 01 creates these commands. From ticket 05 on, every ticket's **Verify** section implicitly begins with them:
+
+| Command | Must show |
+|---|---|
+| `bun run lint` | no output |
+| `bun run typecheck` | no errors |
+| `bun run test <the ticket's test files>` | all pass |
+| `bun run check:deps` | the runtime imports only Effect and its Bun platform package |
+| `bun run check:tests` | no test name missing for any module already ported |
+| `uv run pyflakes src tests .github/scripts` | no output |
+
+Conformance scenarios are run with `uv run pytest -q tests/conformance -k <scenario> --impl=binary` after
+`bun run build:runtime`. "Passes conformance" in a ticket means that command passes for the scenarios it names, and
+that the same scenarios still pass with `--impl=python`.
+
+---
+
+## Phase 0: foundations
+
+### 01: TypeScript project, commands and CI
+
+- [ ] Done
+
+**Delivers:** a contributor can lint, type-check, test and compile a trivial TypeScript program in this repository,
+locally and in CI, with the same commands every later ticket uses.
+
+**Blocked by:** none.
+
+**Instructions**
+
+1. Add a root package manifest for a Bun project, with `effect` and Effect's Bun platform package pinned to the 4.2
+   line that `repos/effect` is checked out at, and Effect's Vitest integration as a development dependency.
+2. Configure strict TypeScript for sources under the existing source tree and tests under the existing test tree,
+   so `.ts` files sit beside `.py` files.
+3. Add the scripts in the table above, plus `build:runtime` and `build`, which compile with Bun to single
+   executables. For now both compile a placeholder entry that prints the version.
+4. Implement `check:deps`: fail if any module under the runtime imports a package other than the two allowed.
+5. Set the version to 0.2.0 in the root manifest and add a check that the desktop manifest and lock file match it.
+   Leave the two Python version constants alone until ticket 34.
+6. Add a CI job on this branch that runs lint, type-check, tests and both builds on Linux and macOS. Keep every
+   existing Python job running.
+7. Add the TypeScript commands to the contributor instructions, beside the Python ones.
+
+**Verify**
+
+- [ ] All six standard commands run and pass on a clean checkout after `bun install`.
+- [ ] `bun run build:runtime` produces one executable, and running it prints `0.2.0`.
+- [ ] Adding a forbidden import to a file under the runtime makes `bun run check:deps` fail; removing it passes.
+- [ ] The existing Python core suite still passes:
+      `uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core`.
+- [ ] CI is green on the pushed branch.
+
+### 02: Conformance harness at the session-directory seam
+
+- [ ] Done
+
+**Delivers:** one Python test harness that runs a scenario against either implementation and compares what a model
+service received and what was left in the session directory. It passes against the Python runtime today.
+
+**Blocked by:** none (Python only; can run in parallel with 01).
+
+**Instructions**
+
+1. Create a conformance test package in Python. A scenario is: a prepared session directory, a script for the fake
+   provider server, and expectations.
+2. The harness starts the existing scripted fake provider, points the runtime's API base at it, runs the runtime as
+   a process on the session directory, and collects: every request (path, headers, body), the exit code, and the
+   session directory's files.
+3. Add an `--impl` option with values `python` (run the Python runtime as the container does) and `binary` (run the
+   executable from `build:runtime`). Skip `binary` with a clear message when the executable is missing.
+4. Add a normaliser for values that legitimately differ between runs: timestamps, durations, random identifiers,
+   temporary paths, and the runtime source hash. Everything else is compared exactly.
+5. Add a comparison mode that runs a scenario against both implementations and diffs requests and files.
+6. Write the first scenario: one turn, text reply, no tool calls, Chat Completions provider.
+
+**Verify**
+
+- [ ] `uv run pytest -q tests/conformance --impl=python` passes.
+- [ ] `uv run pytest -q tests/conformance --impl=binary` reports a skip, not an error, with no executable built.
+- [ ] Changing one byte of the expected request body makes the scenario fail with a readable diff.
+- [ ] Running the scenario twice produces identical normalised output.
+- [ ] `uv run pyflakes src tests .github/scripts` prints nothing.
+
+### 03: Test-name parity check
+
+- [ ] Done
+
+**Delivers:** `bun run check:tests` tells a contributor exactly which Python tests have no TypeScript counterpart for
+every module that has been ported.
+
+**Blocked by:** 01.
+
+**Instructions**
+
+1. Collect test names from each Python test file and from the TypeScript test file of the same name.
+2. A Python test file is in scope once its TypeScript twin exists. For files in scope, fail on any missing name.
+3. Support an explicit, reviewed list of exemptions with a reason for each (for example a test of a
+   Python-only detail). Keep the list in one file.
+4. Print a summary: files in scope, files not yet ported, tests matched, tests exempt.
+
+**Verify**
+
+- [ ] With no TypeScript tests yet, the command passes and reports every file as not yet ported.
+- [ ] Adding a TypeScript twin with one test missing makes it fail and name the missing test.
+- [ ] Adding that test to the exemption list with a reason makes it pass and shows it as exempt.
+
+### 04: Spike: terminal interface inside a compiled executable
+
+- [ ] Done
+
+**Delivers:** a recorded answer to "can Effect's UI layer with its OpenTUI host be compiled into one Bun executable
+on all six targets?", which decides how ticket 31 is built. This is a throwaway prototype; no product code lands.
+
+**Blocked by:** 01.
+
+**Instructions**
+
+1. Read Effect's UI package and its OpenTUI host under `repos/effect`, including their tests.
+2. Build the smallest program that draws a bordered box, takes a line of input and echoes it, and exits on a key.
+3. Compile it with Bun for Linux x64 and arm64 (glibc and musl) and macOS arm64 and x64.
+4. Run each binary on a machine or container with no Bun, Node or Python installed.
+5. Record the result as a short ADR: which targets work, binary size, and the decision (Effect UI with OpenTUI, or
+   rendering directly on Effect's terminal module). Delete the prototype.
+
+**Verify**
+
+- [ ] The ADR exists, states the result per target, and names the approach ticket 31 will use.
+- [ ] No prototype code remains in the tree.
+
+---
+
+## Phase 1: the runtime (milestone 1)
+
+### 05: Tracer bullet: one text-only turn through the compiled runtime
+
+- [ ] Done
+
+**Delivers:** the compiled runtime binary, started on a session directory, loads the configuration, prompt and task,
+sends one Chat Completions request, reads the streamed reply, writes the transcript, journal, state and result, and
+exits 0. Its request is byte-identical to the Python runtime's.
+
+**Blocked by:** 01, 02.
+
+**Instructions**
+
+1. Port the entry point and the smallest path through the agent loop: defaults, configuration and prompt loading,
+   building the first user message, one model call, saving the transcript and state, writing the result.
+2. Port only the Chat Completions provider's request building and stream reading, on Effect's HTTP client.
+3. Port the server-sent-events reader as a stream.
+4. Make JSON output byte-compatible with Python's: key order, separators, non-ASCII escaping and trailing newline
+   must match what the Python runtime writes. Put this in one helper and test it against captured Python output.
+5. Stub what later tickets own (tools, retries, sign-in, other providers) so that reaching them fails loudly.
+6. Point `build:runtime` at the real entry point.
+
+**Verify**
+
+- [ ] Passes conformance: the text-only Chat Completions scenario, with `--impl=binary` and in comparison mode.
+- [ ] The first request body and headers are byte-identical between the two implementations.
+- [ ] The transcript written by the binary is byte-identical to Python's after normalisation.
+- [ ] The JSON helper's test passes against captured Python output containing non-ASCII text and nested objects.
+
+### 06: The bash tool and the tool loop
+
+- [ ] Done
+
+**Delivers:** the model can call the bash tool repeatedly within a turn; commands run in the session's working
+directory, long output is truncated in the middle with the full output saved to a file, a failing tool call is
+returned to the model as a result, and the status line is appended as today.
+
+**Blocked by:** 05.
+
+**Instructions**
+
+1. Port the tool specifications exactly; they are model-visible text.
+2. Port command execution on Effect's child-process API: process group, environment from the shell-environment
+   module, exit code, combined output, timeout.
+3. Port middle truncation, the output file path scheme and the status line.
+4. Port argument validation and the "tool call failed" result.
+5. Port the loop: digest the reply, run each call, append results, call the model again until it stops.
+
+**Verify**
+
+- [ ] Passes conformance: a turn with two tool calls; a command that fails; a command whose output exceeds the
+      limit (compare the truncated result and the saved output file).
+- [ ] The tool specification JSON in the request is byte-identical to Python's.
+- [ ] The status line text is byte-identical to Python's for the same state.
+
+### 07: Interrupting a turn
+
+- [ ] Done
+
+**Delivers:** interrupting stops the model call (before headers, or mid-stream) and kills the running command and
+its process group, and the turn ends as "interrupted" with the same journal entries and transcript as today.
+
+**Blocked by:** 06.
+
+**Instructions**
+
+1. Run each turn in a fiber. Make the request, its stream and the child process scoped resources of that fiber.
+2. Implement the interrupt entry point as interruption of that fiber. Do not port the socket tracker, the abort
+   callback or the cancel checks.
+3. Preserve what happens after an interrupt: open tool calls are paired with the "interrupted" result text, the
+   transcript is saved, and the next turn can start.
+4. Preserve the rule that a transport error caused by an interrupt is reported as an interrupt, not as a failure.
+
+**Verify**
+
+- [ ] Translated tests pass for: interrupt before response headers, interrupt mid-stream, interrupt during a
+      running command (the whole process group is gone), interrupt during a backoff wait.
+- [ ] After each, the saved transcript equals the Python fixture for the same case.
+- [ ] No test uses a real sleep; all use the test clock.
+
+Note: the standalone runtime has no external interrupt signal, so these are verified by translated tests here and
+at the process level in ticket 23 through headless mode.
+
+### 08: Retry and failure policy
+
+- [ ] Done
+
+**Delivers:** a failed model call is retried or reported exactly as today for every class of failure, with the same
+waits, the same limits and the same message to the person.
+
+**Blocked by:** 05.
+
+**Instructions**
+
+1. Turn each exception class involved into a tagged error: model error, HTTP status error, stream failure, stream
+   interrupted, network error.
+2. Write the policy as one schedule per class, composed in one place. Preserve: retryable statuses, the
+   non-retryable codes, honouring a server-provided delay, the retry limit, the single retry for an unreadable
+   response, and unbounded connection retries with capped exponential backoff.
+3. Port the "gave up" text, the failure text and the connection-problem wording exactly.
+4. Port the backoff notification so the journal and observer events are unchanged.
+
+**Verify**
+
+- [ ] Translated failure tests pass, each driven by the test clock.
+- [ ] Passes conformance: HTTP 429 with a server delay; HTTP 500 then success; a non-retryable code; a dropped
+      connection then success; an unreadable response twice.
+- [ ] For each, the number of requests and the journal's retry entries match Python's.
+
+### 09: Stall timeout
+
+- [ ] Done
+
+**Delivers:** a stream that sends only keep-alives is cut after the stall limit and handled as a timeout, exactly as
+today; a service-reported failure during the stall is kept as that failure.
+
+**Blocked by:** 08.
+
+**Instructions**
+
+1. Express the stall limit as a timeout on the stream of reply data with ping and keep-alive events filtered out.
+2. Preserve the response timeout and the rule for which error wins when both a stall and a service failure occur.
+3. Do not port the watchdog thread.
+
+**Verify**
+
+- [ ] Translated tests pass using the test clock: keep-alives only; data resumes just before the limit; a service
+      failure arrives after the limit.
+- [ ] Passes conformance: a keep-alive-only stream with a short configured limit.
+
+### 10: Responses provider over HTTP
+
+- [ ] Done
+
+**Delivers:** sessions using the OpenAI Responses API work: request body, streamed events, reasoning items, usage.
+
+**Blocked by:** 06.
+
+**Instructions**
+
+1. Port the Responses provider's message builders, request body, stream reader, digest and usage handling.
+2. Port reasoning-item handling and stripping.
+
+**Verify**
+
+- [ ] Passes conformance: a turn with tool calls on the Responses provider, in comparison mode.
+- [ ] Translated provider tests for Responses pass.
+
+### 11: WebSocket transport and steering
+
+- [ ] Done
+
+**Delivers:** Responses calls can run over a WebSocket, and a message typed during a call is delivered into it.
+
+**Blocked by:** 10.
+
+**Instructions**
+
+1. Port the WebSocket client on Effect's socket module: handshake, framing, ping and pong, close.
+2. Port the Responses WebSocket send path and the steering hook.
+3. Port the inbox rules: text-only messages may steer; a message must not overtake an image waiting for the next
+   call; steered messages are journalled where they went in.
+
+**Verify**
+
+- [ ] Translated steering and WebSocket tests pass against the existing fake WebSocket server.
+- [ ] Handshake failure and unexpected close produce the same tagged errors and messages as today.
+
+### 12: Anthropic provider on plain HTTP
+
+- [ ] Done
+
+**Delivers:** sessions using Anthropic models work without the vendor SDK: same request body, cache points, system
+prompt placement, streamed events and usage.
+
+**Blocked by:** 06.
+
+**Instructions**
+
+1. Capture the exact requests the Python provider sends through the vendor SDK for the existing fake server
+   scenarios; these are the fixtures.
+2. Port the provider on Effect's HTTP client and the server-sent-events stream from ticket 05.
+3. Port cache point placement, joined tool results, the sendable filter, system prompt handling per model, and
+   deployment name resolution.
+4. Reproduce the headers the SDK sent that the service or compatible endpoints depend on.
+
+**Verify**
+
+- [ ] Passes conformance: a turn with tool calls on the Anthropic provider, in comparison mode; body identical,
+      and headers identical apart from an explicit, reviewed list of SDK-identifying headers.
+- [ ] Translated Anthropic, Bedrock and Azure tests pass.
+
+### 13: Sign-in and credentials
+
+- [ ] Done
+
+**Delivers:** the runtime finds an API key or saved sign-in as today, refreshes an expired sign-in once and retries,
+and reports "sign in needed" with the same message.
+
+**Blocked by:** 08.
+
+**Instructions**
+
+1. Port the sign-in module: home directory, saved credentials file and its lock, key lookup per provider, token
+   refresh.
+2. Define the Google credential source as a service interface in the runtime; its implementation, which needs the
+   vendor library, lands above the runtime in ticket 27. In the runtime binary it reports "not available".
+3. Port the one-refresh-then-retry rule on an authorisation failure.
+4. Never log or journal a credential. Add a test that scans the journal and logs of a run for the fake token.
+
+**Verify**
+
+- [ ] Translated sign-in tests pass, including concurrent refresh under the file lock.
+- [ ] Passes conformance: an authorisation failure, one refresh, then success.
+- [ ] The credential-leak test passes.
+
+### 14: Edited transcript, configuration reload and harness notes
+
+- [ ] Done
+
+**Delivers:** an edit to the transcript file is adopted before the next call and reverted with the error shown if the
+service rejects it; invalid configuration produces a harness note instead of a crash; tool-call pairs are repaired.
+
+**Blocked by:** 06.
+
+**Instructions**
+
+1. Port transcript hashing, edit detection, loading, and the last-good copy.
+2. Port the revert path when the service rejects an edited transcript.
+3. Port configuration and prompt reload and every harness note's exact text.
+4. Port tool-pair repair and refusal handling.
+
+**Verify**
+
+- [ ] Passes conformance: an accepted edit; a rejected edit that is reverted; invalid configuration JSON.
+- [ ] Every harness note string is byte-identical to Python's (compare against strings extracted from the original).
+
+### 15: Resume, state and crash recording
+
+- [ ] Done
+
+**Delivers:** a session resumes after a restart, the session lock prevents two runs on one directory, and a crash is
+recorded with the error status. A session written by either implementation resumes in the other.
+
+**Blocked by:** 06.
+
+**Instructions**
+
+1. Port state loading and saving, counters, the session lock and the "busy" error.
+2. Port crash handling: last error file, status, exit code 1.
+3. Add cross-implementation scenarios to the conformance harness: start in one implementation, resume in the other.
+
+**Verify**
+
+- [ ] Passes conformance: resume Python to binary; resume binary to Python; a second run on a locked directory; a
+      forced crash.
+- [ ] The state file written by the binary is accepted unchanged by the Python runtime.
+
+### 16: Switching provider mid-session
+
+- [ ] Done
+
+**Delivers:** a session can change provider and the transcript is converted between formats as today.
+
+**Blocked by:** 10, 12.
+
+**Instructions**
+
+1. Port the conversion functions between the three transcript formats as plain TypeScript.
+2. Port the switch path in the agent.
+
+**Verify**
+
+- [ ] Translated conversion tests pass.
+- [ ] A property test converts generated transcripts there and back and compares with Python's output captured for
+      the same inputs.
+
+### 17: Images in the runtime
+
+- [ ] Done
+
+**Delivers:** image parts are sent, viewed, counted and stripped as today, and an image the service rejects is
+recovered from.
+
+**Blocked by:** 06, 12.
+
+**Instructions**
+
+1. Port image part construction, type detection, size reading, payload handling and materialising from files.
+2. Port image stripping and the recovery path on an image-input error.
+
+**Verify**
+
+- [ ] Translated image, image-recovery and image-storage tests pass.
+- [ ] Passes conformance: a turn that views an image; a service that rejects the image.
+
+### 18: Compaction on context overflow
+
+- [ ] Done
+
+**Delivers:** when the service reports a context overflow, the runtime compacts as today and the turn continues.
+
+**Blocked by:** 08, 14.
+
+**Instructions**
+
+1. Port the compaction module and its overflow detection.
+2. Port the compaction event and the agent's compaction entry point.
+
+**Verify**
+
+- [ ] Translated compaction and context-window tests pass.
+- [ ] Passes conformance: an overflow error followed by a successful compacted request, in comparison mode.
+
+### 19: Call trace, usage accounting and progress
+
+- [ ] Done
+
+**Delivers:** every request, outcome and context edit is traced in the same place and format; token usage and cost
+are accounted as today; progress events are emitted as today.
+
+**Blocked by:** 06.
+
+**Instructions**
+
+1. Port the call trace module, keeping its location outside the session tree.
+2. Port pricing lookup, usage accounting and token estimation.
+3. Port the progress module and the observer events.
+
+**Verify**
+
+- [ ] Translated call-trace tests pass.
+- [ ] Passes conformance: the trace files of a multi-call turn match Python's after normalisation.
+- [ ] Cost and token counters in the state file match Python's for the same scripted usage.
+
+### 20: Container delivery and the Harbor adapter
+
+- [ ] Done
+
+**Delivers:** a benchmark operator runs a Harbor task with the compiled runtime in a container that has no Python,
+Node or Bun, on glibc and on musl.
+
+**Blocked by:** 06.
+
+**Instructions**
+
+1. Build the runtime binary for Linux x64 and arm64, each for glibc and musl, and macOS arm64 and x64.
+2. Change the runner script to start the binary.
+3. Change the Harbor adapter to detect the container's architecture and libc, upload the matching binary instead of
+   the source directory, and keep its import path and options. Keep it a single standalone Python file.
+4. List every model-visible sentence that describes the runtime source being present in the session, with proposed
+   replacement wording. Do not change them; hand the list to ticket 21.
+
+**Verify**
+
+- [ ] Each Linux binary runs the text-only scenario inside a minimal container of its libc with no interpreters.
+- [ ] One Harbor task completes with the glibc binary and one with the musl binary, using fake providers.
+- [ ] The adapter's existing tests pass.
+
+### 21: Maintainer review of model-visible sentences about the runtime source
+
+- [ ] Done
+
+**Delivers:** every sentence the model sees that described the Python runtime source is accurate for the binary, each
+approved by the maintainer.
+
+**Blocked by:** 20. Needs the maintainer.
+
+**Instructions**
+
+1. Present the list from ticket 20: current sentence, where the model sees it, proposed sentence.
+2. Apply only the sentences the maintainer approves, one commit each.
+3. Record the approved differences as the only permitted exceptions in the byte-identity conformance check.
+
+**Verify**
+
+- [ ] Every changed sentence has a recorded approval.
+- [ ] The byte-identity check passes with exactly those exceptions and fails if any other model-visible text differs.
+
+### 22: Milestone 1 gate
+
+- [ ] Done
+
+**Delivers:** proof that the runtime port is complete, so work above the runtime may begin.
+
+**Blocked by:** 07, 09, 11, 13, 15, 16, 17, 18, 19, 21.
+
+**Instructions**
+
+1. Run everything below. Fix nothing here; open a ticket in this plan for each failure and block this one on it.
+
+**Verify**
+
+- [ ] `bun run check:tests` reports every runtime test file as ported with no missing names.
+- [ ] `uv run pytest -q tests/conformance --impl=binary` passes in full, and in comparison mode.
+- [ ] For each provider, the first request is byte-identical between implementations.
+- [ ] `bun run check:deps` passes.
+- [ ] The glibc and musl binaries each complete a Harbor task in an interpreter-free container.
+- [ ] The Python core suite still passes unchanged.
+
+---
+
+## Phase 2: session, controller, server and command line
+
+### 23: Tracer bullet: headless mode
+
+- [ ] Done
+
+**Delivers:** `freehand -p TASK` and `freehand -p TASK --json` work from the full executable: a session is created,
+the task runs, activity goes to standard error, and the summary or JSON events go to standard output.
+
+**Blocked by:** 22.
+
+**Instructions**
+
+1. Port the minimum of the session module: session creation, settings, defaults, and the first message's context
+   block (model-visible; byte-identical).
+2. Port the minimum of the command line: argument parsing for headless mode, `--model`, `--effort`, `-c`,
+   `--resume`, reading the task from standard input, exit codes.
+3. Port the JSON event output.
+4. Point `build` at the real command-line entry point.
+5. Add headless scenarios to the conformance harness, including an interrupt signal during a model call and during
+   a command.
+
+**Verify**
+
+- [ ] Passes conformance (headless): a task; `--json` output compared event by event; continue; resume by
+      identifier; task from standard input.
+- [ ] An interrupt signal during a model call and during a command ends the run with the same exit code and
+      transcript as Python.
+- [ ] The context block in the first request is byte-identical to Python's.
+
+### 24: Tracer bullet: one turn in the browser interface
+
+- [ ] Done
+
+**Delivers:** `freehand web` serves the unchanged browser interface; a person opens a session, sends a message, and
+sees the reply stream in.
+
+**Blocked by:** 23.
+
+**Instructions**
+
+1. Port the HTTP server's static file serving, authentication, and the endpoints needed to list and open a session,
+   send a turn and stream events.
+2. Port the controller's turn path: a turn runs in a fiber in the session's scope; events are published to
+   subscribers.
+3. Do not edit any browser file. If one seems to need a change, the server is wrong.
+
+**Verify**
+
+- [ ] The real-browser tests for basic interaction pass against the executable:
+      `uv run pytest -q tests/test_web_interactions.py --require-browser`.
+- [ ] The browser files have no diff.
+
+### 25: Controller: interrupt, queued messages, shell commands and background work
+
+- [ ] Done
+
+**Delivers:** in the browser a person can interrupt a turn, queue or steer a message during one, run a shell command,
+watch its output, and see session titles and suggestions appear.
+
+**Blocked by:** 24.
+
+**Instructions**
+
+1. Port the rest of the controller: interrupt, message queue and steering, shell command execution and its cancel,
+   output tailing, title naming, suggestions, the file watcher.
+2. Every background worker is a fiber forked in the session's scope. Closing a session interrupts them all.
+3. Replace the lock and events with Effect's synchronisation primitives, preserving ordering guarantees.
+
+**Verify**
+
+- [ ] Translated controller tests pass.
+- [ ] Closing a session leaves no running fiber or child process (asserted in a test).
+- [ ] The real-browser tests for interrupt, queueing and notices pass.
+
+### 26: Snapshots, undo, rewind, branch and the workbench
+
+- [ ] Done
+
+**Delivers:** file snapshots are taken around tool calls, and undo, rewind and branch restore files as today; the
+workbench and its Git operations work.
+
+**Blocked by:** 25.
+
+**Instructions**
+
+1. Port the snapshot module, its timeout and conflict errors, and the gate that holds the first command until the
+   snapshot exists.
+2. Port the Git flow and workbench modules, including branch and remote name validation.
+
+**Verify**
+
+- [ ] Translated snapshot, Git flow and workbench tests pass.
+- [ ] The real-browser tests for rewind, snapshot repositories, the branch picker and the workbench pass.
+
+### 27: Command line: sign-in, models and maintenance commands
+
+- [ ] Done
+
+**Delivers:** `login`, `logout`, `status`, `models`, `sessions`, `trace`, `skills`, `stats`, `doctor`, `gc`, `update`
+and `check` work as today, including Google sign-in.
+
+**Blocked by:** 23.
+
+**Instructions**
+
+1. Port the remaining subcommands and the modules they use: connections and model discovery, model metadata and
+   icons, limits, meter, stats, export, hooks, user commands, brand.
+2. Implement the Google credential source from ticket 13 with the vendor's authentication library, above the
+   runtime.
+3. Keep output text, exit codes and file formats unchanged.
+
+**Verify**
+
+- [ ] Translated tests for each of these modules pass.
+- [ ] Passes conformance (command line): each subcommand's output and exit code match Python's against fakes.
+- [ ] `bun run check:deps` still passes.
+
+### 28: Server: files, attachments, terminals and previews
+
+- [ ] Done
+
+**Delivers:** in the browser a person can attach and preview files and images, use the embedded terminal, see HTML
+previews, usage, and model and connection settings.
+
+**Blocked by:** 25, 27.
+
+**Instructions**
+
+1. Port the remaining server endpoints and the modules behind them: attachments, inputs, HTML preview, terminals
+   and the terminal child process.
+2. Choose the image library to replace Pillow: prefer pure JavaScript or WebAssembly. Confirm it compiles into the
+   executable on all six targets and reproduces today's output dimensions and formats. Record the choice in a short
+   ADR.
+
+**Verify**
+
+- [ ] Translated attachment, input, preview and terminal tests pass.
+- [ ] The real-browser tests for attachments, images, sent files, dialogs, layout, usage and syntax pass.
+- [ ] The image ADR exists and the executable builds for all six targets with the library included.
+
+### 29: MCP client and daemon
+
+- [ ] Done
+
+**Delivers:** `freehand mcp list`, `add`, `remove`, `tools` and `call` work as today, including persistent servers
+through the daemon. Servers are still reached from bash and never become model tools.
+
+**Blocked by:** 27.
+
+**Instructions**
+
+1. Port the MCP client: standard input and output, server-sent events and socket transports, pagination, errors.
+2. Port the daemon and its lifecycle.
+
+**Verify**
+
+- [ ] Translated MCP and daemon tests pass, including the closed-output, crash, pagination and socket-path cases.
+- [ ] The request tool list sent to the model is unchanged by adding an MCP server.
+
+### 30: ACP
+
+- [ ] Done
+
+**Delivers:** an ACP client can drive FreeHand as today.
+
+**Blocked by:** 25.
+
+**Instructions**
+
+1. Port the ACP server and the ACP-to-MCP bridge.
+
+**Verify**
+
+- [ ] Translated ACP tests pass.
+- [ ] The ACP SDK smoke script completes against the executable.
+
+### 31: Copilot
+
+- [ ] Done
+
+**Delivers:** Copilot works as a provider without Python installed.
+
+**Blocked by:** 27.
+
+**Instructions**
+
+1. Replace the out-of-process Python bridge with the vendor's TypeScript SDK, above the runtime. Vendor its source
+   under `repos` first and read it.
+2. Keep the one-turn adapter contract: no tools execute in the SDK; pending tool calls are returned to FreeHand.
+3. Keep the sign-in, status cache and error messages.
+
+**Verify**
+
+- [ ] Translated Copilot tests and the SDK contract test pass.
+- [ ] `bun run check:deps` passes: the SDK is not imported from the runtime.
+
+### 32: Terminal interface
+
+- [ ] Done
+
+**Delivers:** running `freehand` with no arguments opens the terminal interface, which looks and behaves as today.
+
+**Blocked by:** 04, 25, 27.
+
+**Instructions**
+
+1. Build on the approach chosen in ticket 04.
+2. This is the one place the same-shape rule does not apply. Keep the module names; design the internals for the
+   chosen toolkit.
+3. Work in this order, verifying after each: the prompt and one turn; streaming and markdown rendering; tool
+   activity display; interrupt and queued messages; shell commands; pickers and settings; themes and styles;
+   full-screen mode.
+4. If this does not fit one context window, split it along that list by editing this plan first.
+
+**Verify**
+
+- [ ] The interactive and pseudo-terminal conformance tests pass against the executable.
+- [ ] The full-screen tests pass.
+- [ ] Screens captured from both implementations for the same scripted session match after normalisation.
+
+---
+
+## Phase 3: shipping and removing Python
+
+### 33: Desktop app bundles the executable
+
+- [ ] Done
+
+**Delivers:** the desktop app starts, updates and recovers with the compiled executable inside it.
+
+**Blocked by:** 28.
+
+**Instructions**
+
+1. Replace the step that packages a Python interpreter with one that embeds the executable for the target.
+2. Never copy a developer's home directory, settings or credentials into the bundle.
+
+**Verify**
+
+- [ ] Inside the desktop directory: `python3 ../.github/scripts/npm_audit.py`, `npm run test:build-deps` and
+      `npm run test:updates` pass.
+- [ ] The desktop test files pass.
+- [ ] The bundled executable prints its version with an empty home directory.
+
+### 34: Release pipeline, install script, and removal of the Python harness
+
+- [ ] Done
+
+**Delivers:** a person installs FreeHand with one command and gets the right binary; the repository contains no
+Python harness.
+
+**Blocked by:** 26, 29, 30, 31, 32, 33.
+
+**Instructions**
+
+1. Run the full suite first: translated tests, the whole conformance suite in comparison mode, the browser suite.
+   This is the last moment the two implementations can be compared. Do not continue unless it is green.
+2. Change the release workflow to build and publish the six binaries, and the install script to select one by
+   platform, architecture and libc. Stop PyPI publishing.
+3. Delete the Python harness modules in one commit. Keep the Harbor adapter, the fakes, the drivers, and the Python
+   conformance and browser tests.
+4. Reduce the Python project file to the development dependencies those tests need.
+5. Remove the comparison mode's Python side and freeze its expected outputs as fixtures.
+6. Rewrite the contributor instructions and the documentation for the TypeScript project: commands, layout, the
+   runtime dependency rule, the single version source.
+7. Do not edit the changelog; note what the maintainer should add at release time.
+
+**Verify**
+
+- [ ] Before deletion: every suite green in comparison mode.
+- [ ] After deletion: all standard commands pass; the conformance suite passes against frozen fixtures; the browser
+      suite passes.
+- [ ] No Python file remains under the harness source tree except the Harbor adapter.
+- [ ] The install script, run in clean containers for glibc and musl and on macOS, installs a working `freehand`.
+- [ ] `bun run check:tests` reports no Python test file without a counterpart or an exemption.
+
+---
+
+## Dependency graph
+
+| Ticket | Title | Blocked by |
+|---|---|---|
+| 01 | TypeScript project, commands and CI | none |
+| 02 | Conformance harness at the session-directory seam | none (Python only; can run in parallel with 01) |
+| 03 | Test-name parity check | 01 |
+| 04 | Spike: terminal interface inside a compiled executable | 01 |
+| 05 | Tracer bullet: one text-only turn through the compiled runtime | 01, 02 |
+| 06 | The bash tool and the tool loop | 05 |
+| 07 | Interrupting a turn | 06 |
+| 08 | Retry and failure policy | 05 |
+| 09 | Stall timeout | 08 |
+| 10 | Responses provider over HTTP | 06 |
+| 11 | WebSocket transport and steering | 10 |
+| 12 | Anthropic provider on plain HTTP | 06 |
+| 13 | Sign-in and credentials | 08 |
+| 14 | Edited transcript, configuration reload and harness notes | 06 |
+| 15 | Resume, state and crash recording | 06 |
+| 16 | Switching provider mid-session | 10, 12 |
+| 17 | Images in the runtime | 06, 12 |
+| 18 | Compaction on context overflow | 08, 14 |
+| 19 | Call trace, usage accounting and progress | 06 |
+| 20 | Container delivery and the Harbor adapter | 06 |
+| 21 | Maintainer review of model-visible sentences about the runtime source | 20. Needs the maintainer |
+| 22 | Milestone 1 gate | 07, 09, 11, 13, 15, 16, 17, 18, 19, 21 |
+| 23 | Tracer bullet: headless mode | 22 |
+| 24 | Tracer bullet: one turn in the browser interface | 23 |
+| 25 | Controller: interrupt, queued messages, shell commands and background work | 24 |
+| 26 | Snapshots, undo, rewind, branch and the workbench | 25 |
+| 27 | Command line: sign-in, models and maintenance commands | 23 |
+| 28 | Server: files, attachments, terminals and previews | 25, 27 |
+| 29 | MCP client and daemon | 27 |
+| 30 | ACP | 25 |
+| 31 | Copilot | 27 |
+| 32 | Terminal interface | 04, 25, 27 |
+| 33 | Desktop app bundles the executable | 28 |
+| 34 | Release pipeline, install script, and removal of the Python harness | 26, 29, 30, 31, 32, 33 |
+
+Tickets that can start immediately: 01 and 02. After 06, up to seven runtime tickets can proceed in parallel.
+
+## Open items carried from the spec
+
+- Ticket 04 decides the terminal interface toolkit; ticket 28 decides the image library. Both end in an ADR.
+- Ticket 21 needs the maintainer's approval sentence by sentence.
+- The spec lists interruption among the session-directory conformance scenarios. The standalone runtime has no
+  external interrupt signal, so this plan verifies it by translated tests in ticket 07 and at process level through
+  headless mode in ticket 23.
