@@ -24,7 +24,8 @@ bun run test tests/test_<name>.ts                  # targeted test file; `bun ru
 bun run check:deps                                 # runtime .ts modules import only effect and @effect/platform-bun
 bun run check:tests                                # tests/test_x.ts has it("test_y", ...) for each test_y in
                                                    # tests/test_x.py, or scripts/check-tests-exemptions.json says why
-bun run build:runtime && build/freehand-runtime    # compiled runtime executable; `bun run build` for build/freehand
+bun run build:runtime                              # build/freehand-runtime; `bun run build` builds build/freehand
+uv run pytest -q tests/conformance --impl=binary   # build/freehand-runtime against the scenarios; also --impl=compare
 ```
 
 While iterating locally, run `pyflakes` and only the directly affected test file(s); leave the full cross-OS and full

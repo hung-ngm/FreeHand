@@ -1,0 +1,198 @@
+import { expect, it } from "@effect/vitest"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import * as Effect from "effect/Effect"
+import * as Stream from "effect/Stream"
+import * as providers from "../src/freehand/runtime/providers.ts"
+import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import { FakeChat } from "./fake_providers.ts"
+import { make_session, meta, run_agent } from "./fakes.ts"
+
+const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => mkdtempSync(join(tmpdir(), "freehand-providers-"))),
+    use,
+    (tmp_path) => Effect.sync(() => rmSync(tmp_path, { recursive: true, force: true }))
+  )
+
+const chat_session = (tmp_path: string, url: string, cfg: Dict = {}) =>
+  make_session(tmp_path, url + "/v1", { provider: "openai-chat", model: "some/model", pricing_per_token: null, ...cfg })
+
+it.effect("test_chat_service_that_ignores_stream_still_works", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeChat([["json", { content: "json ok" }]])
+      const h = chat_session(tmp_path, srv.url, { request_extra: { reasoning: { effort: "low" } } })
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      expect(meta(h).finish_summary).toBe("json ok")
+      expect(srv.requests[0]!.reasoning).toEqual({ effort: "low" })
+    })
+  ))
+
+it("test_chat_transcript_helpers", () => {
+  const p = new providers.Chat()
+  expect(p.user([{ type: "input_text", text: "hi" }])).toEqual({ role: "user", content: "hi" })
+  const img = p.user([
+    { type: "input_text", text: "see" },
+    { type: "input_image", image_url: "data:image/png;base64,QQ==" }
+  ])
+  expect((img.content as Array<Dict>)[1]).toEqual({
+    type: "image_url",
+    image_url: { url: "data:image/png;base64,QQ==" }
+  })
+  const items: Array<Dict> = [
+    {
+      role: "assistant",
+      content: null,
+      reasoning_content: "r",
+      tool_calls: [{ id: "a", function: {} }, { id: "b", function: {} }]
+    },
+    p.tool_result("a", "ok"),
+    img
+  ]
+  expect(p.open_calls(items)).toEqual(["b"])
+  expect(p.strip_images(items)).toBe(1)
+  expect(p.strip_reasoning(items)).toBe(1)
+})
+
+const stub = (api_base: string, model: string, effort: string | null = "medium", items?: Array<Dict>) => ({
+  cfg: { api_base, model, reasoning_effort: effort, send_reasoning: "auto" } as Dict,
+  prompt: "sys",
+  tools: [] as Array<Dict>,
+  items: items ?? [
+    { role: "user", content: "hi" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "c1", type: "function", function: { name: "bash", arguments: "{}" } }]
+    },
+    { role: "tool", tool_call_id: "c1", content: "ok" }
+  ]
+})
+
+it("test_vendor_request_fields_and_thinking_switches", () => {
+  const p = new providers.Chat()
+  const has = (body: Dict, key: string) => Object.hasOwn(body, key)
+  const third = (body: Dict) => (body.messages as Array<Dict>)[2]!
+
+  const ds = p.body(stub("https://api.deepseek.com/v1", "deepseek-v4-pro", "medium"))
+  expect(ds.thinking).toEqual({ type: "enabled" })
+  expect(ds.reasoning_effort).toBe("medium")
+  expect(third(ds).reasoning_content).toBe("")
+
+  const k3 = p.body(stub("https://api.moonshot.cn/v1", "kimi-k3.1-pro", "max"))
+  expect(k3.reasoning_effort === "max" && !has(k3, "thinking") && third(k3).reasoning_content === "").toBe(true)
+  const k27 = p.body(stub("https://api.moonshot.ai/v1", "kimi-k2.7-code", "none"))
+  expect(k27.thinking).toEqual({ type: "enabled" })
+  const k26 = p.body(stub("https://api.moonshot.ai/v1", "kimi-k2.6", "none"))
+  expect(k26.thinking).toEqual({ type: "disabled" })
+
+  const mm3 = p.body(stub("https://api.minimax.cn/v1", "MiniMax-M3", "high"))
+  expect(mm3.thinking).toEqual({ type: "adaptive" })
+  const mm3_off = p.body(stub("https://api.minimax.io/v1", "MiniMax-M3", "none"))
+  expect(mm3_off.thinking).toEqual({ type: "disabled" })
+  const mm31 = p.body(stub("https://api.minimax.io/v1", "MiniMax-M3.1-Flash", "none"))
+  expect(has(mm31, "thinking") || has(mm31, "reasoning_effort")).toBe(false)
+
+  const qw = p.body(stub("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.8-max", "high"))
+  expect(qw.enable_thinking === true && qw.reasoning_effort === "high").toBe(true)
+  const qw_off = p.body(stub("https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen3.8-max", "none"))
+  expect(qw_off.enable_thinking === false && !has(qw_off, "reasoning_effort")).toBe(true)
+
+  const glm53 = p.body(stub("https://open.bigmodel.cn/api/paas/v4", "glm-5.3", "low"))
+  expect(glm53.thinking).toEqual({ type: "enabled" })
+  expect(glm53.reasoning_effort).toBe("low")
+  const glm5 = p.body(stub("https://api.z.ai/api/paas/v4", "glm-5", "none"))
+  expect(glm5.thinking).toEqual({ type: "disabled" })
+
+  const gem4 = p.body(stub("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-neon", "xhigh"))
+  expect(gem4.reasoning_effort).toBe("xhigh")
+  const gem4c = p.body(stub("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-carbon", "xhigh"))
+  expect(gem4c.reasoning_effort).toBe("xhigh")
+  const mis4 = p.body(stub("https://api.mistral.ai/v1", "mistral-large-4", "medium"))
+  expect(mis4.reasoning_effort).toBe("medium")
+  const groq_oss = p.body(stub("https://api.groq.com/openai/v1", "openai/gpt-oss-120b", "low"))
+  expect(groq_oss.reasoning_effort).toBe("low")
+  expect(providers.takes_system("claude-fable-5-2")).toBe(true)
+})
+
+const _glm_stub = (api_base: string, model: string, effort: string) =>
+  stub(api_base, model, effort, [{ role: "user", content: "hi" }])
+
+it("test_glm_5_2_and_later_receive_the_reasoning_effort", () => {
+  const body = (model: string, effort: string, host = "https://api.z.ai/api/paas/v4") =>
+    new providers.Chat().body(_glm_stub(host, model, effort))
+
+  for (const model of ["glm-5.4", "glm-5.3-flash", "glm-5.3", "glm-6"]) {
+    const on = body(model, "high", "https://open.bigmodel.cn/api/paas/v4")
+    expect(on.thinking).toEqual({ type: "enabled" })
+    expect(on.reasoning_effort).toBe("high")
+    const off = body(model, "none")
+    expect(off.thinking).toEqual({ type: "enabled" })
+    expect(Object.hasOwn(off, "reasoning_effort")).toBe(false)
+  }
+  const glm52 = body("glm-5.2", "max")
+  expect(glm52.thinking).toEqual({ type: "enabled" })
+  expect(glm52.reasoning_effort).toBe("max")
+  const glm52_off = body("glm-5.2", "none")
+  expect(glm52_off.thinking).toEqual({ type: "disabled" })
+  expect(Object.hasOwn(glm52_off, "reasoning_effort")).toBe(false)
+  for (const model of ["glm-5.1", "glm-5", "glm-4.7"]) {
+    const older = body(model, "high")
+    expect(older.thinking).toEqual({ type: "enabled" })
+    expect(Object.hasOwn(older, "reasoning_effort")).toBe(false)
+  }
+})
+
+it("test_a_tool_result_written_as_content_parts_goes_out_as_a_string", () => {
+  const chat = new providers.Chat()
+  const parts = [{ type: "input_text", text: "README.md" }, { type: "output_text", text: " done" }]
+  const items: Array<Dict> = [
+    { role: "user", content: [{ type: "input_text", text: "list files" }] },
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "bash", arguments: "{}" } }]
+    },
+    { role: "tool", tool_call_id: "call_1", content: parts },
+    { role: "user", content: [{ type: "input_text", text: "thanks" }] }
+  ]
+  const agent = {
+    cfg: { api_base: "https://gateway.example/v1", model: "m", send_reasoning: "auto" },
+    prompt: "sys",
+    items,
+    tools: []
+  }
+  const sent = (chat.body(agent).messages as Array<Dict>).filter((m) => m.role === "tool")
+  expect(sent).toEqual([{ role: "tool", tool_call_id: "call_1", content: "README.md done" }])
+  expect(items[2]!.content).toEqual(parts)
+})
+
+it("test_a_tool_result_that_is_already_a_string_goes_out_unchanged", () => {
+  const chat = new providers.Chat()
+  const items: Array<Dict> = [{ role: "tool", tool_call_id: "call_1", content: "README.md" }]
+  const agent = {
+    cfg: { api_base: "https://gateway.example/v1", model: "m", send_reasoning: "auto" },
+    prompt: "sys",
+    items,
+    tools: []
+  }
+  expect((chat.body(agent).messages as Array<Dict>).filter((m) => m.role === "tool")).toEqual(items)
+})
+
+it.effect("iter_sse yields what the Python reader yields, however the bytes are split", () =>
+  Effect.gen(function*() {
+    const raw = new Uint8Array([
+      ...new TextEncoder().encode("\ufeffdata: a\r\n: comment\ndata: b\rc\n\nevent: x\ndata: y\ndata:z\n\ndata: "),
+      0xff,
+      ...new TextEncoder().encode(" tail\nretry: 5\nid: 7")
+    ])
+    const expected = [[null, "b\rc"], ["x", "y\nz"], [null, "\ufffd tail"]]
+    for (const size of [1, 2, 3, 7, raw.length]) {
+      const chunks: Array<Uint8Array> = []
+      for (let at = 0; at < raw.length; at += size) chunks.push(raw.slice(at, at + size))
+      const events = yield* Stream.runCollect(providers.iter_sse(Stream.fromIterable(chunks)))
+      expect(Array.from(events)).toEqual(expected)
+    }
+  }))

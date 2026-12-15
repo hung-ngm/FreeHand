@@ -173,7 +173,7 @@ on all six targets?", which decides how ticket 31 is built. This is a throwaway 
 
 ### 05: Tracer bullet: one text-only turn through the compiled runtime
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** the compiled runtime binary, started on a session directory, loads the configuration, prompt and task,
 sends one Chat Completions request, reads the streamed reply, writes the transcript, journal, state and result, and
@@ -194,10 +194,10 @@ exits 0. Its request is byte-identical to the Python runtime's.
 
 **Verify**
 
-- [ ] Passes conformance: the text-only Chat Completions scenario, with `--impl=binary` and in comparison mode.
-- [ ] The first request body and headers are byte-identical between the two implementations.
-- [ ] The transcript written by the binary is byte-identical to Python's after normalisation.
-- [ ] The JSON helper's test passes against captured Python output containing non-ASCII text and nested objects.
+- [x] Passes conformance: the text-only Chat Completions scenario, with `--impl=binary` and in comparison mode.
+- [x] The first request body and headers are byte-identical between the two implementations.
+- [x] The transcript written by the binary is byte-identical to Python's after normalisation.
+- [x] The JSON helper's test passes against captured Python output containing non-ASCII text and nested objects.
 
 ### 06: The bash tool and the tool loop
 

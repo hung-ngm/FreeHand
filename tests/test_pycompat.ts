@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
+import { DEFAULT_CONFIG, tool_specs } from "../src/freehand/runtime/agent.ts"
 import {
   dumps,
   float_,
@@ -80,6 +81,14 @@ describe("dumps writes what Python's json.dumps writes", () => {
     const text = "{\"a\": 1.0, \"b\": 1, \"c\": 12345678901234567890, \"d\": -0, \"e\": 1e5, " +
       "\"f\": \"\\u00e9\\ud83d\\ude00\", \"g\": [true, null], \"h\": -0.0, \"i\": 1E-3}"
     expect(dumps(loads(text))).toBe(python.loads_dumps)
+  })
+
+  it("writes the default config.json byte for byte", () => {
+    expect(dumps(DEFAULT_CONFIG, { indent: 1, ensure_ascii: false }) + "\n").toBe(python.default_config)
+  })
+
+  it("writes the bash tool specification byte for byte", () => {
+    expect(dumps(tool_specs("conformance"))).toBe(python.tools)
   })
 })
 

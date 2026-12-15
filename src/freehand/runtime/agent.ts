@@ -1,0 +1,923 @@
+import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
+import * as BunHttpClient from "@effect/platform-bun/BunHttpClient"
+import * as BunRuntime from "@effect/platform-bun/BunRuntime"
+import * as BunStdio from "@effect/platform-bun/BunStdio"
+import * as Clock from "effect/Clock"
+import * as ConfigProvider from "effect/ConfigProvider"
+import * as Digest from "effect/crypto/Digest"
+import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as FileSystem from "effect/FileSystem"
+import * as HttpClient from "effect/http/HttpClient"
+import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
+import * as Runtime from "effect/Runtime"
+import * as Stdio from "effect/Stdio"
+import * as Stream from "effect/Stream"
+import { version } from "../../../package.json"
+import * as _auth from "./auth.ts"
+import * as _trace from "./calltrace.ts"
+import * as _compaction from "./compaction.ts"
+import * as _providers from "./providers.ts"
+import {
+  type Dict,
+  dict_of,
+  dict_update,
+  dumps,
+  field,
+  float_,
+  format_fixed,
+  getenv,
+  getpwuid,
+  group_thousands,
+  is_number,
+  isDict,
+  loads,
+  path_join,
+  pure_path,
+  py_eq,
+  py_float,
+  py_head,
+  py_int,
+  py_iter,
+  py_or,
+  py_str,
+  py_strip,
+  read_text,
+  round_,
+  rstrip,
+  truthy,
+  unported,
+  utf8_decode,
+  utf8_encode
+} from "./pycompat.ts"
+
+export const StreamFailure = _providers.StreamFailure
+export const StreamInterrupted = _providers.StreamInterrupted
+export const iter_sse = _providers.iter_sse
+
+export const VERSION: string = version
+export const H: Effect.Effect<string> = Effect.map(
+  getenv("FREEHAND_SESSION"),
+  (value) => pure_path(value ?? "/freehand")
+)
+
+const _per_million = (inp: number, cached: number, write: number, out: number): Dict => ({
+  input: inp / 1e6,
+  cached_input: cached / 1e6,
+  cache_write: write / 1e6,
+  output: out / 1e6
+})
+
+export const LONG_CONTEXT_ABOVE = 272_000
+export const PRICING: Record<string, Dict> = {
+  "gpt-6.2-astra": { ..._per_million(8, 0.40, 10, 40), long: _per_million(16, 0.80, 20, 60) },
+  "gpt-6.2-sol": { ..._per_million(2, 0.10, 2.50, 10), long: _per_million(4, 0.20, 5, 15) },
+  "gpt-6.1-sol": { ..._per_million(2, 0.10, 2.50, 10), long: _per_million(4, 0.20, 5, 15) },
+  "gpt-6.1-terra": { ..._per_million(1, 0.05, 1.25, 5), long: _per_million(2, 0.10, 2.50, 7.50) },
+  "gpt-6-astra": { ..._per_million(10, 1, 12.50, 50), long: _per_million(20, 2, 25, 75) },
+  "gpt-6-sol": { ..._per_million(2, 0.20, 2.50, 10), long: _per_million(4, 0.40, 5, 15) },
+  "gpt-6-luna": { ..._per_million(0.10, 0.01, 0.125, 0.50), long: _per_million(0.20, 0.02, 0.25, 0.75) },
+  "gpt-5.6-sol": { ..._per_million(4, 0.40, 5, 20), long: _per_million(8, 0.80, 10, 30) },
+  "gpt-5.6-terra": { ..._per_million(2, 0.20, 2.50, 12), long: _per_million(4, 0.40, 5, 18) },
+  "gpt-5.6-luna": { ..._per_million(0.20, 0.02, 0.25, 1.20), long: _per_million(0.40, 0.04, 0.50, 1.80) },
+  "claude-fable-5-2": _per_million(8, 0.20, 10, 40),
+  "claude-fable-5-1": _per_million(10, 0.25, 12.50, 50),
+  "claude-fable-5": _per_million(10, 1, 12.50, 50),
+  "claude-opus-5-5": _per_million(4, 0.20, 5, 20),
+  "claude-opus-5": _per_million(5, 0.50, 6.25, 25),
+  "claude-opus-4-8": _per_million(5, 0.50, 6.25, 25),
+  "claude-opus-4-7": _per_million(5, 0.50, 6.25, 25),
+  "claude-opus-4-6": _per_million(5, 0.50, 6.25, 25),
+  "claude-sonnet-4-6": _per_million(3, 0.30, 3.75, 15),
+  "claude-sonnet-5-5": _per_million(2, 0.20, 2.50, 10),
+  "claude-sonnet-5": _per_million(2, 0.20, 2.50, 10),
+  "claude-haiku-5-5": { ..._per_million(0.10, 0.01, 0.125, 0.50), long: _per_million(0.50, 0.05, 0.625, 2.50),
+    long_above: 100_000 },
+  "claude-haiku-4-5": _per_million(1, 0.10, 1.25, 5),
+  "claude-sonnet-4-5": _per_million(3, 0.30, 3.75, 15),
+  "claude-opus-4-5": _per_million(5, 0.50, 6.25, 25),
+  "gemini-4-neon": _per_million(3.00, 0.15, 3.00, 15.00),
+  "gemini-4-hydrogen": _per_million(1.50, 0.075, 1.50, 7.50),
+  "gemini-4-carbon": _per_million(2.00, 0.10, 2.00, 10.00),
+  "gemini-4-argon": _per_million(2.00, 0.10, 2.00, 10.00),
+  "gemini-2.5-pro": { ..._per_million(1.25, 0.125, 1.25, 10), long: _per_million(2.50, 0.25, 2.50, 15),
+    long_above: 200_000 },
+  "gemini-2.5-flash": _per_million(0.30, 0.03, 0.30, 2.50),
+  "gemini-2.5-flash-lite": _per_million(0.10, 0.01, 0.10, 0.40),
+  "deepseek-v4-pro": _per_million(0.66, 0.022, 0.66, 1.98),
+  "deepseek-v4.1-flash": _per_million(0.15, 0.003, 0.15, 0.60),
+  "deepseek-v4-flash": _per_million(0.15, 0.003, 0.15, 0.60),
+  "deepseek-chat": _per_million(0.28, 0.028, 0.28, 0.42),
+  "deepseek-reasoner": _per_million(0.28, 0.028, 0.28, 0.42),
+  "kimi-k3.1-pro": _per_million(2.00, 0.20, 2.00, 10.00),
+  "kimi-k3": _per_million(2.00, 0.20, 3.00, 10.00),
+  "kimi-k2.7-code": _per_million(0.60, 0.10, 0.60, 3.50),
+  "kimi-k2.6": _per_million(0.60, 0.10, 0.60, 3.00),
+  "qwen3.8-max": _per_million(2.00, 0.25, 2.50, 6.00),
+  "qwen3.8-flash": _per_million(0.15, 0.016, 0.20, 0.47),
+  "glm-5.3": _per_million(1.40, 0.26, 1.40, 4.40),
+  "glm-5": _per_million(1.00, 0.20, 1.00, 3.20),
+  "glm-4.7": _per_million(0.60, 0.11, 0.60, 2.20),
+  "minimax-m3": { ..._per_million(0.30, 0.06, 0.30, 1.20), long: _per_million(0.60, 0.12, 0.60, 2.40),
+    long_above: 512_000 },
+  "minimax-m3.1-flash": _per_million(0.15, 0.015, 0.15, 0.60),
+  "mistral-large-4": _per_million(0.70, 0.07, 0.70, 2.10),
+  "gpt-oss-120b": _per_million(0.15, 0.075, 0.15, 0.60),
+  "grok-4.7": { ..._per_million(2.00, 0.50, 2.00, 6.00), long: _per_million(4.00, 1.00, 4.00, 12.00),
+    long_above: 200_000 },
+  "grok-4": _per_million(3.00, 0.75, 3.00, 15.00),
+
+}
+
+export const cached_pricing = (model: string): Effect.Effect<Dict | null, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const raw = yield* fs.readFile(path_join(yield* _auth.home, "models.json")).pipe(Effect.option)
+    if (Option.isNone(raw)) return null
+    let data: unknown
+    try {
+      data = loads(read_text(raw.value))
+    } catch {
+      return null
+    }
+    const models = isDict(data) ? field(data, "models") : null
+    if (!isDict(models)) return null
+    const bm = base_model(model)
+    for (const key of [model, bm, bm.toLowerCase()]) {
+      const entry = field(models, key)
+      if (isDict(entry) && isDict(field(entry, "pricing"))) return entry.pricing as Dict
+    }
+    return null
+  })
+
+const FAMILIES = ["claude-", "gemini-", "deepseek-", "kimi-", "qwen", "glm-", "minimax-", "grok-"]
+
+export const base_model = (model: unknown): string => {
+  const name = py_str(py_or(model, "")).split("@", 1)[0]!
+  const slug = name.slice(name.lastIndexOf("/") + 1).split(":", 1)[0]!
+  const low = slug.toLowerCase()
+  if (Object.hasOwn(PRICING, low)) return low
+  for (const fam of FAMILIES) {
+    const i = low.indexOf(fam)
+    if (i >= 0) return low.slice(i)
+  }
+  let best: string | null = null
+  for (const key of Object.keys(PRICING)) {
+    if (low.endsWith(`-${key}`) && (best === null || key.length > best.length)) best = key
+  }
+  return best ?? slug
+}
+
+export const DEFAULT_CONFIG: Dict = {
+  model: "gpt-6-astra",
+  api_base: "https://api.openai.com/v1",
+  provider: "openai-responses",
+  api_key_env: "OPENAI_API_KEY",
+  auth: "auto",
+  stream: true,
+  prompt_cache_key: true,
+  reasoning_effort: "high",
+  reasoning_summary: null,
+  service_tier: null,
+  progress_updates: false,
+  max_output_tokens: null,
+  parallel_tool_calls: true,
+  keep_reasoning_items: true,
+  compaction: { ..._compaction.DEFAULTS },
+  workdir: "/app",
+  bash_timeout_s: 120,
+  tool_output_max_chars: 40000,
+  image_max_bytes: 4000000,
+  status_line: true,
+  max_turns: 1000,
+  max_cost_usd: null,
+  pricing_per_token: null,
+  context_window: null,
+  shell_environment_policy: null,
+  send_reasoning: "auto",
+  request_extra: null,
+  accounts: null,
+  retry_budget_s: null,
+  request_max_retries: 4,
+  stream_max_retries: 5,
+  unbounded_connection_retries: true,
+  stream_idle_timeout_ms: 300000,
+  _doc: {
+    model: "logical model name sent to the API (the proxy at api_base maps it to deployments)",
+    api_base: "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
+    provider: "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
+    api_key_env: "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
+    auth:
+      "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there is " +
+      "one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an access " +
+      "token from the Google Cloud sign-in (Vertex AI)",
+    stream: "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
+    prompt_cache_key:
+      "send the session ID as prompt_cache_key and as the session_id header, so the provider routes every turn of " +
+      "the session to the same prompt cache",
+    reasoning_effort: "low | medium | high: reasoning effort of every model call",
+    reasoning_summary: "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
+    service_tier: "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
+    progress_updates: "progress instructions and bounded silence reminders; interactive sessions default to true",
+    max_output_tokens: "cap on output tokens per model call; null = no cap",
+    parallel_tool_calls: "whether the model may emit several tool calls in one turn (they run in order)",
+    keep_reasoning_items: "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
+    workdir: "cwd of bash and the base for relative paths",
+    bash_timeout_s: "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+    tool_output_max_chars:
+      "a tool result longer than this is truncated in the middle in the transcript; the full text is saved under " +
+      "log/outputs/",
+    image_max_bytes: "largest image file attached from the person's message (pasted, dropped or named)",
+    status_line: "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
+    max_turns: "maximum loop iterations per run or user message; null = unlimited",
+    max_cost_usd: "the loop stops when the accumulated cost exceeds this; null = unlimited",
+    pricing_per_token:
+      "USD per token used for the cost shown to you: input, cached_input, output and optionally cache_write " +
+      "(default: the input rate); null = the built-in price of the model (a gateway prefix such as gw- is " +
+      "ignored), or no cost shown when the model is unknown",
+    context_window: "the model's context window in tokens, shown to you in the status line; null = not shown",
+    shell_environment_policy:
+      "Subprocess env filter: inherit (all|core|none), ignore_default_excludes, exclude, include_only, set",
+    send_reasoning: "openai-chat: auto | true | false: send earlier reasoning back where the model expects it",
+    request_extra: "openai-chat: extra request fields for the service, e.g. {\"reasoning\": {\"effort\": \"high\"}}",
+    retry_budget_s:
+      "optional cap on accumulated retry waits per model call, excluding request time; null = use retry counts and " +
+      "keep waiting for a lost network",
+    request_max_retries: "HTTP request retries (0-100, default 4)",
+    stream_max_retries: "stream reconnection retries per transport (0-100, default 5)",
+    unbounded_connection_retries: "keep waiting for failed remote connections until cancelled",
+    stream_idle_timeout_ms: "milliseconds without response data before reconnecting (default 300000)",
+    accounts:
+      "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is requested as " +
+      "gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks"
+  }
+}
+
+export const tool_specs = (user = "root"): Array<Dict> => {
+  const specs = _tool_specs(user)
+  const params = specs[0]!.parameters as Dict
+  const properties = params.properties as Dict
+  properties.description = {
+    type: "string",
+    description:
+      "Required: a clear, concise description of what this command does, in active voice and in the person's " +
+      "language. Never use words like 'complex' or 'risk'; just describe what it does. Use plain words, not " +
+      "internal reasoning. Do not echo the command's text, flags or file paths: the person often reads this " +
+      "description without seeing the command. For simple commands (git, npm, standard CLI tools), keep it brief " +
+      "(about 5–10 English words, or similarly concise in the person's language): ls → 'List files in current " +
+      "directory'; git status → 'Show working tree status'; npm install → 'Install package dependencies'. For " +
+      "commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to clarify what they " +
+      "do: find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; git reset --hard " +
+      "origin/main → 'Discard all local changes and match remote main'; curl -s url | jq '.data[]' → 'Fetch JSON " +
+      "from URL and extract data array elements'."
+  }
+  const required = params.required as Array<string>
+  required.push("description")
+  return specs
+}
+
+const _tool_specs = (user: string): Array<Dict> => [
+  {
+    type: "function",
+    name: "bash",
+    description:
+      `Run a bash command (bash -lc) as ${user} in the workdir from config.json. Returns combined stdout+stderr and ` +
+      "the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job " +
+      "that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later.",
+    parameters: {
+      type: "object",
+      properties: {
+        command: { type: "string" },
+        timeout_s: { type: "integer", description: "seconds before the command is killed" }
+      },
+      required: ["command"],
+      additionalProperties: false
+    }
+  }
+]
+
+export const TOOLS: Array<Dict> = tool_specs("root")
+
+export const now: Effect.Effect<number> = Effect.map(Clock.currentTimeMillis, (millis) => millis / 1000)
+
+export const sha = (data: Uint8Array): Effect.Effect<string, never, Digest.Digest> =>
+  Effect.gen(function*() {
+    const digest = yield* Digest.Digest
+    return yield* digest.digestHex(Digest.sha256, data)
+  })
+
+const read_optional = (path: string): Effect.Effect<Uint8Array | null, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    return yield* fs.readFile(path).pipe(
+      Effect.catch((error) => error.reason._tag === "NotFound" ? Effect.succeed(null) : Effect.die(error))
+    )
+  })
+
+export const read_json = (path: string, fallback: unknown): Effect.Effect<unknown, never, FileSystem.FileSystem> =>
+  Effect.map(read_optional(path), (raw) => (raw === null ? fallback : loads(read_text(raw))))
+
+export const write_json = (path: string, data: unknown): Effect.Effect<Uint8Array, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const raw = utf8_encode(dumps(data, { indent: 1, ensure_ascii: false }) + "\n")
+    const tmp = `${path}.tmp`
+    yield* fs.writeFile(tmp, raw).pipe(Effect.orDie)
+    yield* fs.rename(tmp, path).pipe(Effect.orDie)
+    return raw
+  })
+
+export const src_hash = (src: string): Effect.Effect<string, never, FileSystem.FileSystem | Digest.Digest> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    return yield* sha(yield* fs.readFile(src).pipe(Effect.orDie))
+  })
+
+const append = (path: string, text: string): Effect.Effect<void, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    yield* fs.writeFile(path, utf8_encode(text), { flag: "a" }).pipe(Effect.orDie)
+  })
+
+const clock_text = (millis: number): string => {
+  const date = new Date(millis)
+  return [date.getHours(), date.getMinutes(), date.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":")
+}
+
+export const getuser: Effect.Effect<string, never, FileSystem.FileSystem> = Effect.gen(function*() {
+  for (const name of ["LOGNAME", "USER", "LNAME", "USERNAME"]) {
+    const value = yield* getenv(name)
+    if (value) return value
+  }
+  const uid = process.getuid?.()
+  const entry = uid === undefined ? null : yield* getpwuid(uid)
+  return entry === null ? "the current user" : entry[0]!
+})
+
+export const plan_signs = (cfg: Dict): Effect.Effect<boolean> =>
+  Effect.gen(function*() {
+    if (py_str(py_or(field(cfg, "provider"), _providers.RESPONSES)) !== _providers.RESPONSES) return false
+    const mode = py_str(py_or(field(cfg, "auth"), "auto"))
+    if (mode !== "auto") return mode === "chatgpt"
+    const fallback = _providers.get(_providers.RESPONSES)
+    const api_base = py_str(py_or(field(cfg, "api_base"), fallback.api_base))
+    if (rstrip(api_base, "/") !== rstrip(fallback.api_base, "/")) return false
+    const env = field(cfg, "api_key_env")
+    if (truthy(env) && !py_eq(env, fallback.api_key_env) && (yield* _providers.api_key(py_str(env)))) return false
+    return unported(13, "the ChatGPT sign-in")
+  })
+
+type Listener = (kind: string, data: Dict) => void
+
+export class Agent implements _providers.SendAgent, _compaction.CompactionAgent {
+  readonly user_agent: string = `freehand/${VERSION}`
+  readonly h: string
+  readonly log_dir: string
+  readonly state_dir: string
+  readonly out_dir: string
+  cfg: Dict = { ...DEFAULT_CONFIG }
+  prompt = ""
+  items: Array<Dict> = []
+  transcript_sha = ""
+  saved_len = 0
+  saved_bytes = 0
+  edited_pending = false
+  context_est: number | null = null
+  notes: Array<string> = []
+  state_loaded = false
+  meta: Dict
+  stream_listener: Listener | null = null
+  _pending_summaries: Array<string> = []
+  _inbox: Array<readonly [string, Array<Dict>]> = []
+  readonly trace: _trace.Trace
+  _req: number | null = null
+  _summary = ""
+  _compacting = false
+  request_ends: Array<number> = []
+  observer: Listener | null = null
+  log_to_stderr = true
+  readonly user: string
+  provider: _providers.Provider = _providers.get(null)
+  _no_stream_options = false
+  _response_started = false
+  _retry_waited = 0
+
+  constructor(root: string, t0: number, session_id: string, user: string) {
+    this.h = root
+    this.log_dir = path_join(root, "log")
+    this.state_dir = path_join(root, ".state")
+    this.out_dir = path_join(this.log_dir, "outputs")
+    this.meta = {
+      turn: 0,
+      t0: float_(t0),
+      status: "running",
+      finish_summary: null,
+      model_calls: 0,
+      input_tokens: 0,
+      cached_tokens: 0,
+      cache_write_tokens: 0,
+      output_tokens: 0,
+      reasoning_tokens: 0,
+      cost_usd: float_(0),
+      last_context_tokens: 0,
+      model_latency_s: float_(0),
+      throttle_waits: 0,
+      throttle_wait_s: float_(0),
+      tool_calls: 0,
+      bash_calls: 0,
+      patches: 0,
+      images: 0,
+      restarts: 0,
+      crashes: 0,
+      transcript_edits: 0,
+      config_reloads: 0,
+      prompt_reloads: 0,
+      src_hash: "",
+      transcript_sha: "",
+      version: VERSION,
+      cost_known: true,
+      session_id,
+      auth: null
+    }
+    this.trace = new _trace.Trace(_trace.trace_dir(root))
+    this.user = user
+  }
+
+  static make(root?: string): Effect.Effect<Agent, never, FileSystem.FileSystem> {
+    return Effect.gen(function*() {
+      const h = root ?? (yield* H)
+      const fs = yield* FileSystem.FileSystem
+      for (const d of [path_join(h, "log"), path_join(h, ".state"), path_join(h, "log/outputs")]) {
+        yield* fs.makeDirectory(d, { recursive: true }).pipe(Effect.orDie)
+      }
+      const user = yield* getuser
+      return new Agent(h, yield* now, crypto.randomUUID().replaceAll("-", ""), user)
+    })
+  }
+
+  get tools(): Array<Dict> {
+    return tool_specs(this.user)
+  }
+
+  log(msg: string): Effect.Effect<void, never, FileSystem.FileSystem | Stdio.Stdio> {
+    return Effect.gen({ self: this }, function*() {
+      const line = `${clock_text(yield* Clock.currentTimeMillis)} ${msg}`
+      yield* append(path_join(this.log_dir, "harness.log"), line + "\n")
+      if (this.log_to_stderr) {
+        const stdio = yield* Stdio.Stdio
+        yield* Stream.run(Stream.make(line + "\n"), stdio.stderr()).pipe(Effect.orDie)
+      }
+      this.observe("log", { message: msg })
+    })
+  }
+
+  observe(kind: string, data: Dict): void {
+    if (this.observer) {
+      try {
+        this.observer(kind, data)
+      } catch {
+        return
+      }
+    }
+  }
+
+  take_pending(limit: number | null = null): Array<readonly [string, Array<Dict>]> {
+    return this._inbox.splice(0, limit ?? this._inbox.length)
+  }
+
+  _on_stream(kind: string, data: Dict): void {
+    if (this._compacting) return
+    if (kind === "response.reasoning_summary_text.delta") {
+      this._summary += py_str(py_or(field(data, "delta"), ""))
+    } else if (kind === "response.reasoning_summary_part.done" && this._summary) {
+      this.trace.note(this._req, "summary", { text: this._summary })
+      this._pending_summaries.push(py_head(this._summary, 20000))
+      this._summary = ""
+    }
+    if (this.stream_listener) this.stream_listener(kind, data)
+    this.observe("stream", { event: kind, data })
+  }
+
+  journal(kind: string, fields: Dict = {}): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const rec: Dict = { ts: float_(round_(yield* now, 3)), turn: this.meta.turn, kind }
+      dict_update(rec, fields)
+      yield* append(path_join(this.log_dir, "journal.jsonl"), dumps(rec, { ensure_ascii: false }) + "\n")
+    })
+  }
+
+  load_config(): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const p = path_join(this.h, "config.json")
+      const raw = (yield* read_optional(p)) ?? (yield* write_json(p, DEFAULT_CONFIG))
+      let data: Dict
+      try {
+        const parsed = loads(utf8_decode(raw))
+        if (!isDict(parsed)) throw new Error("config.json must be a JSON object")
+        _compaction.validate(field(parsed, "compaction"))
+        if (Object.hasOwn(parsed, "progress_updates") && typeof parsed.progress_updates !== "boolean") {
+          throw new Error("progress_updates must be true or false")
+        }
+        data = parsed
+      } catch (exc) {
+        return unported(14, `a config.json that is not valid (${exc instanceof Error ? exc.message : String(exc)})`)
+      }
+      const cfg: Dict = { ...DEFAULT_CONFIG }
+      dict_update(cfg, data)
+      if (!truthy(field(data, "api_key_env"))) cfg.api_key_env = null
+      this.cfg = cfg
+    })
+  }
+
+  load_prompt(): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const fs = yield* FileSystem.FileSystem
+      const p = path_join(this.h, "prompt.md")
+      let raw = yield* read_optional(p)
+      if (raw === null) {
+        raw = utf8_encode("You are a coding agent.\n")
+        yield* fs.writeFile(p, raw).pipe(Effect.orDie)
+      }
+      const transcript = path_join(this.h, "transcript.json")
+      this.prompt = utf8_decode(raw)
+        .replaceAll("{transcript_path}", () => transcript)
+        .replaceAll("{image_part}", () => this.provider.image_part)
+      if (field(this.cfg, "progress_updates") === true) unported(19, "progress updates")
+    })
+  }
+
+  append_note(text: string): void {
+    this.provider.add_note(this, text)
+  }
+
+  flush_notes(): void {
+    if (this.notes.length > 0) {
+      this.append_note(this.notes.join("\n"))
+      this.notes = []
+    }
+  }
+
+  handle_refusal(resp: Dict): string | null {
+    let details = field(resp, "refusal")
+    const output = field(resp, "output")
+    if (details === null && Array.isArray(output)) {
+      for (const item of output) {
+        const entry = dict_of(item)
+        if (
+          field(entry, "type") === "message" &&
+          py_iter(py_or(field(entry, "content"), [])).some((part) => field(dict_of(part), "type") === "refusal")
+        ) {
+          details = { type: "refusal" }
+          break
+        }
+      }
+    }
+    if (details === null) return null
+    return unported(14, "a response that the model's safety classifier refused")
+  }
+
+  save_transcript(good = true): Effect.Effect<void, never, FileSystem.FileSystem | Digest.Digest> {
+    return Effect.gen({ self: this }, function*() {
+      const fs = yield* FileSystem.FileSystem
+      this.meta.transcript_edit_pending = this.edited_pending
+      const transcript = path_join(this.h, "transcript.json")
+      const raw = yield* write_json(transcript, { items: this.items })
+      this.saved_bytes = raw.length
+      this.transcript_sha = yield* sha(raw)
+      this.saved_len = this.items.length
+      this.meta.transcript_sha = this.transcript_sha
+      if (good && !this.edited_pending) {
+        yield* fs.copyFile(transcript, path_join(this.state_dir, "transcript.last_good.json")).pipe(Effect.orDie)
+      }
+    })
+  }
+
+  load_transcript_if_edited(
+    when = "before the call"
+  ): Effect.Effect<void, never, FileSystem.FileSystem | Digest.Digest> {
+    return Effect.gen({ self: this }, function*() {
+      const raw = yield* read_optional(path_join(this.h, "transcript.json"))
+      if (raw === null) return
+      if ((yield* sha(raw)) === this.transcript_sha) return
+      return unported(14, `adopting an edited transcript.json (${when})`)
+    })
+  }
+
+  save_meta(): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      this.meta.elapsed_s = float_(round_((yield* now) - py_float(this.meta.t0), 1))
+      yield* write_json(path_join(this.state_dir, "meta.json"), this.meta)
+    })
+  }
+
+  load_state(): Effect.Effect<boolean, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const meta = yield* read_json(path_join(this.state_dir, "meta.json"), null)
+      if (!truthy(meta)) return false
+      return unported(15, "resuming a session from its saved state")
+    })
+  }
+
+  credentials(_force_refresh = false): Effect.Effect<readonly [string | null, string]> {
+    return Effect.gen({ self: this }, function*() {
+      if (this.provider.name === _providers.COPILOT) return [null, "copilot"] as const
+      const mode = py_str(py_or(field(this.cfg, "auth"), "auto"))
+      if (mode === "google") return unported(13, "the Google Cloud sign-in")
+      if (yield* plan_signs(this.cfg)) return unported(13, "the ChatGPT sign-in")
+      if (mode === "auto" || mode === "api_key") {
+        const key = yield* _providers.api_key(_providers.key_env(this.cfg, this.provider))
+        if (key) return [key, "api_key"] as const
+      }
+      return [null, "none"] as const
+    })
+  }
+
+  _send_once(
+    token: string | null,
+    kind: string
+  ): Effect.Effect<Dict, _providers.SendError, FileSystem.FileSystem | HttpClient.HttpClient> {
+    return Effect.gen({ self: this }, function*() {
+      const t1 = yield* now
+      this._req = null
+      this._summary = ""
+      this._pending_summaries = []
+      this._response_started = false
+      const out = yield* this.provider.send(this, token, kind)
+      out._latency_s = (yield* now) - t1
+      const extra: Dict = {}
+      for (const k of ["incomplete_details", "refusal", "stop_reason"]) {
+        if (truthy(field(out, k))) extra[k] = out[k]
+      }
+      this._outcome(true, {
+        latency_s: float_(round_(out._latency_s as number, 3)),
+        status: field(out, "status"),
+        output: field(out, "output"),
+        usage: field(out, "usage"),
+        ...extra
+      })
+      for (const summary of this._pending_summaries) yield* this.journal("reasoning", { text: summary })
+      this._pending_summaries = []
+      return out
+    })
+  }
+
+  _send_request(
+    token: string | null,
+    kind: string
+  ): Effect.Effect<Dict, never, FileSystem.FileSystem | HttpClient.HttpClient> {
+    return this._send_once(token, kind).pipe(
+      Effect.catch((exc) =>
+        Effect.sync(() => unported(8, `retrying or reporting a failed model call (${exc.message})`))
+      )
+    )
+  }
+
+  call_model(): Effect.Effect<Dict, never, FileSystem.FileSystem | HttpClient.HttpClient> {
+    return Effect.gen({ self: this }, function*() {
+      this._retry_waited = 0
+      const [token, kind] = yield* this.credentials(false)
+      this.meta.auth = kind
+      return yield* this._send_request(token, kind)
+    })
+  }
+
+  sending(body: Dict, key: string, cache_points: ReadonlyArray<number> | null = null): void {
+    this._req = this.trace.request(body, key, this.meta.turn as number, cache_points)
+  }
+
+  _outcome(ok: boolean, fields: Dict): void {
+    if (this._req !== null) this.trace.response(this._req, ok, fields)
+  }
+
+  account(resp: Dict): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const u = dict_of(py_or(field(resp, "usage"), {}))
+      const input_details = dict_of(py_or(field(u, "input_tokens_details"), {}))
+      const inp = py_int(py_or(field(u, "input_tokens"), 0))
+      const cached = py_int(py_or(field(input_details, "cached_tokens"), 0))
+      const written = py_int(py_or(field(input_details, "cache_write_tokens"), 0))
+      const out = py_int(py_or(field(u, "output_tokens"), 0))
+      const output_details = dict_of(py_or(field(u, "output_tokens_details"), {}))
+      const reasoning = py_int(py_or(field(output_details, "reasoning_tokens"), 0))
+      const priced = py_str(field(this.cfg, "model"))
+      let pr = field(this.cfg, "pricing_per_token")
+      if (!truthy(pr)) pr = field(PRICING, base_model(priced))
+      if (!truthy(pr)) pr = yield* cached_pricing(priced)
+      const m = this.meta
+      const reported_cost = field(u, "cost_usd")
+      let cost: number
+      let has_cost: boolean
+      if (truthy(pr)) {
+        const p = dict_of(pr)
+        const long_above = py_int(py_or(field(p, "long_above"), LONG_CONTEXT_ABOVE))
+        const rate = dict_of(truthy(field(p, "long")) && inp > long_above ? p.long : p)
+        const plain = Math.max(inp - cached - written, 0)
+        cost = plain * py_float(field(rate, "input", 0)) + cached * py_float(field(rate, "cached_input", 0)) +
+          written * py_float(field(rate, "cache_write", field(rate, "input", 0))) +
+          out * py_float(field(rate, "output", 0))
+        has_cost = true
+      } else if (is_number(reported_cost)) {
+        cost = py_float(reported_cost)
+        has_cost = true
+      } else {
+        cost = 0
+        has_cost = false
+        m.cost_known = false
+      }
+      m.model_calls = (m.model_calls as number) + 1
+      m.input_tokens = (m.input_tokens as number) + inp
+      m.cached_tokens = (m.cached_tokens as number) + cached
+      m.cache_write_tokens = (field(m, "cache_write_tokens", 0) as number) + written
+      m.output_tokens = (m.output_tokens as number) + out
+      m.reasoning_tokens = (m.reasoning_tokens as number) + reasoning
+      m.cost_usd = float_(round_(py_float(m.cost_usd) + cost, 6))
+      m.last_context_tokens = inp
+      this.context_est = null
+      const latency = py_float(py_or(field(resp, "_latency_s"), 0))
+      m.model_latency_s = float_(round_(py_float(m.model_latency_s) + latency, 1))
+      yield* this.journal("model_call", {
+        request: this._req,
+        model: field(resp, "model"),
+        request_model: priced,
+        ...(this._compacting ? { purpose: "compaction" } : {}),
+        status: field(resp, "status"),
+        input_tokens: inp,
+        cached_tokens: cached,
+        cache_write_tokens: written,
+        output_tokens: out,
+        reasoning_tokens: reasoning,
+        cost_usd: has_cost ? float_(round_(cost, 6)) : null,
+        latency_s: float_(round_(latency, 1)),
+        incomplete: field(resp, "incomplete_details")
+      })
+    })
+  }
+
+  compact_context(force = false): boolean {
+    const opts = _compaction.settings(this.cfg)
+    const before = _compaction.context_tokens(this)
+    const limit = _compaction.threshold(this.cfg, truthy(opts.enabled) ? opts : { ...opts, threshold_tokens: null })
+    if (!force && (limit === null || before <= limit)) return false
+    return unported(18, "compacting the context")
+  }
+
+  _session_lock(): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const fs = yield* FileSystem.FileSystem
+      yield* fs.makeDirectory(this.state_dir, { recursive: true }).pipe(Effect.orDie)
+      yield* fs.writeFile(path_join(this.state_dir, "session.lock"), new Uint8Array(), { flag: "a" }).pipe(Effect.orDie)
+    })
+  }
+
+  status_line(): Effect.Effect<string> {
+    return Effect.map(now, (t) => {
+      const m = this.meta
+      const cost = truthy(field(m, "cost_known", true)) ? ` | $${format_fixed(py_float(m.cost_usd), 2)}` : ""
+      const context_window = field(this.cfg, "context_window")
+      const window = truthy(context_window) ? ` / ${group_thousands(py_int(context_window))}` : ""
+      const count = (key: string) => group_thousands(m[key] as number)
+      return `[harness] turn ${py_str(m.turn)} | context ${count("last_context_tokens")}${window} tokens | ` +
+        `total in ${count("input_tokens")} (cached ${count("cached_tokens")}) out ${count("output_tokens")}${cost} | ` +
+        `${format_fixed((t - py_float(m.t0)) / 60, 1)} min elapsed`
+    })
+  }
+
+  finish(
+    status: string,
+    summary: string
+  ): Effect.Effect<void, never, FileSystem.FileSystem | Stdio.Stdio | Digest.Digest> {
+    return Effect.gen({ self: this }, function*() {
+      const fs = yield* FileSystem.FileSystem
+      this.meta.status = status
+      this.meta.finish_summary = summary
+      yield* fs.writeFileString(path_join(this.log_dir, "result.md"), `# ${status}\n\n${summary}\n`).pipe(Effect.orDie)
+      yield* this.journal("finish", { status, summary: py_head(summary, 2000) })
+      yield* this.save_transcript()
+      yield* this.save_meta()
+      const cost = truthy(field(this.meta, "cost_known", true))
+        ? `$${format_fixed(py_float(this.meta.cost_usd), 2)}`
+        : "cost unknown"
+      yield* this.log(`finished: ${status} after ${py_str(this.meta.turn)} turns, ${cost}`)
+    })
+  }
+
+  start(): Effect.Effect<boolean, never, FileSystem.FileSystem | Digest.Digest> {
+    return Effect.gen({ self: this }, function*() {
+      const resumed = yield* this.load_state()
+      this.state_loaded = true
+      yield* this.load_config()
+      this.provider = _providers.get(field(this.cfg, "provider"))
+      yield* this.load_prompt()
+      this.meta.src_hash = yield* src_hash(process.execPath)
+      return resumed
+    })
+  }
+
+  run(): Effect.Effect<number, never, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this._session_lock()
+      const resumed = yield* this.start()
+      if (!resumed) {
+        const raw = yield* read_optional(path_join(this.h, "task.md"))
+        const task = raw === null ? "No task given." : read_text(raw)
+        this.items = [this.provider.user([{ type: "input_text", text: task }])]
+        yield* this.save_transcript()
+        const cfg = this.cfg
+        yield* this.log(
+          `start: model=${py_str(cfg.model)} effort=${py_str(cfg.reasoning_effort)} api=${py_str(cfg.api_base)}`
+        )
+      }
+      const [status, summary] = yield* this.run_turn(false)
+      yield* this.finish(status, summary)
+      return status === "error" || status === "stopped_usage_limit" ? 1 : 0
+    })
+  }
+
+  run_turn(interactive = false): Effect.Effect<readonly [string, string], never, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      const start_turn = this.meta.turn as number
+      if (field(this.cfg, "progress_updates") === true) return unported(19, "progress reminders")
+      while (true) {
+        const m = this.meta
+        const max_turns = field(this.cfg, "max_turns")
+        if ((m.turn as number) - start_turn >= py_int(py_or(max_turns, 10 ** 9))) {
+          return ["stopped_max_turns", `max_turns=${py_str(max_turns)} reached`] as const
+        }
+        const max_cost = field(this.cfg, "max_cost_usd")
+        if (truthy(max_cost) && py_float(m.cost_usd) >= py_float(max_cost)) {
+          return ["stopped_max_cost", `max_cost_usd=${py_str(max_cost)} reached`] as const
+        }
+        yield* this.load_transcript_if_edited()
+        this.flush_notes()
+        for (const [text, images] of this.take_pending()) {
+          this.items.push(this.provider.user([{ type: "input_text", text }, ...images]))
+          yield* this.journal("user", { text, queued: true, images: images.length })
+          this.observe("delivered", { text, images })
+        }
+        m.turn = (m.turn as number) + 1
+        this.compact_context()
+        if (truthy(max_cost) && py_float(m.cost_usd) >= py_float(max_cost)) {
+          return ["stopped_max_cost", `max_cost_usd=${py_str(max_cost)} reached`] as const
+        }
+        this.observe("model_call", { turn: m.turn })
+        const checkpoint = truthy(_compaction.settings(this.cfg).enabled) ? _compaction.usage_checkpoint(this) : null
+        const resp = yield* this.call_model()
+        this.edited_pending = false
+        if (truthy(field(resp, "_steered"))) return unported(11, "messages steered into a running call")
+        yield* this.account(resp)
+        if (checkpoint !== null) this.meta.compaction_usage = { ...checkpoint, tokens: m.last_context_tokens }
+        this.handle_refusal(resp)
+        const keep_reasoning = truthy(field(this.cfg, "keep_reasoning_items", true))
+        const [new_items, calls, reply] = this.provider.digest(resp, keep_reasoning)
+        if (calls.length === 0 && !py_strip(reply) && field(resp, "status") !== "incomplete") {
+          return unported(8, "retrying after a reply with no text and no tool calls")
+        }
+        this.items.push(...new_items)
+        if (field(resp, "status") === "incomplete") {
+          this.notes.push(`[harness] the model response was cut off: ${dumps(field(resp, "incomplete_details"))}`)
+        }
+        if (reply) yield* this.journal("assistant", { text: reply })
+        if (truthy(field(resp, "input_transformations"))) {
+          yield* this.journal("input_transformations", { entries: resp.input_transformations })
+        }
+        if (calls.length > 0) return unported(6, "running the model's tool calls")
+        yield* this.load_transcript_if_edited("mid-turn")
+        this.flush_notes()
+        if (truthy(field(this.cfg, "status_line", true))) this.append_note(yield* this.status_line())
+        yield* this.save_transcript()
+        yield* this.save_meta()
+        const line = yield* this.status_line()
+        yield* this.log(`${line.slice(10)} | ${calls.length} tool calls | ${this.items.length} items`)
+        if (field(resp, "status") !== "incomplete") return [interactive ? "replied" : "done", reply] as const
+      }
+    })
+  }
+}
+
+export type AgentServices = FileSystem.FileSystem | Stdio.Stdio | Digest.Digest | HttpClient.HttpClient
+
+export const main: Effect.Effect<number, never, AgentServices> = Effect.gen(function*() {
+  const agent = yield* Agent.make()
+  return yield* agent.run()
+})
+
+export const layer = Layer.mergeAll(
+  BunFileSystem.layer,
+  BunStdio.layer,
+  BunHttpClient.layer,
+  Digest.layerWebCrypto,
+  ConfigProvider.layer(ConfigProvider.fromEnv({ preserveEmptyStrings: true }))
+)
+
+if (import.meta.main) {
+  BunRuntime.runMain(
+    main.pipe(Effect.provideService(HttpClient.TracerPropagationEnabled, false), Effect.provide(layer)),
+    {
+      teardown: (exit, onExit) =>
+        Exit.isSuccess(exit) && typeof exit.value === "number"
+          ? onExit(exit.value)
+          : Runtime.defaultTeardown(exit, onExit)
+    }
+  )
+}
