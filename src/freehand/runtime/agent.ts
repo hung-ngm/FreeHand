@@ -328,10 +328,28 @@ export const write_json = (path: string, data: unknown): Effect.Effect<Uint8Arra
     return raw
   })
 
+const RUNTIME_DIR = import.meta.dirname
+
+const by_parts = (a: ReadonlyArray<string>, b: ReadonlyArray<string>): number => {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] !== b[i]) return a[i]! < b[i]! ? -1 : 1
+  }
+  return a.length - b.length
+}
+
 export const src_hash = (src: string): Effect.Effect<string, never, FileSystem.FileSystem | Digest.Digest> =>
   Effect.gen(function*() {
     const fs = yield* FileSystem.FileSystem
-    return yield* sha(yield* fs.readFile(src).pipe(Effect.orDie))
+    const names = yield* fs.readDirectory(src, { recursive: true }).pipe(Effect.orDie)
+    const chunks: Array<Uint8Array> = []
+    for (const parts of names.map((name) => name.split("/")).sort(by_parts)) {
+      const name = parts.join("/")
+      const p = path_join(src, name)
+      const info = yield* Effect.option(fs.stat(p))
+      if (parts.includes("__pycache__") || Option.getOrUndefined(info)?.type !== "File") continue
+      chunks.push(utf8_encode(name), yield* fs.readFile(p).pipe(Effect.orDie))
+    }
+    return yield* sha(_providers.concat(chunks))
   })
 
 const append = (path: string, text: string): Effect.Effect<void, never, FileSystem.FileSystem> =>
@@ -809,7 +827,10 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       yield* this.load_config()
       this.provider = _providers.get(field(this.cfg, "provider"))
       yield* this.load_prompt()
-      this.meta.src_hash = yield* src_hash(process.execPath)
+      const fs = yield* FileSystem.FileSystem
+      this.meta.src_hash = yield* Bun.isStandaloneExecutable
+        ? Effect.flatMap(fs.readFile(process.execPath).pipe(Effect.orDie), sha)
+        : src_hash(RUNTIME_DIR)
       return resumed
     })
   }

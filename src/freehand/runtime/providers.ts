@@ -92,7 +92,7 @@ export type SendError =
 
 const NEWLINE = 0x0a
 
-const concat = (parts: ReadonlyArray<Uint8Array>): Uint8Array => {
+export const concat = (parts: ReadonlyArray<Uint8Array>): Uint8Array => {
   if (parts.length === 1) return parts[0]!
   const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0))
   let offset = 0
