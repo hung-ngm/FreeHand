@@ -142,7 +142,7 @@ every module that has been ported.
 
 ### 04: Spike: terminal interface inside a compiled executable
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** a recorded answer to "can Effect's UI layer with its OpenTUI host be compiled into one Bun executable
 on all six targets?", which decides how ticket 31 is built. This is a throwaway prototype; no product code lands.
@@ -160,8 +160,8 @@ on all six targets?", which decides how ticket 31 is built. This is a throwaway 
 
 **Verify**
 
-- [ ] The ADR exists, states the result per target, and names the approach ticket 31 will use.
-- [ ] No prototype code remains in the tree.
+- [x] The ADR exists, states the result per target, and names the approach ticket 31 will use.
+- [x] No prototype code remains in the tree.
 
 ---
 
