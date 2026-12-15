@@ -1,0 +1,90 @@
+POST /chat/completions
+accept-encoding: identity
+connection: close
+content-length: <body length>
+content-type: application/json
+host: <server>
+user-agent: freehand/<version>
+
+{"model": "fake",
+ "messages": [{"role": "system",
+ "content": "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n
+\n
+Tool: bash.\n
+\n
+Your editable context is stored in <tmp>/session/transcript.json. The framework writes it after every turn. You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next. Good context management should reduce overhead and remove irrelevant information from the context so you can stay more focused and do better work. To view an image, add it as an image_url part to <tmp>/session/transcript.json; you will see it on the next turn.\n
+\n
+After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.\n
+"},
+ {"role": "user",
+ "content": "Run a command that fails.\n
+"},
+ {"role": "assistant",
+ "content": "Trying a few things.",
+ "tool_calls": [{"id": "call_0_0",
+ "type": "function",
+ "function": {"name": "bash",
+ "arguments": "{\"command\": \"echo to-stdout; echo to-stderr >&2; exit 3\"}"}},
+ {"id": "call_0_1",
+ "type": "function",
+ "function": {"name": "bash",
+ "arguments": "{\"timeout_s\": 5}"}},
+ {"id": "call_0_2",
+ "type": "function",
+ "function": {"name": "bash",
+ "arguments": "\"ls\""}},
+ {"id": "call_0_3",
+ "type": "function",
+ "function": {"name": "bash",
+ "arguments": "{\"command\": \"true\", \"timeout_s\": 0}"}},
+ {"id": "call_0_4",
+ "type": "function",
+ "function": {"name": "bash",
+ "arguments": "{\"command\": \"true\", \"timeout_s\": \"soon\"}"}},
+ {"id": "call_0_5",
+ "type": "function",
+ "function": {"name": "bash",
+ "arguments": "{\"command\": \"true\", \"timeout_s\": [1]}"}},
+ {"id": "call_0_6",
+ "type": "function",
+ "function": {"name": "view_image",
+ "arguments": "{\"path\": \"img.png\"}"}}]},
+ {"role": "tool",
+ "tool_call_id": "call_0_0",
+ "content": "to-stdout\n
+to-stderr\n
+[exit 3, <seconds>s]"},
+ {"role": "tool",
+ "tool_call_id": "call_0_1",
+ "content": "bash: missing or invalid argument(s) command; nothing was run. Received: {\"timeout_s\": 5}"},
+ {"role": "tool",
+ "tool_call_id": "call_0_2",
+ "content": "bash: arguments must be a JSON object; nothing was run"},
+ {"role": "tool",
+ "tool_call_id": "call_0_3",
+ "content": "bash: timeout_s must be between 1 and 86400 seconds, got 0; the command was not run"},
+ {"role": "tool",
+ "tool_call_id": "call_0_4",
+ "content": "bash: timeout_s must be a number of seconds; nothing was run"},
+ {"role": "tool",
+ "tool_call_id": "call_0_5",
+ "content": "bash: timeout_s must be a number of seconds; nothing was run"},
+ {"role": "tool",
+ "tool_call_id": "call_0_6",
+ "content": "unknown tool view_image"},
+ {"role": "user",
+ "content": "[harness] turn 1 | context 1,000 tokens | total in 1,000 (cached 800) out 30 | $0.00 | <minutes> min elapsed"}],
+ "tools": [{"type": "function",
+ "function": {"name": "bash",
+ "description": "Run a bash command (bash -lc) as conformance in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later.",
+ "parameters": {"type": "object",
+ "properties": {"command": {"type": "string"},
+ "timeout_s": {"type": "integer",
+ "description": "seconds before the command is killed"},
+ "description": {"type": "string",
+ "description": "Required: a clear, concise description of what this command does, in active voice and in the person's language. Never use words like 'complex' or 'risk'; just describe what it does. Use plain words, not internal reasoning. Do not echo the command's text, flags or file paths: the person often reads this description without seeing the command. For simple commands (git, npm, standard CLI tools), keep it brief (about 5\u201310 English words, or similarly concise in the person's language): ls \u2192 'List files in current directory'; git status \u2192 'Show working tree status'; npm install \u2192 'Install package dependencies'. For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to clarify what they do: find . -name '*.tmp' -delete \u2192 'Find and delete temporary files recursively'; git reset --hard origin/main \u2192 'Discard all local changes and match remote main'; curl -s url | jq '.data[]' \u2192 'Fetch JSON from URL and extract data array elements'."}},
+ "required": ["command",
+ "description"],
+ "additionalProperties": false}}}],
+ "stream": true,
+ "stream_options": {"include_usage": true}}

@@ -1,16 +1,23 @@
+import * as BunChildProcessSpawner from "@effect/platform-bun/BunChildProcessSpawner"
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
 import * as BunHttpClient from "@effect/platform-bun/BunHttpClient"
+import * as BunPath from "@effect/platform-bun/BunPath"
 import * as BunRuntime from "@effect/platform-bun/BunRuntime"
 import * as BunStdio from "@effect/platform-bun/BunStdio"
 import * as Clock from "effect/Clock"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Digest from "effect/crypto/Digest"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
+import type * as PlatformError from "effect/PlatformError"
+import * as Predicate from "effect/Predicate"
+import * as ChildProcess from "effect/process/ChildProcess"
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Runtime from "effect/Runtime"
 import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
@@ -24,6 +31,8 @@ import {
   dict_of,
   dict_update,
   dumps,
+  environ,
+  exception_text,
   field,
   float_,
   format_fixed,
@@ -32,25 +41,32 @@ import {
   group_thousands,
   is_number,
   isDict,
+  json_error,
   loads,
   path_join,
   pure_path,
   py_eq,
+  py_error,
   py_float,
   py_head,
   py_int,
   py_iter,
+  py_len,
   py_or,
   py_str,
   py_strip,
+  py_tail,
   read_text,
   round_,
   rstrip,
+  signal_number,
   truthy,
   unported,
   utf8_decode,
-  utf8_encode
+  utf8_encode,
+  which
 } from "./pycompat.ts"
+import * as _shellenv from "./shellenv.ts"
 
 export const StreamFailure = _providers.StreamFailure
 export const StreamInterrupted = _providers.StreamInterrupted
@@ -386,6 +402,82 @@ export const plan_signs = (cfg: Dict): Effect.Effect<boolean> =>
     return unported(13, "the ChatGPT sign-in")
   })
 
+export const REQUIRED_ARGS: Record<string, ReadonlyArray<string>> = { bash: ["command"] }
+
+export const invalid_arguments = (name: unknown, args: unknown): string | null => {
+  if (!isDict(args)) return `${py_str(name)}: arguments must be a JSON object; nothing was run`
+  const required = Object.hasOwn(REQUIRED_ARGS, py_str(name)) ? REQUIRED_ARGS[py_str(name)]! : []
+  const missing = required.filter((k) => typeof field(args, k) !== "string")
+  if (missing.length > 0) {
+    return `${py_str(name)}: missing or invalid argument(s) ${missing.join(", ")}; nothing was run. ` +
+      `Received: ${py_head(dumps(args), 500)}`
+  }
+  const t = name === "bash" ? field(args, "timeout_s") : null
+  if (t !== null && !(is_number(t) || (typeof t === "string" && /^\p{Nd}+$/u.test(py_strip(t))))) {
+    return "bash: timeout_s must be a number of seconds; nothing was run"
+  }
+  return null
+}
+
+export const truncate_middle = (text: string, limit: number, full_path: string | null): string => {
+  const size = py_len(text)
+  if (limit <= 0 || size <= limit) return text
+  const head = Math.floor(limit / 2)
+  const tail = limit - head
+  const removed = size - head - tail
+  const where = full_path ? `; full output: ${full_path}` : ""
+  return py_head(text, head) + `\n…[${removed} chars truncated${where}]…\n` + py_tail(text, tail)
+}
+
+const exit_code = (status: ChildProcessSpawner.ExitStatus): number =>
+  status._tag === "Exited" ? status.code : -signal_number(status.signal)
+
+const read_range = (
+  file: FileSystem.File,
+  position: number,
+  size: number
+): Effect.Effect<Uint8Array, PlatformError.PlatformError> =>
+  Effect.gen(function*() {
+    const chunks: Array<Uint8Array> = []
+    let done = 0
+    while (done < size) {
+      const chunk = yield* file.readAlloc(size - done, { position: BigInt(position + done) })
+      if (Option.isNone(chunk) || chunk.value.length === 0) break
+      chunks.push(chunk.value)
+      done += chunk.value.length
+    }
+    const out = new Uint8Array(done)
+    let at = 0
+    for (const chunk of chunks) {
+      out.set(chunk, at)
+      at += chunk.length
+    }
+    return out
+  })
+
+const read_output = (outfile: string): Effect.Effect<Uint8Array, PlatformError.PlatformError, FileSystem.FileSystem> =>
+  Effect.scoped(Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const file = yield* fs.open(outfile, { flag: "r" })
+    const size = Number((yield* file.stat).size)
+    if (size <= 4_000_000) return yield* read_range(file, 0, size)
+    const head = yield* read_range(file, 0, 2_000_000)
+    const marker = utf8_encode(`\n…[${size - 4_000_000} bytes omitted here; full output: ${outfile}]…\n`)
+    const tail = yield* read_range(file, size - 2_000_000, 2_000_000)
+    const out = new Uint8Array(head.length + marker.length + tail.length)
+    out.set(head, 0)
+    out.set(marker, head.length)
+    out.set(tail, head.length + marker.length)
+    return out
+  }))
+
+const descriptor = (file: FileSystem.File): Effect.Effect<number> =>
+  Predicate.hasProperty(file, "fd") && typeof file.fd === "number"
+    ? Effect.succeed(file.fd)
+    : Effect.die(new Error("the file system gives no descriptor for the command's output file"))
+
+export type ToolServices = FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
+
 type Listener = (kind: string, data: Dict) => void
 
 export class Agent implements _providers.SendAgent, _compaction.CompactionAgent {
@@ -460,6 +552,74 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     }
     this.trace = new _trace.Trace(_trace.trace_dir(root))
     this.user = user
+  }
+
+  out_path(k: number): string {
+    return path_join(this.out_dir, `t${String(this.meta.turn).padStart(3, "0")}_c${k}.txt`)
+  }
+
+  tool_bash(args: Dict, k: number): Effect.Effect<string, PlatformError.PlatformError, ToolServices> {
+    return Effect.gen({ self: this }, function*() {
+      const fs = yield* FileSystem.FileSystem
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      const cmd = py_str(py_or(field(args, "command"), ""))
+      const given = field(args, "timeout_s")
+      const raw_timeout = given !== null ? given : py_or(field(this.cfg, "bash_timeout_s"), 120)
+      let seconds: number
+      try {
+        seconds = py_float(raw_timeout)
+      } catch {
+        seconds = Number.NaN
+      }
+      if (Number.isNaN(seconds)) {
+        return `bash: timeout_s must be a number of seconds, got ${py_head(dumps(raw_timeout), 200)}; ` +
+          "the command was not run"
+      }
+      if (!Number.isFinite(seconds)) throw py_error("OverflowError", "cannot convert float infinity to integer")
+      const timeout = py_int(seconds)
+      if (timeout < 1 || timeout > 86400) {
+        return `bash: timeout_s must be between 1 and 86400 seconds, got ${timeout}; the command was not run`
+      }
+      const cwd = py_str(py_or(field(this.cfg, "workdir"), "/app"))
+      yield* fs.makeDirectory(cwd, { recursive: true })
+      const outfile = this.out_path(k)
+      const env = _shellenv.filter_env(yield* environ, field(this.cfg, "shell_environment_policy"))
+      env.FREEHAND_SESSION = this.h
+      const t1 = yield* now
+      const shell = (yield* which("bash")) ?? (yield* which("sh")) ?? "bash"
+      const prefix = `$ ${cmd}\n`
+      yield* fs.writeFile(outfile, utf8_encode(prefix))
+      const [rc, killed] = yield* Effect.scoped(Effect.gen(function*() {
+        const fd = yield* descriptor(yield* fs.open(outfile, { flag: "a" }))
+        const handle = yield* spawner.spawn(
+          ChildProcess.make(shell, ["-lc", cmd], { cwd, env, stdin: "ignore", stdout: fd, stderr: fd })
+        )
+        yield* handle.unref
+        const kill = Effect.ignore(Effect.try(() => globalThis.process.kill(-handle.pid, "SIGKILL")))
+        const status = yield* handle.exitStatus.pipe(
+          Effect.timeoutOption(Duration.seconds(timeout)),
+          Effect.onInterrupt(() => Effect.andThen(kill, Effect.ignore(handle.exitStatus)))
+        )
+        if (Option.isSome(status)) return [exit_code(status.value), false] as const
+        yield* kill
+        return [exit_code(yield* handle.exitStatus), true] as const
+      }))
+      const dur = (yield* now) - t1
+      let text = utf8_decode(yield* read_output(outfile), "replace")
+      if (text.startsWith(prefix)) text = text.slice(prefix.length)
+      this.meta.bash_calls = (this.meta.bash_calls as number) + 1
+      yield* this.journal("tool_result", {
+        tool: "bash",
+        exit_code: rc,
+        killed,
+        duration_s: float_(round_(dur, 1)),
+        chars: py_len(text),
+        output: outfile
+      })
+      const shown = truncate_middle(text, py_int(py_or(field(this.cfg, "tool_output_max_chars"), 40000)), outfile)
+      const tail = killed ? `[killed after ${timeout}s timeout]` : `[exit ${rc}, ${format_fixed(dur, 1)}s]`
+      return (py_strip(shown) ? rstrip(shown, "\n") + "\n" : "") + tail
+    })
   }
 
   static make(root?: string): Effect.Effect<Agent, never, FileSystem.FileSystem> {
@@ -902,7 +1062,43 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         if (truthy(field(resp, "input_transformations"))) {
           yield* this.journal("input_transformations", { entries: resp.input_transformations })
         }
-        if (calls.length > 0) return unported(6, "running the model's tool calls")
+        for (const [index, call] of calls.entries()) {
+          const k = index + 1
+          const name = field(call, "name")
+          const raw = py_str(py_or(field(call, "arguments"), "{}"))
+          let args: unknown
+          let result: string | null
+          try {
+            args = loads(raw)
+            const invalid = field(call, "invalid")
+            result = truthy(invalid) ? py_str(invalid) : invalid_arguments(name, args)
+          } catch (error) {
+            args = {}
+            const reason = json_error(raw) ?? (error instanceof Error ? error.message : py_str(error))
+            result = `${py_str(name)}: arguments are not valid JSON (${reason})`
+          }
+          m.tool_calls = (m.tool_calls as number) + 1
+          yield* this.journal("tool_call", { tool: name, args: dumps(args, { ensure_ascii: false }) })
+          this.observe("tool_start", {
+            name,
+            args,
+            output: name === "bash" && result === null ? this.out_path(k) : null
+          })
+          if (result === null) {
+            const run = name === "bash"
+              ? this.tool_bash(args as Dict, k)
+              : Effect.succeed(`unknown tool ${py_str(name)}`)
+            result = yield* run.pipe(
+              Effect.orDie,
+              Effect.catchDefect((defect) => {
+                const text = `${py_str(name)}: the tool call failed (${exception_text(defect)})`
+                return Effect.as(this.journal("tool_error", { tool: name, error: py_head(text, 3000) }), text)
+              })
+            )
+          }
+          this.items.push(this.provider.tool_result(field(call, "call_id"), result))
+          this.observe("tool_end", { name, args, result })
+        }
         yield* this.load_transcript_if_edited("mid-turn")
         this.flush_notes()
         if (truthy(field(this.cfg, "status_line", true))) this.append_note(yield* this.status_line())
@@ -910,13 +1106,20 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         yield* this.save_meta()
         const line = yield* this.status_line()
         yield* this.log(`${line.slice(10)} | ${calls.length} tool calls | ${this.items.length} items`)
-        if (field(resp, "status") !== "incomplete") return [interactive ? "replied" : "done", reply] as const
+        if (calls.length === 0 && field(resp, "status") !== "incomplete") {
+          return [interactive ? "replied" : "done", reply] as const
+        }
       }
     })
   }
 }
 
-export type AgentServices = FileSystem.FileSystem | Stdio.Stdio | Digest.Digest | HttpClient.HttpClient
+export type AgentServices =
+  | FileSystem.FileSystem
+  | Stdio.Stdio
+  | Digest.Digest
+  | HttpClient.HttpClient
+  | ChildProcessSpawner.ChildProcessSpawner
 
 export const main: Effect.Effect<number, never, AgentServices> = Effect.gen(function*() {
   const agent = yield* Agent.make()
@@ -925,6 +1128,7 @@ export const main: Effect.Effect<number, never, AgentServices> = Effect.gen(func
 
 export const layer = Layer.mergeAll(
   BunFileSystem.layer,
+  BunChildProcessSpawner.layer.pipe(Layer.provide(Layer.merge(BunFileSystem.layer, BunPath.layer))),
   BunStdio.layer,
   BunHttpClient.layer,
   Digest.layerWebCrypto,
