@@ -18,12 +18,13 @@ from test_mcp import STDIO_SERVER
 
 def test_runtime_and_desktop_versions_match_the_package():
     assert agent.VERSION == freehand.__version__
-    desktop = Path(__file__).resolve().parents[1] / "desktop"
-    package = json.loads((desktop / "package.json").read_text())
-    lock = json.loads((desktop / "package-lock.json").read_text())
-    assert package["version"] == freehand.__version__
-    assert lock["version"] == freehand.__version__
-    assert lock["packages"][""]["version"] == freehand.__version__
+    root = Path(__file__).resolve().parents[1]
+    version = json.loads((root / "package.json").read_text())["version"]
+    package = json.loads((root / "desktop" / "package.json").read_text())
+    lock = json.loads((root / "desktop" / "package-lock.json").read_text())
+    assert package["version"] == version
+    assert lock["version"] == version
+    assert lock["packages"][""]["version"] == version
 
 
 DEBIAN_CA = "/etc/ssl/certs/ca-certificates.crt"

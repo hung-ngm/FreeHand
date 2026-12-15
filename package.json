@@ -1,0 +1,27 @@
+{
+  "name": "freehand",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.4",
+  "scripts": {
+    "lint": "oxlint --deny-warnings -f unix src tests scripts vitest.config.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun --bun vitest run",
+    "check:deps": "bun scripts/check-deps.ts",
+    "check:tests": "bun scripts/check-tests.ts",
+    "build:runtime": "bun build --compile src/freehand/runtime/placeholder.ts --outfile build/freehand-runtime",
+    "build": "bun build --compile src/freehand/runtime/placeholder.ts --outfile build/freehand"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.2.1",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@effect/vitest": "4.2.1",
+    "@types/bun": "1.4.5",
+    "oxlint": "1.98.0",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

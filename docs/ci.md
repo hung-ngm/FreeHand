@@ -5,7 +5,7 @@ The release workflows reuse it **on the release commit**, not on an unrelated gr
 
 ```text
 change scope ──┐
-quick checks ──┴─► core + browser + runtime/install/dependencies ──► CI result
+quick checks ──┴─► core + browser + typescript + runtime/install/dependencies ──► CI result
 ```
 
 ## What runs
@@ -15,6 +15,7 @@ quick checks ──┴─► core + browser + runtime/install/dependencies ─�
 | Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
 | Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
 | Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards, on Python 3.10 |
+| TypeScript | Lint, type-check, tests, dependency and test-name checks, both compiled executables: Linux/macOS |
 | Runtime / install / dependencies | Python 3.9 imports, installer smoke test, desktop dependency audit/contracts |
 | CI result | Always runs; verifies that every applicable job succeeded and writes a readable summary |
 
@@ -51,6 +52,7 @@ uv run pytest -q                                  # everything, as before
 uv run pytest -q --suite=core --durations=20       # no Chrome needed
 uv run pytest -q --suite=browser --require-browser --shard=2/3 --durations=20
 uv run pytest -q tests/test_ci.py tests/test_release_workflows.py
+bun install --frozen-lockfile && bun run lint && bun run typecheck && bun run test
 ```
 
 All test functions and fixtures constructing a `CDPPage` request the shared `chrome_binary` fixture. Tests depending
