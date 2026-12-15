@@ -105,7 +105,9 @@ service received and what was left in the session directory. It passes against t
 3. Add an `--impl` option with values `python` (run the Python runtime as the container does) and `binary` (run the
    executable from `build:runtime`). Skip `binary` with a clear message when the executable is missing.
 4. Add a normaliser for values that legitimately differ between runs: timestamps, durations, random identifiers,
-   temporary paths, and the runtime source hash. Everything else is compared exactly.
+   temporary paths, the runtime source hash, and the FreeHand version (the user agent `freehand/<version>` and the
+   `"version"` in `.state/meta.json`), which differs between the implementations until ticket 34: the Python
+   runtime reports 0.1.5 and the binary 0.2.0. Everything else is compared exactly.
 5. Add a comparison mode that runs a scenario against both implementations and diffs requests and files.
 6. Write the first scenario: one turn, text reply, no tool calls, Chat Completions provider.
 
