@@ -28,7 +28,7 @@ After each turn the framework appends one line with the turn number, the current
  {"id": "call_0_1",
  "type": "function",
  "function": {"name": "bash",
- "arguments": "{\"command\": \"ls; pwd\", \"timeout_s\": \"5\"}"}}]},
+ "arguments": "{\"command\": \"ls; basename \\\"$PWD\\\"\", \"timeout_s\": \"5\"}"}}]},
  {"role": "tool",
  "tool_call_id": "call_0_0",
  "content": "h\u00e9llo \u2603\n
@@ -36,7 +36,7 @@ After each turn the framework appends one line with the turn number, the current
  {"role": "tool",
  "tool_call_id": "call_0_1",
  "content": "hello.txt\n
-<tmp>/work\n
+work\n
 [exit 0, <seconds>s]"},
  {"role": "user",
  "content": "[harness] turn 1 | context 1,000 tokens | total in 1,000 (cached 800) out 30 | $0.00 | <minutes> min elapsed"}],
