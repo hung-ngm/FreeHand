@@ -119,7 +119,7 @@ service received and what was left in the session directory. It passes against t
 
 ### 03: Test-name parity check
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** `bun run check:tests` tells a contributor exactly which Python tests have no TypeScript counterpart for
 every module that has been ported.
@@ -136,9 +136,9 @@ every module that has been ported.
 
 **Verify**
 
-- [ ] With no TypeScript tests yet, the command passes and reports every file as not yet ported.
-- [ ] Adding a TypeScript twin with one test missing makes it fail and name the missing test.
-- [ ] Adding that test to the exemption list with a reason makes it pass and shows it as exempt.
+- [x] With no TypeScript tests yet, the command passes and reports every file as not yet ported.
+- [x] Adding a TypeScript twin with one test missing makes it fail and name the missing test.
+- [x] Adding that test to the exemption list with a reason makes it pass and shows it as exempt.
 
 ### 04: Spike: terminal interface inside a compiled executable
 

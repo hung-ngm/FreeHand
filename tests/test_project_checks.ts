@@ -6,19 +6,24 @@ import desktopLock from "../desktop/package-lock.json"
 import desktopManifest from "../desktop/package.json"
 import { version } from "../package.json"
 
-const checkDependencies = (files: Record<string, string>) => {
-  const root = mkdtempSync(join(tmpdir(), "check-deps-"))
+const runOnFiles = (script: string, files: Record<string, string>, directory = "") => {
+  const root = mkdtempSync(join(tmpdir(), "project-checks-"))
   try {
     for (const [path, source] of Object.entries(files)) {
       mkdirSync(dirname(join(root, path)), { recursive: true })
       writeFileSync(join(root, path), source)
     }
-    const run = Bun.spawnSync([process.execPath, "scripts/check-deps.ts", join(root, "runtime")])
-    return { exitCode: run.exitCode, stderr: run.stderr.toString() }
+    const run = Bun.spawnSync([process.execPath, script, join(root, directory)])
+    return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() }
   } finally {
     rmSync(root, { recursive: true })
   }
 }
+
+const checkDependencies = (files: Record<string, string>) => runOnFiles("scripts/check-deps.ts", files, "runtime")
+
+const checkTests = (files: Record<string, string>) =>
+  runOnFiles("scripts/check-tests.ts", { "scripts/check-tests-exemptions.json": "{}\n", ...files })
 
 describe("check:deps", () => {
   it("passes when the runtime imports only effect and its Bun platform package", () => {
@@ -35,7 +40,7 @@ describe("check:deps", () => {
       ].join("\n"),
       "runtime/nested/helper.ts": "export { Effect as helper } from \"effect\"\n",
       "meta.json": "{\"meta\": 1}\n"
-    })).toEqual({ exitCode: 0, stderr: "" })
+    })).toEqual({ exitCode: 0, stdout: "", stderr: "" })
   })
 
   it("fails and names every other package a runtime module imports", () => {
@@ -55,6 +60,95 @@ describe("check:deps", () => {
     })
     expect(result.exitCode).toBe(1)
     expect(result.stderr).toContain("session.ts imports \"rich\"")
+  })
+})
+
+const partlyPorted = {
+  "tests/test_alpha.py": [
+    "import pytest",
+    "",
+    "def helper():",
+    "    def test_nested():",
+    "        pass",
+    "",
+    "def test_plain():",
+    "    pass",
+    "",
+    "async def test_async():",
+    "    pass",
+    "",
+    "@pytest.mark.parametrize(\"value\", [1, 2])",
+    "def test_parametrized(value):",
+    "    pass",
+    "",
+    "def test_missing():",
+    "    pass",
+    ""
+  ].join("\n"),
+  "tests/test_alpha.ts": [
+    "import { describe, it } from \"@effect/vitest\"",
+    "import { Effect } from \"effect\"",
+    "",
+    "describe(\"alpha\", () => {",
+    "  it(\"test_plain\", () => {})",
+    "  it.effect('test_async', () => Effect.void)",
+    "  it.each([1, 2])(`test_parametrized`, () => {})",
+    "  it.todo(\"test_missing\")",
+    "})",
+    ""
+  ].join("\n")
+}
+
+describe("check:tests", () => {
+  it("passes and reports every Python test file as not yet ported while none has a TypeScript twin", () => {
+    expect(checkTests({
+      "tests/test_alpha.py": "def test_one():\n    pass\n",
+      "tests/conformance/test_beta.py": "def test_one():\n    pass\n",
+      "tests/test_gamma.ts": "it(\"test_one\", () => {})\n"
+    })).toEqual({
+      exitCode: 0,
+      stdout: [
+        "Not yet ported: tests/conformance/test_beta.py",
+        "Not yet ported: tests/test_alpha.py",
+        "Files in scope: 0, not yet ported: 2, tests matched: 0, exempt: 0, missing: 0",
+        ""
+      ].join("\n"),
+      stderr: ""
+    })
+  })
+
+  it("fails and names the Python test its TypeScript twin lacks", () => {
+    expect(checkTests(partlyPorted)).toEqual({
+      exitCode: 1,
+      stdout: "Files in scope: 1, not yet ported: 0, tests matched: 3, exempt: 0, missing: 1\n",
+      stderr: "Missing: tests/test_alpha.py::test_missing has no it(\"test_missing\", ...) in tests/test_alpha.ts\n"
+    })
+  })
+
+  it("passes and shows the missing test as exempt once the exemption list gives a reason", () => {
+    expect(checkTests({
+      ...partlyPorted,
+      "scripts/check-tests-exemptions.json": JSON.stringify({
+        "tests/test_alpha.py::test_missing": "It checks a Python-only detail"
+      })
+    })).toEqual({
+      exitCode: 0,
+      stdout: [
+        "Exempt: tests/test_alpha.py::test_missing (It checks a Python-only detail)",
+        "Files in scope: 1, not yet ported: 0, tests matched: 3, exempt: 1, missing: 0",
+        ""
+      ].join("\n"),
+      stderr: ""
+    })
+  })
+
+  it("fails when an exemption gives no reason", () => {
+    const result = checkTests({
+      ...partlyPorted,
+      "scripts/check-tests-exemptions.json": JSON.stringify({ "tests/test_alpha.py::test_missing": " " })
+    })
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain("tests/test_alpha.py::test_missing needs a reason")
   })
 })
 
