@@ -170,11 +170,16 @@ jobs:
       - run: bun run check:tests
       - run: bun run build:runtime
       - run: bun run build
-      - name: Compiled executables print the manifest version
+      - name: The compiled command line prints the manifest version
         run: |
           version=$(bun --print 'require("./package.json").version')
-          test "$(build/freehand-runtime)" = "$version"
           test "$(build/freehand)" = "$version"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv sync --locked --extra dev --python 3.10
+      - name: The compiled runtime passes the conformance scenarios
+        run: |
+          uv run --no-sync pytest -q tests/conformance --impl=binary
+          uv run --no-sync pytest -q tests/conformance --impl=compare
 
   install-script:
     needs: [scope, quality]
