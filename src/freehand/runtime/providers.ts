@@ -1,11 +1,15 @@
 import * as Clock from "effect/Clock"
+import type * as Digest from "effect/crypto/Digest"
 import * as Data from "effect/Data"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import type * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientError from "effect/http/HttpClientError"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Predicate from "effect/Predicate"
+import * as Semaphore from "effect/Semaphore"
+import type * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
 import {
   type Dict,
@@ -13,6 +17,7 @@ import {
   dict_set,
   dict_update,
   dumps,
+  errno_text,
   field,
   format_g,
   getenv,
@@ -42,6 +47,7 @@ import {
   utf8_encode,
   uuid_text
 } from "./pycompat.ts"
+import * as wsclient from "./wsclient.ts"
 
 export const COPILOT = "copilot"
 export const RESPONSES = "openai-responses"
@@ -106,14 +112,6 @@ export class NetworkError extends Data.TaggedError("NetworkError")<{
 
 export type SendError = StreamFailure | StreamInterrupted | HTTPStatusError | JSONDecodeError | NetworkError
 
-const ERRNO: Record<string, readonly [linux: number, darwin: number, text: string]> = {
-  ECONNREFUSED: [111, 61, "Connection refused"],
-  ECONNRESET: [104, 54, "Connection reset by peer"],
-  ENETUNREACH: [101, 51, "Network is unreachable"],
-  EHOSTUNREACH: [113, 65, "No route to host"],
-  ENETDOWN: [100, 50, "Network is down"]
-}
-
 const VERIFY: Record<string, string> = {
   UNABLE_TO_GET_ISSUER_CERT_LOCALLY: "unable to get local issuer certificate",
   UNABLE_TO_GET_ISSUER_CERT: "unable to get issuer certificate",
@@ -126,11 +124,6 @@ const VERIFY: Record<string, string> = {
 
 const CERTIFICATE = "CERTIFICATE_VERIFY_FAILED] certificate verify failed:"
 
-const errno_text = (code: string): string => {
-  const [linux, darwin, text] = ERRNO[code]!
-  return `[Errno ${process.platform === "darwin" ? darwin : linux}] ${text}`
-}
-
 const network_error = (error: HttpClientError.HttpClientError): Effect.Effect<never, NetworkError> => {
   const reason = error.reason
   if (reason._tag !== "TransportError" && reason._tag !== "DecodeError") return Effect.die(error)
@@ -138,14 +131,14 @@ const network_error = (error: HttpClientError.HttpClientError): Effect.Effect<ne
   const code = Predicate.hasProperty(cause, "code") && typeof cause.code === "string" ? cause.code : ""
   const text = cause instanceof Error ? cause.message : reason.message
   if (reason._tag === "DecodeError") {
-    return Effect.fail(new NetworkError({ kind: "reset", text: errno_text("ECONNRESET") }))
+    return Effect.fail(new NetworkError({ kind: "reset", text: errno_text("ECONNRESET")! }))
   }
-  if (code === "ECONNREFUSED") return Effect.fail(new NetworkError({ kind: "refused", text: errno_text(code) }))
+  if (code === "ECONNREFUSED") return Effect.fail(new NetworkError({ kind: "refused", text: errno_text(code)! }))
   if (code === "ENOTFOUND" || code.startsWith("EAI_") || code === "DNSException") {
     return Effect.fail(new NetworkError({ kind: "dns", text }))
   }
   if (code === "ENETUNREACH" || code === "EHOSTUNREACH" || code === "ENETDOWN") {
-    return Effect.fail(new NetworkError({ kind: "unreachable", text: errno_text(code) }))
+    return Effect.fail(new NetworkError({ kind: "unreachable", text: errno_text(code)! }))
   }
   if (code === "ETIMEDOUT" || code === "ConnectionTimeout" || code === "TimeoutError") {
     return Effect.fail(new NetworkError({ kind: "timeout", text: "timed out" }))
@@ -340,13 +333,32 @@ export interface BodyAgent {
   readonly _no_stream_options?: boolean
 }
 
-export interface SendAgent extends BodyAgent, StreamAgent {
+export type Steer = (text: string) => Effect.Effect<boolean>
+
+export interface SteerAgent {
+  readonly cfg: Dict
+  readonly steerable?: boolean
+  readonly _ws_off?: boolean
+}
+
+export interface SendAgent extends BodyAgent, StreamAgent, SteerAgent {
   readonly meta: Dict
   readonly user_agent: string
   _no_stream_options: boolean
   _response_started: boolean
+  _last_transport: string | null
+  _steer: Steer | null
   sending(body: Dict, key: string): void
+  fallback_http(detail: string): Effect.Effect<void, never, FileSystem.FileSystem | Stdio.Stdio>
+  account(resp: Dict): Effect.Effect<void, never, FileSystem.FileSystem>
 }
+
+export type SendServices =
+  | HttpClient.HttpClient
+  | wsclient.Dialer
+  | Digest.Digest
+  | FileSystem.FileSystem
+  | Stdio.Stdio
 
 export interface NoteAgent {
   readonly items: Array<Dict>
@@ -366,7 +378,7 @@ export interface Provider {
   open_calls(items: ReadonlyArray<Dict>): Array<unknown>
   strip_images(items: Array<Dict>): number
   strip_reasoning(items: Array<Dict>): number
-  send(agent: SendAgent, token: string | null, kind: string): Effect.Effect<Dict, SendError, HttpClient.HttpClient>
+  send(agent: SendAgent, token: string | null, kind: string): Effect.Effect<Dict, SendError, SendServices>
 }
 
 const unported_provider = (ticket: number, name: string) => (): never => unported(ticket, `the ${name} provider`)
@@ -561,7 +573,7 @@ export class Responses implements Provider {
     return body
   }
 
-  send(agent: SendAgent, token: string | null, kind: string): Effect.Effect<Dict, SendError, HttpClient.HttpClient> {
+  send(agent: SendAgent, token: string | null, kind: string): Effect.Effect<Dict, SendError, SendServices> {
     return Effect.gen({ self: this }, function*() {
       const cfg = agent.cfg
       const body = this.body(agent, kind === "chatgpt")
@@ -570,13 +582,200 @@ export class Responses implements Provider {
       if (truthy(field(cfg, "prompt_cache_key", true))) headers.session_id = uuid_text(field(agent.meta, "session_id"))
       const url = rstrip(py_str(field(cfg, "api_base")), "/") + "/responses"
       agent.sending(body, "input")
+      if (this.steerable(agent)) {
+        const sent = yield* this.send_ws(agent, url, headers, body).pipe(
+          Effect.catchTags({
+            HandshakeError: (exc) =>
+              exc.status === 401 || exc.status === 429 || exc.status >= 500
+                ? Effect.flatMap(POST_TIME, (now_s) =>
+                  Effect.fail(
+                    new HTTPStatusError({
+                      status: exc.status,
+                      body: exc.body,
+                      retry_after: _retry_after(exc.headers, now_s)
+                    })
+                  ))
+                : Effect.as(agent.fallback_http(`WebSocket mode refused (HTTP ${exc.status}).`), null),
+            Closed: (exc) => Effect.as(agent.fallback_http(`WebSocket connection failed (${exc.message}).`), null),
+            OSError: (exc) => Effect.as(agent.fallback_http(`WebSocket connection failed (${exc.message}).`), null)
+          })
+        )
+        if (sent !== null) return sent
+      }
+      agent._last_transport = "http"
       agent._response_started = false
       const out = yield* _post(agent, url, headers, body, (lines) =>
         read_stream(lines, (event, data) => agent._on_stream(event, data)))
       return yield* check_json_reply(out, responses_complete)
     })
   }
+
+  steerable(agent: SteerAgent): boolean {
+    const cfg = agent.cfg
+    const setting = field(cfg, "mid_turn_steering", "auto")
+    if (py_in(setting, [false, "off"]) || !truthy(agent.steerable ?? false) || truthy(agent._ws_off ?? false)) {
+      return false
+    }
+    if (py_in(setting, [true, "on"])) return true
+    const host = urlparse_hostname(py_str(py_or(field(cfg, "api_base"), "")))
+    const slug = py_str(py_or(field(cfg, "model"), "")).split("/").at(-1)!.toLowerCase()
+    return host === "api.openai.com" && /^gpt-(?:[6-9]|\d{2,})(?:[.-]|$)/.test(slug)
+  }
+
+  send_ws(
+    agent: SendAgent,
+    url: string,
+    headers: Record<string, string>,
+    body: Dict
+  ): Effect.Effect<
+    Dict,
+    SendError | wsclient.HandshakeError | wsclient.Closed | wsclient.OSError,
+    SendServices
+  > {
+    return Effect.scoped(Effect.gen({ self: this }, function*() {
+      agent._last_transport = "websocket"
+      const ws = yield* wsclient.WebSocket.make(
+        url.startsWith("http") ? "ws" + url.slice("http".length) : url,
+        headers,
+        response_timeout(agent)
+      )
+      agent._response_started = true
+      const request: Dict = Object.fromEntries(
+        Object.entries(body).filter(([key]) => key !== "stream" && key !== "background")
+      )
+      request.type = "response.create"
+      const lock = Semaphore.makeUnsafe(1)
+      const state = {
+        current: null as unknown,
+        pending: [] as Array<string>,
+        accepted: [] as Array<string>,
+        early: [] as Array<string>,
+        open: true
+      }
+      const send_steer = (text: string): Effect.Effect<boolean> =>
+        Effect.match(ws.send_json({ type: "response.steer", previous_response_id: state.current, input: text }), {
+          onFailure: () => false,
+          onSuccess: () => {
+            state.pending.push(text)
+            return true
+          }
+        })
+      const steer: Steer = (text) =>
+        lock.withPermit(Effect.suspend(() => {
+          if (!state.open) return Effect.succeed(false)
+          if (state.current === null) {
+            state.early.push(text)
+            return Effect.succeed(true)
+          }
+          return send_steer(text)
+        }))
+      const output: Array<Dict> = []
+      const consumed: Array<string> = []
+      let items: Array<readonly [number, Dict]> = []
+      let last: Dict | null = null
+      let streaming = true
+      const limit = stall_timeout(agent)
+      yield* Effect.addFinalizer(() =>
+        lock.withPermit(Effect.sync(() => {
+          state.open = false
+        })).pipe(
+          Effect.andThen(Effect.sync(() => {
+            agent._steer = null
+          })),
+          Effect.andThen(ws.close())
+        )
+      )
+      agent._steer = steer
+      yield* ws.send_json(request)
+      let seen = yield* MONOTONIC_MS
+      while (true) {
+        const left = seen + limit * 1000 - (yield* MONOTONIC_MS)
+        const d = yield* Effect.timeoutOrElse(ws.recv_json(), {
+          duration: Math.max(0, left),
+          orElse: () =>
+            Effect.fail(
+              new StreamInterrupted({
+                message: `the WebSocket stalled: only keep-alives and no reply data for ${format_g(limit)} s`
+              })
+            )
+        }).pipe(
+          Effect.catchTags({
+            Closed: (exc) => Effect.fail(closed_early(exc)),
+            OSError: (exc) => Effect.fail(closed_early(exc))
+          })
+        )
+        seen = yield* MONOTONIC_MS
+        if (!isDict(d)) continue
+        const kind = py_str(py_or(field(d, "type"), ""))
+        let ended = false
+        if (kind === "response.steer.accepted") {
+          yield* lock.withPermit(Effect.sync(() => {
+            if (state.pending.length > 0) state.accepted.push(state.pending.shift()!)
+          }))
+        } else if (kind === "response.steer.failed") {
+          yield* lock.withPermit(Effect.sync(() => {
+            state.pending.shift()
+          }))
+        } else {
+          if (kind === "response.created") {
+            yield* lock.withPermit(Effect.gen({ self: this }, function*() {
+              if (state.current !== null) {
+                output.push(...state.accepted.map((text) => this.user([{ type: "input_text", text }])))
+                consumed.push(...state.accepted)
+                state.accepted = []
+              }
+              state.current = field(dict_of(py_or(field(d, "response"), {})), "id")
+              const early = state.early
+              state.early = []
+              for (const text of early) yield* send_steer(text)
+            }))
+            items = []
+            streaming = true
+          }
+          agent._on_stream(kind, d)
+          if (kind === "response.output_item.done" && isDict(field(d, "item"))) {
+            items.push([py_int(field(d, "output_index", items.length)), d.item as Dict])
+          } else if (kind === "response.completed" || kind === "response.incomplete") {
+            const final: Dict = { ...dict_of(py_or(field(d, "response"), {})) }
+            if (items.length > 0) final.output = [...items].sort((a, b) => a[0] - b[0]).map(([, it]) => it)
+            output.push(...py_iter(py_or(field(final, "output"), [])) as Array<Dict>)
+            if (last !== null) yield* agent.account(last)
+            last = final
+            streaming = false
+            ended = true
+          } else if (kind === "response.failed") {
+            const err = py_or(field(dict_of(py_or(field(d, "response"), {})), "error"), {})
+            return yield* stream_failure(field(dict_of(err), "code"), dumps({ error: err }))
+          } else if (kind === "error") {
+            const code = py_or(field(d, "code"), field(dict_of(py_or(field(d, "error"), {})), "code"))
+            return yield* stream_failure(code, dumps(d))
+          }
+        }
+        if (!streaming && (ended || kind.startsWith("response.steer."))) {
+          const done = yield* lock.withPermit(Effect.sync(() => {
+            const calls = py_iter(py_or(field(last!, "output"), [])).some((it) =>
+              py_eq(field(dict_of(it), "type"), "function_call")
+            )
+            if (calls || !(state.pending.length > 0 || state.accepted.length > 0)) {
+              state.current = null
+              state.open = false
+              return true
+            }
+            return false
+          }))
+          if (done) break
+        }
+      }
+      const result: Dict = { ...last }
+      result.output = output
+      result._steered = consumed
+      return result
+    }))
+  }
 }
+
+const closed_early = (exc: wsclient.Closed | wsclient.OSError) =>
+  new StreamInterrupted({ message: `the WebSocket closed before the response finished (${exc.message})` })
 
 const POST_TIME = Effect.map(Clock.currentTimeMillis, (millis) => millis / 1000)
 

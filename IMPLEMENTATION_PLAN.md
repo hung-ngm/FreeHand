@@ -324,7 +324,7 @@ today; a service-reported failure during the stall is kept as that failure.
 
 ### 11: WebSocket transport and steering
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** Responses calls can run over a WebSocket, and a message typed during a call is delivered into it.
 
@@ -339,8 +339,8 @@ today; a service-reported failure during the stall is kept as that failure.
 
 **Verify**
 
-- [ ] Translated steering and WebSocket tests pass against the existing fake WebSocket server.
-- [ ] Handshake failure and unexpected close produce the same tagged errors and messages as today.
+- [x] Translated steering and WebSocket tests pass against the existing fake WebSocket server.
+- [x] Handshake failure and unexpected close produce the same tagged errors and messages as today.
 
 ### 12: Anthropic provider on plain HTTP
 

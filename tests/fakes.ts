@@ -17,6 +17,7 @@ import * as Stdio from "effect/Stdio"
 import * as TestClock from "effect/testing/TestClock"
 import { Agent } from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
+import * as wsclient from "../src/freehand/runtime/wsclient.ts"
 
 export const PKG = join(import.meta.dirname, "..", "src", "freehand")
 export const FIXTURES = join(import.meta.dirname, "fixtures")
@@ -155,12 +156,18 @@ const inherited = (): Record<string, string> => {
   return out
 }
 
-export const agent_layer = (h: string, client: HttpClient.HttpClient, env: Record<string, string> = {}) =>
+export const agent_layer = (
+  h: string,
+  client: HttpClient.HttpClient,
+  env: Record<string, string> = {},
+  dialer: Layer.Layer<wsclient.Dialer> = wsclient.layer
+) =>
   Layer.mergeAll(
     BunFileSystem.layer,
     BunChildProcessSpawner.layer.pipe(Layer.provide(Layer.merge(BunFileSystem.layer, BunPath.layer))),
     Stdio.layerTest({}),
     Digest.layerWebCrypto,
+    dialer,
     Layer.succeed(HttpClient.HttpClient, client),
     ConfigProvider.layer(ConfigProvider.fromEnv({
       env: { ...inherited(), FREEHAND_HOME: join(h, "..", "home"), USER: "tester", ...env },

@@ -78,6 +78,7 @@ import {
   which
 } from "./pycompat.ts"
 import * as _shellenv from "./shellenv.ts"
+import * as _wsclient from "./wsclient.ts"
 
 export const StreamFailure = _providers.StreamFailure
 export const StreamInterrupted = _providers.StreamInterrupted
@@ -697,6 +698,10 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   _no_stream_options = false
   _response_started = false
   _retry_waited = 0
+  _steer: _providers.Steer | null = null
+  steerable = false
+  _ws_off = false
+  _last_transport: string | null = null
   login_hint = "`freehand login`"
 
   constructor(root: string, t0: number, session_id: string, user: string) {
@@ -846,8 +851,45 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     }
   }
 
+  queue_message(text: string, images: ReadonlyArray<Dict> = []): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      this._inbox.push([text, [...images]])
+      const steer = this._inbox.some(([, parts]) => parts.length > 0) ? null : this._steer
+      return steer === null ? Effect.void : Effect.asVoid(steer(text))
+    })
+  }
+
+  steered(texts: ReadonlyArray<string>): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      for (const text of texts) {
+        const at = this._inbox.findIndex(([queued, images]) => queued === text && images.length === 0)
+        if (at >= 0) this._inbox.splice(at, 1)
+      }
+      for (const text of texts) {
+        yield* this.journal("user", { text, queued: true, steered: true })
+        this.observe("delivered", { text, steered: true })
+      }
+    })
+  }
+
+  unqueue(text: string): boolean {
+    for (let i = this._inbox.length - 1; i >= 0; i--) {
+      const [queued, images] = this._inbox[i]!
+      if (queued === text) {
+        if (this._steer !== null && images.length === 0) return false
+        this._inbox.splice(i, 1)
+        return true
+      }
+    }
+    return false
+  }
+
   take_pending(limit: number | null = null): Array<readonly [string, Array<Dict>]> {
     return this._inbox.splice(0, limit ?? this._inbox.length)
+  }
+
+  take_inbox(): Array<string> {
+    return this.take_pending().map(([text]) => text)
   }
 
   _on_stream(kind: string, data: Dict): void {
@@ -1010,16 +1052,26 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     })
   }
 
+  fallback_http(detail: string): Effect.Effect<void, never, FileSystem.FileSystem | Stdio.Stdio> {
+    return Effect.gen({ self: this }, function*() {
+      this._ws_off = true
+      const message = "Falling back from WebSockets to HTTPS transport."
+      yield* this.log(`${message} ${detail}`)
+      this.observe("transport_fallback", { message, detail: py_head(detail, 2000) })
+    })
+  }
+
   _send_once(
     token: string | null,
     kind: string
-  ): Effect.Effect<Dict, _providers.SendError, FileSystem.FileSystem | HttpClient.HttpClient> {
+  ): Effect.Effect<Dict, _providers.SendError, _providers.SendServices> {
     return Effect.gen({ self: this }, function*() {
       const t1 = yield* now
       this._req = null
       this._summary = ""
       this._pending_summaries = []
       this._response_started = false
+      this._last_transport = "http"
       const out = yield* this.provider.send(this, token, kind)
       out._latency_s = (yield* now) - t1
       const extra: Dict = {}
@@ -1132,11 +1184,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   _send_request(
     token: string | null,
     kind: string
-  ): Effect.Effect<
-    Dict,
-    _providers.SendError | ModelError,
-    FileSystem.FileSystem | HttpClient.HttpClient | Stdio.Stdio
-  > {
+  ): Effect.Effect<Dict, _providers.SendError | ModelError, _providers.SendServices> {
     return Effect.retry(interrupts_first(this._send_once(token, kind)), this._request_policy())
   }
 
@@ -1204,7 +1252,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   _call_policy(): Schedule.Schedule<Gave, CallError, ModelError, FileSystem.FileSystem | Stdio.Stdio> {
     return Schedule.fromStepWithMetadata(Effect.gen({ self: this }, function*() {
       const limit = this._retry_limit("stream_max_retries")
-      const stream = yield* Schedule.toStepWithMetadata(retry_budget(limit))
+      let stream = yield* Schedule.toStepWithMetadata(retry_budget(limit))
       const connection = yield* Schedule.toStepWithMetadata(connection_backoff)
       const unreadable = yield* Schedule.toStepWithMetadata(one_unreadable_reply)
       let last: Gave = null
@@ -1212,6 +1260,15 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       const retry = (advice: number | null, reason: string, status: number | null, detail: string) =>
         Effect.gen({ self: this }, function*() {
           const next = yield* next_retry(stream, advice)
+          if (next === null && this._last_transport === "websocket" && !this._ws_off) {
+            const options = { max_retries: limit }
+            if (advice !== null && !(yield* this._backoff(advice, reason, limit, status, detail, options))) {
+              return yield* Cause.done(last)
+            }
+            yield* this.fallback_http(detail || reason)
+            stream = yield* Schedule.toStepWithMetadata(retry_budget(limit))
+            return yield* again()
+          }
           if (next === null) return yield* Cause.done(last)
           if (!(yield* this._backoff(next.wait, reason, next.attempt, status, detail, { max_retries: limit }))) {
             return yield* Cause.done(last)
@@ -1283,7 +1340,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     }))
   }
 
-  call_model(): Effect.Effect<Dict, ModelError, FileSystem.FileSystem | HttpClient.HttpClient | Stdio.Stdio> {
+  call_model(): Effect.Effect<Dict, ModelError, _providers.SendServices> {
     return Effect.gen({ self: this }, function*() {
       this._retry_waited = 0
       const attempt = Effect.gen({ self: this }, function*() {
@@ -1584,7 +1641,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         }
         const resp = called.success
         this.edited_pending = false
-        if (truthy(field(resp, "_steered"))) return unported(11, "messages steered into a running call")
+        if (truthy(field(resp, "_steered"))) yield* this.steered([...(resp._steered as ReadonlyArray<string>)])
         yield* this.account(resp)
         if (checkpoint !== null) this.meta.compaction_usage = { ...checkpoint, tokens: m.last_context_tokens }
         this.handle_refusal(resp)
@@ -1684,6 +1741,7 @@ export type AgentServices =
   | Digest.Digest
   | HttpClient.HttpClient
   | ChildProcessSpawner.ChildProcessSpawner
+  | _wsclient.Dialer
 
 export const main: Effect.Effect<number, never, AgentServices> = Effect.gen(function*() {
   const agent = yield* Agent.make()
@@ -1696,6 +1754,7 @@ export const layer = Layer.mergeAll(
   BunStdio.layer,
   BunHttpClient.layer,
   Digest.layerWebCrypto,
+  _wsclient.layer,
   ConfigProvider.layer(ConfigProvider.fromEnv({ preserveEmptyStrings: true }))
 )
 

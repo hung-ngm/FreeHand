@@ -7,7 +7,7 @@ import * as Exit from "effect/Exit"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
-import { agent_layer, clocked, make_session, meta, transcript } from "./fakes.ts"
+import { agent_layer, clocked, make_session, meta, say, transcript } from "./fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -103,4 +103,32 @@ it.effect("test_another_tool_resets_the_empty_reply_count", () =>
       expect(meta(h).bash_calls).toBe(1)
       expect(meta(h).finish_summary).toBe("Finished.")
     }).pipe(Effect.provide(layer))
+  }))
+
+it.effect("test_an_empty_response_keeps_a_message_delivered_mid_call", () =>
+  temporary((tmp_path) => {
+    const h = make_session(tmp_path, "http://127.0.0.1:9", { auth: "none" })
+    return Effect.gen(function*() {
+      const agent = yield* runtime.Agent.make(h)
+      yield* agent.start()
+      const sent: Array<Array<Dict>> = []
+      agent.call_model = () =>
+        Effect.gen(function*() {
+          sent.push([...agent.items])
+          if (sent.length === 1) {
+            yield* agent.queue_message("also check this")
+            return {
+              status: "completed",
+              _steered: ["also check this"],
+              output: [agent.provider.user([{ type: "input_text", text: "also check this" }])]
+            }
+          }
+          return { status: "completed", output: [say("Finished.")] }
+        })
+      const [exit] = yield* clocked(agent.submit("check this"))
+      expect(ran(exit)).toEqual(["replied", "Finished."])
+      const delivered = sent[1]!.filter((item) => dumps(item).includes("also check this"))
+      expect(delivered.length === 1 && delivered[0]!.role === "user").toBe(true)
+      expect(agent.take_inbox()).toEqual([])
+    }).pipe(Effect.provide(agent_layer(h, new FakeChat([]).client)))
   }))
