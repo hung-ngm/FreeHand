@@ -43,6 +43,8 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
 
 ## Rules
 
+- When building with Effect TS, read the Effect source in `repos/effect` (`LLMS.md`, `packages/effect`) and follow
+  it over memory; if missing, `git clone https://github.com/effect-ts/effect.git repos/effect`.
 - What the model sees (`prompt.md`, the tool descriptions in `tool_specs`, the status line, harness notes, the
   first message's context block in `session.context_block`) is not changed as part of another task. Ask first.
 - Do not add a feature that decides something for the model: no plan mode, todo tool, sub-agent tool, automatic

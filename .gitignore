@@ -17,3 +17,6 @@ node_modules/
 # Self-contained desktop CLI build output
 /desktop/runtime/
 /desktop/.pyinstaller/
+
+# Effect source checkout used as agent reference (clone: git clone https://github.com/effect-ts/effect.git repos/effect)
+repos/
