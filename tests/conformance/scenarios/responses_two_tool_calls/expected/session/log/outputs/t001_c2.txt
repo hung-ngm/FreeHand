@@ -1,0 +1,3 @@
+$ ls; basename "$PWD"
+hello.txt
+work

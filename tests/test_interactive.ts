@@ -7,6 +7,8 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
@@ -19,6 +21,8 @@ import {
   make_session,
   meta,
   saved,
+  say,
+  send_json,
   serve,
   transcript,
   until
@@ -169,6 +173,44 @@ it.effect("an interrupt cuts a reply that is still streaming and the next messag
       }).pipe(Effect.provide(agent_layer(h, client)))
     }))
   ))
+
+it.effect("test_reasoning_items_rejected_after_a_model_switch_are_dropped", () =>
+  temporary((tmp_path) => {
+    const requests: Array<Dict> = []
+    const client = HttpClient.make((request) =>
+      Effect.sync(() => {
+        const raw = request.body._tag === "Uint8Array" ? request.body.body : new Uint8Array()
+        const body = JSON.parse(new TextDecoder().decode(raw)) as Dict
+        requests.push(body)
+        const rejected = (body.input as Array<Dict>).some((i) => i.type === "reasoning")
+        return HttpClientResponse.fromWeb(
+          request,
+          rejected
+            ? send_json(400, {
+              error: {
+                message: "The encrypted content could not be verified.",
+                param: "input",
+                code: "invalid_encrypted_content"
+              }
+            })
+            : send_json(200, {
+              id: "r",
+              status: "completed",
+              output: [say("fine")],
+              usage: { input_tokens: 10, output_tokens: 1 }
+            })
+        )
+      })
+    )
+    const h = make_session(tmp_path, "http://127.0.0.1:9", { stream: false })
+    return Effect.gen(function*() {
+      const agent = yield* started(h)
+      agent.items.push({ type: "reasoning", id: "rs_old", summary: [], encrypted_content: "from-another-model" })
+      expect(yield* agent.submit("hi")).toEqual(["replied", "fine"])
+      expect(requests.length).toBe(2)
+      expect(transcript(h).some((i) => i.type === "reasoning")).toBe(false)
+    }).pipe(Effect.provide(agent_layer(h, client)))
+  }))
 
 it.effect("test_bash_tool_names_the_real_account", () =>
   temporary((tmp_path) =>

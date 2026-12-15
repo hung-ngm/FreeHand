@@ -1,0 +1,13 @@
+{
+ "provider": "responses",
+ "script": [
+  [{"type": "message", "id": "msg1", "role": "assistant", "status": "completed",
+    "content": [{"type": "output_text", "text": "Writing the file.", "annotations": []}]},
+   {"type": "function_call", "id": "fc_bash_1", "call_id": "call_bash_1", "name": "bash",
+    "arguments": "{\"command\": \"printf 'h\\u00e9llo \\u2603\\\\n' > hello.txt && cat hello.txt\"}"},
+   {"type": "function_call", "id": "fc_bash_2", "call_id": "call_bash_2", "name": "bash",
+    "arguments": "{\"command\": \"ls; basename \\\"$PWD\\\"\", \"timeout_s\": \"5\"}"}],
+  [{"type": "message", "id": "msg2", "role": "assistant", "status": "completed",
+    "content": [{"type": "output_text", "text": "hello.txt holds héllo.", "annotations": []}]}]
+ ]
+}

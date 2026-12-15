@@ -1,0 +1,2 @@
+$ printf 'héllo ☃\n' > hello.txt && cat hello.txt
+héllo ☃

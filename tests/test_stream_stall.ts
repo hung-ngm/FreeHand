@@ -14,7 +14,7 @@ import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
-import { agent_layer, clocked, make_session, transcript } from "./fakes.ts"
+import { agent_layer, clocked, FakeResponses, make_session, say, transcript } from "./fakes.ts"
 
 const PING = "event: ping\ndata: {\"type\": \"ping\"}\n\n"
 const COMMENT = ": keep-alive\n\n"
@@ -34,6 +34,11 @@ const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
     (tmp_path) => Effect.sync(() => rmSync(tmp_path, { recursive: true, force: true }))
   )
 
+interface Scripted {
+  readonly url: string
+  respond(request: HttpClientRequest.HttpClientRequest, url: URL): Response
+}
+
 class Served {
   calls = 0
   opened_ms = 0
@@ -41,7 +46,7 @@ class Served {
   readonly client: HttpClient.HttpClient
   readonly parts: ReadonlyArray<Part>
 
-  constructor(srv: FakeChat, parts: ReadonlyArray<Part>) {
+  constructor(srv: Scripted, parts: ReadonlyArray<Part>) {
     this.parts = parts
     this.client = HttpClient.make((request, url) =>
       Effect.map(Clock.currentTimeMillis, (now) => {
@@ -99,16 +104,27 @@ const chat_session = (tmp_path: string, srv: FakeChat) =>
   })
 
 const HALF = delta("half a ")
+const KEEPALIVE = _event("keepalive", { type: "keepalive", sequence_number: 7 })
+
+const chat = (tmp_path: string): readonly [Scripted, string, string] => {
+  const srv = new FakeChat([{ content: "done" }])
+  return [srv, chat_session(tmp_path, srv), HALF]
+}
+
+const responses = (tmp_path: string): readonly [Scripted, string, string] => {
+  const srv = new FakeResponses([[say("done")]])
+  const h = make_session(tmp_path, srv.url, { stream_idle_timeout_ms: 300 })
+  return [srv, h, _event("response.created", { type: "response.created", response: { id: "resp_0" } })]
+}
 
 it.effect("test_a_stream_of_only_keepalives_times_out_and_is_retried", () =>
   Effect.forEach(
-    [COMMENT, PING, _event("keepalive", { type: "keepalive", sequence_number: 7 })],
-    (beat) =>
+    [[chat, COMMENT], [chat, PING], [chat, KEEPALIVE], [responses, COMMENT], [responses, KEEPALIVE]] as const,
+    ([service, beat]) =>
       temporary((tmp_path) =>
         Effect.gen(function*() {
-          const srv = new FakeChat([{ content: "done" }])
-          const served = new Served(srv, keepalives_after(HALF, beat))
-          const h = chat_session(tmp_path, srv)
+          const [srv, h, head] = service(tmp_path)
+          const served = new Served(srv, keepalives_after(head, beat))
           const [exit, retries] = yield* run_logged(h, served.client)
           expect(exit_code(exit)).toBe(0)
           expect(served.open_s()).toBeCloseTo(1.2, 9)
