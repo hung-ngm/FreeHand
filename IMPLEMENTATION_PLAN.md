@@ -107,7 +107,9 @@ service received and what was left in the session directory. It passes against t
 4. Add a normaliser for values that legitimately differ between runs: timestamps, durations, random identifiers,
    temporary paths, the runtime source hash, and the FreeHand version (the user agent `freehand/<version>` and the
    `"version"` in `.state/meta.json`), which differs between the implementations until ticket 34: the Python
-   runtime reports 0.1.5 and the binary 0.2.0. Everything else is compared exactly.
+   runtime reports 0.1.5 and the binary 0.2.0. A request header `accept: */*` is dropped before comparing: Bun's
+   `fetch`, under Effect's HTTP client, adds it to every request and cannot leave it out, and the Python runtime
+   never sends one. Everything else is compared exactly.
 5. Add a comparison mode that runs a scenario against both implementations and diffs requests and files.
 6. Write the first scenario: one turn, text reply, no tool calls, Chat Completions provider.
 
