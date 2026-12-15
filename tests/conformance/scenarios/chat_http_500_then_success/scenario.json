@@ -1,0 +1,7 @@
+{
+ "provider": "chat",
+ "script": [
+  ["error", 500, {"error": {"message": "The server had an error while processing your request."}}],
+  {"content": "Done after a retry."}
+ ]
+}

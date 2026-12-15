@@ -1,0 +1,7 @@
+{
+ "provider": "chat",
+ "script": [
+  ["error", 429, {"error": {"message": "Rate limit reached for requests. Please try again in 1s."}}, {"Retry-After": "1"}],
+  {"content": "Done after waiting."}
+ ]
+}

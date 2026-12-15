@@ -165,6 +165,41 @@ export const format_fixed = (x: number, digits: number): string => {
 export const round_ = (x: number, digits: number): number =>
   Number.isFinite(x) ? Number(format_fixed(x, digits)) : x
 
+const significant = (x: number, precision: number): readonly [string, number] => {
+  const [mantissa, exponent] = exact(x)
+  const num = exponent >= 0 ? mantissa << BigInt(exponent) : mantissa
+  const den = exponent >= 0 ? 1n : 1n << BigInt(-exponent)
+  const below = (power: number) => power >= 0 ? num < den * 10n ** BigInt(power) : num * 10n ** BigInt(-power) < den
+  let point = Math.floor(Math.log10(x))
+  while (below(point)) point--
+  while (!below(point + 1)) point++
+  const shift = precision - 1 - point
+  const top = shift >= 0 ? num * 10n ** BigInt(shift) : num
+  const bottom = shift >= 0 ? den : den * 10n ** BigInt(-shift)
+  let digits = top / bottom
+  const twice = (top % bottom) * 2n
+  if (twice > bottom || (twice === bottom && digits % 2n === 1n)) digits += 1n
+  if (digits === 10n ** BigInt(precision)) return [(digits / 10n).toString(), point + 1]
+  return [digits.toString(), point]
+}
+
+export const format_g = (x: number, precision = 6): string => {
+  if (Number.isNaN(x)) return "nan"
+  if (!Number.isFinite(x)) return x > 0 ? "inf" : "-inf"
+  const sign = negative(x) ? "-" : ""
+  if (x === 0) return `${sign}0`
+  const [digits, point] = significant(Math.abs(x), precision)
+  const trim = (text: string) => text.includes(".") ? text.replace(/0+$/, "").replace(/\.$/, "") : text
+  if (point >= -4 && point < precision) {
+    const fixed = point >= 0
+      ? `${digits.slice(0, point + 1)}.${digits.slice(point + 1)}`
+      : `0.${"0".repeat(-point - 1)}${digits}`
+    return sign + trim(fixed)
+  }
+  const exponent = `${point < 0 ? "-" : "+"}${String(Math.abs(point)).padStart(2, "0")}`
+  return `${sign}${trim(`${digits[0]}.${digits.slice(1)}`)}e${exponent}`
+}
+
 const shortest = (x: number): readonly [string, number] => {
   const text = String(x)
   const at = text.indexOf("e")
@@ -367,7 +402,10 @@ export const loads = (text: string): unknown =>
   JSON.parse(text, revive as (this: unknown, key: string, value: unknown) => unknown)
 
 export const json_loads = (text: string): Effect.Effect<unknown, JSONDecodeError> =>
-  Effect.try({ try: () => loads(text), catch: (error) => new JSONDecodeError({ message: String(error) }) })
+  Effect.try({
+    try: () => loads(text),
+    catch: (error) => new JSONDecodeError({ message: json_error(text) ?? String(error) })
+  })
 
 const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 const lenient = new TextDecoder("utf-8", { ignoreBOM: true })
@@ -430,14 +468,20 @@ export const sha256_hex = (data: Uint8Array): string => {
   return hash.map((word) => word.toString(16).padStart(8, "0")).join("")
 }
 
-export const urlparse_hostname = (url: string): string | null => {
+export const urlsplit = (url: string): { readonly netloc: string; readonly path: string } => {
   let start = 0
   while (start < url.length && url.charCodeAt(start) <= 0x20) start++
   const cleaned = url.slice(start).replace(/[\t\r\n]/g, "")
   const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(cleaned)
   const rest = scheme ? cleaned.slice(scheme[0].length) : cleaned
-  if (!rest.startsWith("//")) return null
-  const netloc = rest.slice(2).split(/[/?#]/, 1)[0]!
+  const netloc = rest.startsWith("//") ? rest.slice(2).split(/[/?#]/, 1)[0]! : ""
+  const path = (rest.startsWith("//") ? rest.slice(2 + netloc.length) : rest).split(/[?#]/, 1)[0]!
+  return { netloc, path }
+}
+
+export const urlparse_hostname = (url: string): string | null => {
+  const { netloc } = urlsplit(url)
+  if (netloc === "") return null
   const host = netloc.slice(netloc.lastIndexOf("@") + 1)
   const name = host.startsWith("[")
     ? host.slice(1, host.includes("]") ? host.indexOf("]") : undefined)
@@ -770,4 +814,12 @@ export const json_error = (text: string): string | null => {
   const line = before.filter((c) => c === "\n").length + 1
   const column = failure.pos - before.lastIndexOf("\n")
   return `${failure.message}: line ${line} column ${column} (char ${failure.pos})`
+}
+
+export const json_prefix = (text: string): unknown => {
+  const chars = Array.from(text)
+  const failure = json_scan(chars)
+  if (failure === null) return loads(text)
+  if (failure.message !== "Extra data") throw new Error(failure.message)
+  return loads(chars.slice(0, failure.pos).join(""))
 }
