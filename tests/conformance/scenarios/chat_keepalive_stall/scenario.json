@@ -1,0 +1,7 @@
+{
+ "provider": "chat",
+ "script": [
+  ["keepalives", "data: {\"choices\": [{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"half a \"}}]}\n\n", ": keep-alive\n\n"],
+  {"content": "Done after the stalled stream was retried."}
+ ]
+}

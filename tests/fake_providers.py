@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fakes import SERVER_POLL_INTERVAL, send_json
@@ -115,11 +116,33 @@ class FakeAnthropic(_Server):
         yield "message_stop", {"type": "message_stop"}
 
 
+KEEPALIVE_INTERVAL_S = 0.02
+KEEPALIVE_GIVES_UP_S = 8
+
+
+def _keepalives(handler, head, beat):
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.end_headers()
+    end = time.monotonic() + KEEPALIVE_GIVES_UP_S
+    try:
+        handler.wfile.write(head.encode())
+        while time.monotonic() < end:
+            handler.wfile.write(beat.encode())
+            handler.wfile.flush()
+            time.sleep(KEEPALIVE_INTERVAL_S)
+        error = {"error": {"message": "the client waited out the keep-alives", "code": "keepalives_ended"}}
+        handler.wfile.write(f"data: {json.dumps(error)}\n\n".encode())
+        handler.wfile.flush()
+    except OSError:
+        pass
+
+
 class FakeChat(_Server):
     """Each script entry is a dict {"content": str, "tool_calls": [(name, args[, extra])], "reasoning": str,
     "reasoning_details": list}, ("error", status, payload[, headers]), ("json", entry), ("raw", status, content_type,
-    text) for a body sent as it is, ("drop",) to close the connection without an answer, or a callable taking the
-    request body."""
+    text) for a body sent as it is, ("drop",) to close the connection without an answer, ("keepalives", head, beat)
+    for a stream that sends only keep-alives after its head, or a callable taking the request body."""
 
     def __init__(self, script, usage=None):
         self.script = list(script)
@@ -133,6 +156,9 @@ class FakeChat(_Server):
                 return
             if isinstance(entry, tuple) and entry and entry[0] == "drop":
                 handler.close_connection = True
+                return
+            if isinstance(entry, tuple) and entry and entry[0] == "keepalives":
+                _keepalives(handler, entry[1], entry[2])
                 return
             if isinstance(entry, tuple) and entry and entry[0] == "raw":
                 data = entry[3].encode()

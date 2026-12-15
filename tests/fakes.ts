@@ -84,8 +84,54 @@ export const run_agent = (
     Effect.provide(agent_layer(h, client, env))
   )
 
+let requests_in_flight = 0
+
+const counted_fetch = (async (...[input, init]: Parameters<typeof fetch>) => {
+  requests_in_flight += 1
+  let open = true
+  const finish = () => {
+    if (open) requests_in_flight -= 1
+    open = false
+  }
+  try {
+    const response = await fetch(input, init)
+    if (response.body === null) {
+      finish()
+      return response
+    }
+    const reader = response.body.getReader()
+    const body = new ReadableStream<Uint8Array>({
+      pull: async (controller) => {
+        try {
+          const { done, value } = await reader.read()
+          if (done) {
+            finish()
+            controller.close()
+          } else {
+            controller.enqueue(value)
+          }
+        } catch (error) {
+          finish()
+          controller.error(error)
+        }
+      },
+      cancel: (reason) => {
+        finish()
+        return reader.cancel(reason)
+      }
+    })
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
+  } catch (error) {
+    finish()
+    throw error
+  }
+}) as typeof fetch
+
 export const fetch_client: Effect.Effect<HttpClient.HttpClient> = Effect.service(HttpClient.HttpClient).pipe(
-  Effect.provide(BunHttpClient.layer)
+  Effect.provide(BunHttpClient.layer),
+  Effect.map((client) =>
+    HttpClient.transformResponse(client, Effect.provideService(BunHttpClient.Fetch, counted_fetch))
+  )
 )
 
 export const serve = (fetch: (request: Request) => Response | Promise<Response>) =>
@@ -124,7 +170,7 @@ export const clocked = <A, E, R>(
         const exit = fiber.pollUnsafe()
         if (exit !== undefined) return [exit, waits] as const
         const { sleeps, timestamp } = clock.stateUnsafe()
-        if (sleeps.length === 0) {
+        if (sleeps.length === 0 || requests_in_flight > 0) {
           yield* Effect.yieldNow
           continue
         }
