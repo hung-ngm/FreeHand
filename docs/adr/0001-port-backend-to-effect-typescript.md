@@ -24,5 +24,12 @@ be ported again by hand.
   files into Effect services comes after the port, not during it.
 - The port happens on a long-lived branch, bottom-up: `runtime/`, then `session`, `control`, `server`, `cli`, and the
   terminal interface last. Python on `main` stays shippable until the TypeScript side passes the suite.
+- During the port each `.ts` file sits beside its `.py` original under `src/freehand/`. The Python files are
+  removed in one step at the end, because the upper Python layers import the lower ones in-process.
+- The terminal interface is the exception to "same seams": it is rebuilt on `effect/ui`, since prompt_toolkit's model
+  has no direct equivalent.
+- On-disk state (session directories, `transcript.json`, `config.json`, `auth.json`) keeps its exact format, so an
+  existing user switches without a migration and the two implementations can be compared by their state directories.
 - `web/` stays plain JavaScript with no build step; it is not part of the port.
-- The Harbor benchmark adapter imports FreeHand as a Python package and needs a replacement.
+- FreeHand stops being a PyPI package. The Harbor benchmark adapter remains as one standalone Python file that copies
+  the binary into the task container.
