@@ -21,7 +21,7 @@
      "type": "function",
      "function": {
       "name": "bash",
-      "arguments": "{\"command\": \"ls; pwd\", \"timeout_s\": \"5\"}"
+      "arguments": "{\"command\": \"ls; basename \\\"$PWD\\\"\", \"timeout_s\": \"5\"}"
      }
     }
    ]
@@ -34,7 +34,7 @@
   {
    "role": "tool",
    "tool_call_id": "call_0_1",
-   "content": "hello.txt\n<tmp>/work\n[exit 0, <seconds>s]"
+   "content": "hello.txt\nwork\n[exit 0, <seconds>s]"
   },
   {
    "role": "user",
