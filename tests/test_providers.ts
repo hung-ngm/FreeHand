@@ -30,6 +30,26 @@ it.effect("test_chat_service_that_ignores_stream_still_works", () =>
     })
   ))
 
+it.effect("a run from source records the src_hash Python records for the runtime directory", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeChat([{ content: "done" }])
+      const h = chat_session(tmp_path, srv.url)
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      const runtime_dir = join(import.meta.dirname, "..", "src", "freehand", "runtime")
+      const python = Bun.spawnSync([
+        "python3",
+        "-I",
+        "-B",
+        "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); import agent; print(agent.src_hash(agent.RUNTIME_DIR))",
+        runtime_dir
+      ])
+      expect(python.exitCode).toBe(0)
+      expect(meta(h).src_hash).toBe(python.stdout.toString().trim())
+    })
+  ))
+
 it("test_chat_transcript_helpers", () => {
   const p = new providers.Chat()
   expect(p.user([{ type: "input_text", text: "hi" }])).toEqual({ role: "user", content: "hi" })
