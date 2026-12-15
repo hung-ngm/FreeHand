@@ -13,7 +13,7 @@ import * as Stream from "effect/Stream"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
-import { FakeChat } from "./fake_providers.ts"
+import { FakeAnthropic, FakeChat, text } from "./fake_providers.ts"
 import { FakeResponsesWS } from "./fake_ws.ts"
 import { agent_layer, clocked, FakeResponses, make_session, say, transcript } from "./fakes.ts"
 
@@ -85,6 +85,8 @@ const exit_code = <E>(exit: Exit.Exit<number, E>): number => {
   return exit.value
 }
 
+const ANTHROPIC_KEY = { FH_ANTHROPIC_KEY: "sk-ant-test" }
+
 const run_logged = (h: string, client: HttpClient.HttpClient) =>
   Effect.gen(function*() {
     const agent = yield* runtime.Agent.make(h)
@@ -94,7 +96,7 @@ const run_logged = (h: string, client: HttpClient.HttpClient) =>
     }
     const [exit] = yield* clocked(agent.run())
     return [exit, retries] as const
-  }).pipe(Effect.provide(agent_layer(h, client)))
+  }).pipe(Effect.provide(agent_layer(h, client, ANTHROPIC_KEY)))
 
 const chat_session = (tmp_path: string, srv: FakeChat) =>
   make_session(tmp_path, srv.url + "/v1", {
@@ -106,6 +108,33 @@ const chat_session = (tmp_path: string, srv: FakeChat) =>
 
 const HALF = delta("half a ")
 const KEEPALIVE = _event("keepalive", { type: "keepalive", sequence_number: 7 })
+
+const anthropic_session = (tmp_path: string, srv: FakeAnthropic) =>
+  make_session(tmp_path, srv.url, {
+    provider: "anthropic",
+    api_key_env: "FH_ANTHROPIC_KEY",
+    model: "claude-opus-5-5",
+    pricing_per_token: null,
+    stream_idle_timeout_ms: 300
+  })
+
+const anthropic = (tmp_path: string): readonly [Scripted, string, string] => {
+  const srv = new FakeAnthropic([[text("done")]])
+  const head = _event("message_start", {
+    type: "message_start",
+    message: {
+      id: "msg_0",
+      type: "message",
+      role: "assistant",
+      model: "claude-opus-5-5",
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1 }
+    }
+  })
+  return [srv, anthropic_session(tmp_path, srv), head]
+}
 
 const chat = (tmp_path: string): readonly [Scripted, string, string] => {
   const srv = new FakeChat([{ content: "done" }])
@@ -120,7 +149,15 @@ const responses = (tmp_path: string): readonly [Scripted, string, string] => {
 
 it.effect("test_a_stream_of_only_keepalives_times_out_and_is_retried", () =>
   Effect.forEach(
-    [[chat, COMMENT], [chat, PING], [chat, KEEPALIVE], [responses, COMMENT], [responses, KEEPALIVE]] as const,
+    [
+      [anthropic, PING],
+      [anthropic, COMMENT],
+      [chat, COMMENT],
+      [chat, PING],
+      [chat, KEEPALIVE],
+      [responses, COMMENT],
+      [responses, KEEPALIVE]
+    ] as const,
     ([service, beat]) =>
       temporary((tmp_path) =>
         Effect.gen(function*() {
@@ -166,32 +203,49 @@ it.effect("test_a_websocket_that_only_pings_times_out_and_is_retried", () =>
     }).pipe(Effect.provide(agent_layer(h, srv.client, {}, srv.dialer)))
   }))
 
+const just_before_the_limit = (text: string): ReadonlyArray<Part> => [
+  [0, text],
+  ...Array.from({ length: 7 }, (): Part => [170, PING + COMMENT])
+]
+
+const SLOW = ["slow ", "but ", "all ", "there"]
+
+const slow_chat = (tmp_path: string): readonly [Scripted, string, ReadonlyArray<Part>] => {
+  const srv = new FakeChat([])
+  const usage = { prompt_tokens: 10, completion_tokens: 4 }
+  const parts = [
+    ...SLOW.flatMap((text) => just_before_the_limit(delta(text))),
+    ...just_before_the_limit(_data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })),
+    [0, _data({ choices: [], usage, model: "some/model" }) + _data("[DONE]")] as const
+  ]
+  return [srv, chat_session(tmp_path, srv), parts]
+}
+
+const slow_anthropic = (tmp_path: string): readonly [Scripted, string, ReadonlyArray<Part>] => {
+  const srv = new FakeAnthropic([])
+  const events = srv.events(SLOW.map(text), "end_turn", "claude-opus-5-5")
+  const parts = events.flatMap(([name, payload]) => just_before_the_limit(_event(name, payload)))
+  return [srv, anthropic_session(tmp_path, srv), parts]
+}
+
 it.effect("test_a_slow_reply_between_keepalives_is_not_cut", () =>
-  temporary((tmp_path) =>
-    Effect.gen(function*() {
-      const srv = new FakeChat([])
-      const just_before_the_limit = (text: string): ReadonlyArray<Part> => [
-        [0, text],
-        ...Array.from({ length: 7 }, (): Part => [170, PING + COMMENT])
-      ]
-      const usage = { prompt_tokens: 10, completion_tokens: 4 }
-      const parts = [
-        ...["slow ", "but ", "all ", "there"].flatMap((text) => just_before_the_limit(delta(text))),
-        ...just_before_the_limit(_data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })),
-        [0, _data({ choices: [], usage, model: "some/model" }) + _data("[DONE]")] as const
-      ]
-      const served = new Served(srv, parts)
-      const h = chat_session(tmp_path, srv)
-      const limit = providers.stall_timeout({ cfg: { stream_idle_timeout_ms: 300 } })
-      const [exit, retries] = yield* run_logged(h, served.client)
-      expect(exit_code(exit)).toBe(0)
-      expect(limit).toBe(1.2)
-      expect(served.open_s()).toBeGreaterThan(limit)
-      expect(served.calls).toBe(1)
-      expect(retries).toEqual([])
-      expect(dumps(transcript(h))).toContain("slow but all there")
-    })
-  ))
+  Effect.forEach([slow_chat, slow_anthropic], (service) =>
+    temporary((tmp_path) =>
+      Effect.gen(function*() {
+        const [srv, h, parts] = service(tmp_path)
+        const served = new Served(srv, parts)
+        const limit = providers.stall_timeout({ cfg: { stream_idle_timeout_ms: 300 } })
+        const [exit, retries] = yield* run_logged(h, served.client)
+        expect(exit_code(exit)).toBe(0)
+        expect(limit).toBe(1.2)
+        expect(served.open_s()).toBeGreaterThan(limit)
+        expect(served.calls).toBe(1)
+        expect(retries).toEqual([])
+        expect(dumps(transcript(h))).toContain("there")
+        const summary = JSON.parse(readFileSync(join(h, ".state", "meta.json"), "utf8")).finish_summary
+        expect(summary).toBe("slow but all there")
+      })
+    ), { discard: true }))
 
 it.effect("a service failure that comes after the silent limit, among keep-alives, is kept as that failure", () =>
   temporary((tmp_path) =>

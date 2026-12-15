@@ -11,6 +11,7 @@ import * as Predicate from "effect/Predicate"
 import * as Semaphore from "effect/Semaphore"
 import type * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
+import { mark_cache_points } from "./calltrace.ts"
 import {
   type Dict,
   dict_of,
@@ -27,6 +28,7 @@ import {
   type JSONDecodeError,
   loads,
   py_eq,
+  py_error,
   py_float,
   py_head,
   py_in,
@@ -102,6 +104,7 @@ export class NetworkError extends Data.TaggedError("NetworkError")<{
     | "certificate"
     | "closed"
     | "reset"
+    | "connection"
     | "other"
   readonly text: string
 }> {
@@ -309,6 +312,13 @@ export const KEEPALIVE_GRACE = 4
 
 export const stall_timeout = (agent: { readonly cfg: Dict }): number => response_timeout(agent) * KEEPALIVE_GRACE
 
+export const _data_url = (url: string): readonly [string, string] | null => {
+  if (!url.startsWith("data:") || !url.includes(";base64,")) return null
+  const rest = url.slice(5)
+  const at = rest.indexOf(";base64,")
+  return [rest.slice(0, at), rest.slice(at + 8)]
+}
+
 const _text = (parts: unknown): string => {
   if (typeof parts === "string") return parts
   let out = ""
@@ -348,7 +358,8 @@ export interface SendAgent extends BodyAgent, StreamAgent, SteerAgent {
   _response_started: boolean
   _last_transport: string | null
   _steer: Steer | null
-  sending(body: Dict, key: string): void
+  request_ends: Array<number>
+  sending(body: Dict, key: string, cache_points?: ReadonlyArray<number> | null): void
   fallback_http(detail: string): Effect.Effect<void, never, FileSystem.FileSystem | Stdio.Stdio>
   account(resp: Dict): Effect.Effect<void, never, FileSystem.FileSystem>
 }
@@ -361,6 +372,7 @@ export type SendServices =
   | Stdio.Stdio
 
 export interface NoteAgent {
+  readonly cfg: Dict
   readonly items: Array<Dict>
 }
 
@@ -380,8 +392,6 @@ export interface Provider {
   strip_reasoning(items: Array<Dict>): number
   send(agent: SendAgent, token: string | null, kind: string): Effect.Effect<Dict, SendError, SendServices>
 }
-
-const unported_provider = (ticket: number, name: string) => (): never => unported(ticket, `the ${name} provider`)
 
 export const read_stream = <E, R>(
   lines: Stream.Stream<Uint8Array, E, R>,
@@ -1433,6 +1443,9 @@ export class Chat implements Provider {
   }
 }
 
+export const MAX_TOKENS = 128000
+export const CACHE_BREAKPOINTS = 4
+
 export const SYSTEM_MESSAGES = [
   "claude-opus-5-5",
   "claude-opus-5",
@@ -1466,21 +1479,748 @@ export const takes_system = (model: string): boolean => {
   return starts(name, SYSTEM_MESSAGES) || /^claude-(?:opus|sonnet|haiku|fable)-(?:[6-9]|\d{2,})/.test(name)
 }
 
+export const NO_ADAPTIVE_THINKING = [
+  "claude-haiku-4-5",
+  "claude-sonnet-4-5",
+  "claude-opus-4-5",
+  "claude-opus-4-1",
+  "claude-opus-4-0",
+  "claude-sonnet-4-0",
+  "claude-3"
+]
+
+export const VERTEX = /^(?<root>https?:\/\/[^/]+\/v1)\/projects\/(?<project>[^/]+)\/locations\/(?<location>[^/]+)\/?$/
+
+export interface AnthropicClient {
+  readonly headers: Record<string, string>
+  readonly vertex: boolean
+  url(model: unknown): string
+}
+
+const merged_headers = (...layers: ReadonlyArray<Record<string, string>>): Record<string, string> => {
+  const out: Record<string, string> = {}
+  for (const layer of layers) {
+    for (const [name, value] of Object.entries(layer)) {
+      for (const key of Object.keys(out)) if (key.toLowerCase() === name.toLowerCase()) delete out[key]
+      dict_set(out, name, value)
+    }
+  }
+  return out
+}
+
+const custom_headers = (text: string | undefined): Record<string, string> => {
+  const parsed: Record<string, string> = {}
+  for (const line of text === undefined ? [] : text.split("\n")) {
+    const colon = line.indexOf(":")
+    const name = colon >= 0 ? py_strip(line.slice(0, colon)) : ""
+    if (name) dict_set(parsed, name, py_strip(line.slice(colon + 1)))
+  }
+  return parsed
+}
+
+export const anthropic_client = (
+  api_key: string,
+  base_url: string,
+  user_agent: string,
+  google = false
+): Effect.Effect<AnthropicClient> =>
+  Effect.gen(function*() {
+    const transport = { "Accept-Encoding": "gzip, deflate", Connection: "keep-alive" }
+    const sdk = { Accept: "application/json", "Content-Type": "application/json", "User-Agent": user_agent }
+    if (google) {
+      const vertex = VERTEX.exec(base_url)?.groups
+      if (vertex === undefined) {
+        return yield* Effect.die(py_error(
+          "ValueError",
+          `${base_url} is not a Vertex AI address like ` +
+            "https://aiplatform.googleapis.com/v1/projects/<project>/locations/global"
+        ))
+      }
+      const location = `${vertex.root}/projects/${vertex.project}/locations/${vertex.location}`
+      return {
+        headers: merged_headers(transport, sdk, { Authorization: `Bearer ${api_key}` }),
+        vertex: true,
+        url: (model: unknown) => `${location}/publishers/anthropic/models/${py_str(model)}:streamRawPredict`
+      }
+    }
+    const custom = custom_headers(yield* getenv("ANTHROPIC_CUSTOM_HEADERS"))
+    const base = base_url.endsWith("/") ? base_url : `${base_url}/`
+    return {
+      headers: merged_headers(transport, sdk, { "X-Api-Key": api_key, "anthropic-version": "2023-06-01" }, custom),
+      vertex: false,
+      url: () => `${base}v1/messages?beta=true`
+    }
+  })
+
+const INCOMPLETE = Symbol("incomplete")
+const ESCAPES = "\"\\/bfnrtu"
+const HEX4 = /^[0-9a-fA-F]{4}$/
+const JSON_BLANK = " \t\n\r"
+
+const is_digit = (c: string | undefined): boolean => c !== undefined && c >= "0" && c <= "9"
+
+export const partial_json = (text: string, trailing_strings = false): unknown => {
+  let at = 0
+  let eof_in = "value"
+  const fail = (what: string, pos = at): never => {
+    const lines = text.slice(0, pos).split("\n")
+    const column = lines.at(-1)!.length + (pos < text.length ? 1 : 0)
+    throw new SyntaxError(`${what} at line ${lines.length} column ${column}`)
+  }
+  const blank = () => {
+    while (at < text.length && JSON_BLANK.includes(text[at]!)) at++
+  }
+  const decoded = (quoted: string, start: number): string => {
+    try {
+      return JSON.parse(quoted) as string
+    } catch {
+      return fail("control character (\\u0000-\\u001F) found while parsing a string", start)
+    }
+  }
+  const unfinished = (start: number): string => {
+    let cut = text.length
+    const escape = text.lastIndexOf("\\")
+    if (escape > start && (escape + 1 >= text.length || (text[escape + 1] === "u" && escape + 6 > text.length))) {
+      let backslashes = 0
+      while (text[escape - backslashes] === "\\") backslashes++
+      if (backslashes % 2 === 1) cut = escape
+    }
+    const value = decoded(`"${text.slice(start + 1, cut)}"`, start)
+    const last = value.charCodeAt(value.length - 1)
+    return last >= 0xd800 && last <= 0xdbff ? value.slice(0, -1) : value
+  }
+  const string = (key: boolean): string | typeof INCOMPLETE => {
+    const start = at
+    at += 1
+    while (at < text.length && text[at] !== "\"") {
+      if (text[at] !== "\\") {
+        at += 1
+      } else if (at + 1 < text.length && !ESCAPES.includes(text[at + 1]!)) {
+        fail("invalid escape", at + 1)
+      } else if (text[at + 1] === "u" && at + 6 <= text.length && !HEX4.test(text.slice(at + 2, at + 6))) {
+        fail("invalid escape", at + 2)
+      } else {
+        at = Math.min(text.length, at + (text[at + 1] === "u" ? 6 : 2))
+      }
+    }
+    if (at >= text.length) {
+      eof_in = "string"
+      return key || !trailing_strings ? INCOMPLETE : unfinished(start)
+    }
+    at += 1
+    return decoded(text.slice(start, at), start)
+  }
+  const digits = (): boolean => {
+    const from = at
+    while (is_digit(text[at])) at++
+    return at > from
+  }
+  const number = (): unknown => {
+    const start = at
+    if (text[at] === "-") at++
+    if (at >= text.length) return INCOMPLETE
+    if (text[at] === "0") {
+      at++
+      if (is_digit(text[at])) fail("invalid number")
+    } else if (!digits()) {
+      fail("invalid number")
+    }
+    if (text[at] === ".") {
+      at++
+      if (at >= text.length) return INCOMPLETE
+      if (!digits()) fail("invalid number")
+    }
+    if (text[at] === "e" || text[at] === "E") {
+      at++
+      if (text[at] === "+" || text[at] === "-") at++
+      if (at >= text.length) return INCOMPLETE
+      if (!digits()) fail("invalid number")
+    }
+    return loads(text.slice(start, at))
+  }
+  const literal = (word: string, result: unknown): unknown => {
+    for (let i = 0; i < word.length; i++) {
+      if (at + i >= text.length) {
+        at = text.length
+        return INCOMPLETE
+      }
+      if (text[at + i] !== word[i]) fail("expected ident", at + i)
+    }
+    at += word.length
+    return result
+  }
+  const members = <T>(close: string, out: T, member: () => boolean): T => {
+    at += 1
+    for (let first = true;; first = false) {
+      blank()
+      if (at >= text.length) return out
+      if (text[at] === close) {
+        if (!first) fail("trailing comma")
+        at += 1
+        return out
+      }
+      if (!member()) return out
+      blank()
+      if (at < text.length && text[at] === close) {
+        at += 1
+        return out
+      }
+      if (at >= text.length || text[at] !== ",") {
+        at = text.length
+        return out
+      }
+      at += 1
+    }
+  }
+  const value = (): unknown => {
+    blank()
+    if (at >= text.length) return INCOMPLETE
+    const c = text[at]!
+    if (c === "{") {
+      const out: Dict = {}
+      return members("}", out, () => {
+        if (text[at] !== "\"") fail("key must be a string")
+        const key = string(true)
+        blank()
+        if (key === INCOMPLETE || at >= text.length) return false
+        if (text[at] !== ":") fail("expected `:`")
+        at += 1
+        const item = value()
+        if (item === INCOMPLETE) return false
+        dict_set(out, key, item)
+        return true
+      })
+    }
+    if (c === "[") {
+      const out: Array<unknown> = []
+      return members("]", out, () => {
+        const item = value()
+        if (item === INCOMPLETE) return false
+        out.push(item)
+        return true
+      })
+    }
+    if (c === "\"") return string(false)
+    if (c === "t") return literal("true", true)
+    if (c === "f") return literal("false", false)
+    if (c === "n") return literal("null", null)
+    if (c === "-" || is_digit(c)) return number()
+    return fail("expected value")
+  }
+  const result = value()
+  return result === INCOMPLETE ? fail(`EOF while parsing a ${eof_in}`, text.length) : result
+}
+
+const CR = 0x0d
+
+interface SDKLines {
+  pending: Array<Uint8Array>
+  cr: boolean
+}
+
+const sdk_lines = <E, R>(chunks: Stream.Stream<Uint8Array, E, R>): Stream.Stream<string, E, R> =>
+  Stream.mapAccum(
+    chunks,
+    (): SDKLines => ({ pending: [], cr: false }),
+    (state: SDKLines, chunk: Uint8Array): readonly [SDKLines, ReadonlyArray<string>] => {
+      const lines: Array<string> = []
+      let start = 0
+      for (let i = 0; i < chunk.length; i++) {
+        const byte = chunk[i]!
+        const after_cr = state.cr
+        state.cr = byte === CR
+        if (byte === NEWLINE && after_cr) start = i + 1
+        else if (byte === CR || byte === NEWLINE) {
+          lines.push(utf8_decode(concat([...state.pending, chunk.subarray(start, i)]), "replace"))
+          state.pending = []
+          start = i + 1
+        }
+      }
+      if (start < chunk.length) state.pending.push(chunk.slice(start))
+      return [state, lines]
+    }
+  )
+
+export const sdk_sse = <E, R>(chunks: Stream.Stream<Uint8Array, E, R>): Stream.Stream<SSEvent, E, R> =>
+  Stream.mapAccum(
+    sdk_lines(chunks),
+    (): SSEState => ({ event: null, data: [] }),
+    (state: SSEState, line: string): readonly [SSEState, ReadonlyArray<SSEvent>] => {
+      if (!line) {
+        const dispatched = Boolean(state.event) || state.data.length > 0
+        const sse: ReadonlyArray<SSEvent> = dispatched ? [[state.event, state.data.join("\n")]] : []
+        return [{ event: null, data: [] }, sse]
+      }
+      if (line.startsWith(":")) return [state, []]
+      const colon = line.indexOf(":")
+      const name = colon === -1 ? line : line.slice(0, colon)
+      const raw = colon === -1 ? "" : line.slice(colon + 1)
+      const value = raw.startsWith(" ") ? raw.slice(1) : raw
+      if (name === "event") state.event = value
+      else if (name === "data") state.data.push(value)
+      return [state, []]
+    }
+  )
+
+const MESSAGE_EVENTS = [
+  "message_start",
+  "message_delta",
+  "message_stop",
+  "content_block_start",
+  "content_block_delta",
+  "content_block_stop",
+  "message"
+]
+
+const TOOL_INPUT_BLOCKS = ["tool_use", "server_tool_use", "mcp_tool_use"]
+
+const TOOL_RESULT_FIELDS = ["content", "tool_use_id", "type"]
+
+const BLOCK_FIELDS: Record<string, ReadonlyArray<string>> = {
+  text: ["citations", "text", "type", "parsed_output"],
+  thinking: ["signature", "thinking", "type"],
+  redacted_thinking: ["data", "type"],
+  tool_use: ["id", "input", "name", "type", "caller", "toolset_name"],
+  server_tool_use: ["id", "input", "name", "type", "caller"],
+  web_search_tool_result: [...TOOL_RESULT_FIELDS, "caller"],
+  web_fetch_tool_result: [...TOOL_RESULT_FIELDS, "caller"],
+  advisor_tool_result: TOOL_RESULT_FIELDS,
+  code_execution_tool_result: TOOL_RESULT_FIELDS,
+  bash_code_execution_tool_result: TOOL_RESULT_FIELDS,
+  text_editor_code_execution_tool_result: TOOL_RESULT_FIELDS,
+  tool_search_tool_result: TOOL_RESULT_FIELDS,
+  mcp_tool_use: ["id", "input", "name", "server_name", "type"],
+  mcp_tool_result: ["content", "is_error", "tool_use_id", "type"],
+  container_upload: ["file_id", "type"],
+  compaction: ["content", "encrypted_content", "type", "signature", "tool_changes"],
+  mcp_tool_listing: ["mcp_server_name", "tools", "type"],
+  fallback: ["from", "to", "trigger", "type"]
+}
+
+const STOP_DETAILS_FIELDS = [
+  "category",
+  "explanation",
+  "fallback_credit_token",
+  "fallback_has_prefill_claim",
+  "recommended_model",
+  "type"
+]
+
+const INPUT_TRANSFORMATION_FIELDS = ["path", "reason", "type"]
+
+const USAGE_UPDATES = [
+  "input_tokens",
+  "cache_creation_input_tokens",
+  "cache_read_input_tokens",
+  "server_tool_use",
+  "output_tokens_details",
+  "iterations",
+  "fallback_credit"
+]
+
+const declared = (value: unknown, fields: ReadonlyArray<string>): unknown => {
+  if (!isDict(value)) return value
+  const out: Dict = {}
+  for (const key of [...fields, ...Object.keys(value)]) {
+    if (Object.hasOwn(value, key) && !Object.hasOwn(out, key)) dict_set(out, key, value[key])
+  }
+  return out
+}
+
+const block_at = (snapshot: Dict, index: unknown): readonly [number, Dict] => {
+  const content = snapshot.content as Array<Dict>
+  const i = py_int(index)
+  const at = i < 0 ? content.length + i : i
+  if (at < 0 || at >= content.length) throw py_error("IndexError", "list index out of range")
+  return [at, content[at]!]
+}
+
+const extend = (block: Dict, key: string, piece: unknown): void => {
+  block[key] = str_add(py_str(field(block, key, "")), piece)
+}
+
+export interface MessageSnapshot {
+  message: Dict | null
+  readonly inputs: Map<number, string>
+}
+
+export const accumulate_event = (event: unknown, snapshot: MessageSnapshot): void => {
+  const e = dict_of(event)
+  const kind = field(e, "type")
+  const message = snapshot.message
+  if (message === null) {
+    if (kind !== "message_start") {
+      throw py_error("RuntimeError", `Unexpected event order, got ${py_str(kind)} before "message_start"`)
+    }
+    const start = { ...dict_of(field(e, "message")) }
+    start.content = py_iter(py_or(field(start, "content"), [])).map((block) => ({ ...dict_of(block) }))
+    start.usage = { ...dict_of(field(start, "usage", {})) }
+    snapshot.message = start
+  } else if (kind === "content_block_start") {
+    const block = { ...dict_of(field(e, "content_block")) }
+    ;(message.content as Array<Dict>).push(block)
+    if (field(block, "type") === "fallback") message.model = field(dict_of(field(block, "to")), "model")
+  } else if (kind === "content_block_delta") {
+    const [at, content] = block_at(message, field(e, "index"))
+    const delta = dict_of(field(e, "delta"))
+    const type = field(content, "type")
+    const change = field(delta, "type")
+    if (change === "text_delta" && type === "text") {
+      extend(content, "text", field(delta, "text"))
+    } else if (change === "input_json_delta" && py_in(type, TOOL_INPUT_BLOCKS)) {
+      snapshot.inputs.set(at, str_add(snapshot.inputs.get(at) ?? "", field(delta, "partial_json")))
+    } else if (change === "citations_delta" && type === "text") {
+      const citations = field(content, "citations")
+      if (Array.isArray(citations) && citations.length > 0) citations.push(field(delta, "citation"))
+      else content.citations = [field(delta, "citation")]
+    } else if (change === "thinking_delta" && type === "thinking") {
+      extend(content, "thinking", field(delta, "thinking"))
+    } else if (change === "signature_delta" && type === "thinking") {
+      content.signature = field(delta, "signature")
+    } else if (change === "compaction_delta" && type === "compaction") {
+      content.content = field(delta, "content")
+      content.encrypted_content = field(delta, "encrypted_content")
+    }
+  } else if (kind === "content_block_stop") {
+    block_at(message, field(e, "index"))
+  } else if (kind === "message_delta") {
+    const delta = dict_of(field(e, "delta"))
+    const usage = dict_of(field(e, "usage"))
+    const totals = dict_of(message.usage)
+    message.stop_reason = field(delta, "stop_reason")
+    message.stop_sequence = field(delta, "stop_sequence")
+    message.stop_details = field(delta, "stop_details")
+    if (field(delta, "container") !== null) message.container = delta.container
+    totals.output_tokens = field(usage, "output_tokens")
+    if (field(e, "context_management") !== null) message.context_management = e.context_management
+    if (field(e, "input_transformations") !== null) message.input_transformations = e.input_transformations
+    for (const key of USAGE_UPDATES) if (field(usage, key) !== null) totals[key] = usage[key]
+  }
+}
+
+const final_message = (message: Dict, inputs: Map<number, string>, trailing_strings: boolean): Dict => {
+  const content = (message.content as Array<Dict>).map((block, at) => {
+    const buffer = inputs.get(at)
+    const kind = field(block, "type")
+    const fields = BLOCK_FIELDS[typeof kind === "string" && Object.hasOwn(BLOCK_FIELDS, kind) ? kind : "text"]!
+    if (!buffer) return declared(block, fields)
+    let input: unknown
+    try {
+      input = partial_json(buffer, trailing_strings)
+    } catch (error) {
+      throw py_error(
+        "ValueError",
+        "Unable to parse tool parameter JSON from model. Please retry your request or adjust your prompt. " +
+          `Error: ${error instanceof Error ? error.message : py_str(error)}. JSON: ${buffer}`
+      )
+    }
+    return declared({ ...block, input }, fields)
+  })
+  const transformations = field(message, "input_transformations")
+  return {
+    ...message,
+    content,
+    stop_details: declared(field(message, "stop_details"), STOP_DETAILS_FIELDS),
+    input_transformations: Array.isArray(transformations)
+      ? transformations.map((entry) => declared(entry, INPUT_TRANSFORMATION_FIELDS))
+      : transformations
+  }
+}
+
+const status_error_body = (status: number, text: string): string => {
+  const stripped = py_strip(text)
+  let parsed: unknown
+  try {
+    parsed = loads(stripped)
+  } catch {
+    return stripped || `Error code: ${status}`
+  }
+  if (isDict(parsed) || Array.isArray(parsed)) return dumps(parsed)
+  return truthy(parsed) ? py_str(parsed) : `Error code: ${status} - ${py_str(parsed)}`
+}
+
+const stream_error_body = (status: number, data: string): string => {
+  let parsed: unknown
+  try {
+    parsed = loads(data)
+  } catch {
+    return data || `Error code: ${status}`
+  }
+  return isDict(parsed) || Array.isArray(parsed) ? dumps(parsed) : py_str(parsed)
+}
+
+const connection_failed = (error: NetworkError): NetworkError => {
+  if (error.kind === "timeout") return new NetworkError({ kind: "timeout", text: "the Anthropic API timed out" })
+  const cause = error.kind === "closed" ? "Server disconnected without sending a response." : error.text
+  return new NetworkError({ kind: "connection", text: `Anthropic API connection failed: Connection error. (${cause})` })
+}
+
+const MESSAGES_BODY = [
+  "max_tokens",
+  "messages",
+  "model",
+  "cache_control",
+  "output_config",
+  "system",
+  "thinking",
+  "tools",
+  "tool_choice"
+]
+
+const FINE_GRAINED_TOOL_STREAMING = "fine-grained-tool-streaming-2025-05-14"
+
+const _messages_stream = (
+  agent: SendAgent,
+  client: AnthropicClient,
+  params: Dict
+): Effect.Effect<Dict, SendError, HttpClient.HttpClient> =>
+  Effect.gen(function*() {
+    const http = yield* HttpClient.HttpClient
+    const timeout = Duration.seconds(response_timeout(agent))
+    const body: Dict = {}
+    for (const key of MESSAGES_BODY) if (Object.hasOwn(params, key)) body[key] = params[key]
+    body.stream = true
+    const model = body.model
+    if (client.vertex) {
+      delete body.model
+      body.anthropic_version = "vertex-2023-10-16"
+    }
+    const request = HttpClientRequest.post(client.url(model)).pipe(
+      HttpClientRequest.setHeaders(client.headers),
+      HttpClientRequest.bodyText(dumps(body, { ensure_ascii: false, separators: [",", ":"] }), "application/json")
+    )
+    const response = yield* Effect.timeoutOrElse(http.execute(request), {
+      duration: timeout,
+      orElse: () => Effect.fail(connection_failed(timed_out()))
+    }).pipe(Effect.catchTag("HttpClientError", (error) => Effect.mapError(network_error(error), connection_failed)))
+    const bytes = response.stream.pipe(
+      Stream.catchReason("HttpClientError", "EmptyBodyError", () => Stream.empty),
+      Stream.timeoutOrElse({ duration: timeout, orElse: () => Stream.fail(timed_out()) })
+    )
+    if (response.status < 200 || response.status >= 300) {
+      const text = utf8_decode(yield* Stream.mkUint8Array(bytes), "replace")
+      const retry_after = _retry_after(response.headers, yield* POST_TIME)
+      const body = status_error_body(response.status, text)
+      return yield* new HTTPStatusError({ status: response.status, body, retry_after })
+    }
+    agent._response_started = true
+    const beta = Object.entries(client.headers).find(([name]) => name.toLowerCase() === "anthropic-beta")?.[1] ?? ""
+    const snapshot: MessageSnapshot = { message: null, inputs: new Map() }
+    const kinds = new Map<unknown, unknown>()
+    const events = sdk_sse(_stall_watch(byte_lines(bytes), stall_timeout(agent)))
+    yield* Stream.runForEach(events, ([event, data]) =>
+      Effect.gen(function*() {
+        if (event !== null && MESSAGE_EVENTS.includes(event)) {
+          const parsed = yield* json_loads(data)
+          if (isDict(parsed) && !Object.hasOwn(parsed, "type")) dict_set(parsed, "type", event)
+          accumulate_event(parsed, snapshot)
+          Anthropic.relay(agent, dict_of(parsed), kinds)
+        } else if (event === "error") {
+          const retry_after = _retry_after(response.headers, yield* POST_TIME)
+          return yield* new HTTPStatusError({
+            status: response.status,
+            body: stream_error_body(response.status, data),
+            retry_after
+          })
+        }
+      }))
+    if (snapshot.message === null) return yield* Effect.die(py_error("AssertionError", ""))
+    return final_message(snapshot.message, snapshot.inputs, beta.includes(FINE_GRAINED_TOOL_STREAMING))
+  }).pipe(Effect.catchTag("HttpClientError", network_error))
+
 export class Anthropic implements Provider {
   readonly name = ANTHROPIC
   readonly api_base = "https://api.anthropic.com"
   readonly api_key_env = "ANTHROPIC_API_KEY"
   readonly image_part = "an image block"
-  user = unported_provider(12, ANTHROPIC)
-  note = unported_provider(12, ANTHROPIC)
-  add_note = unported_provider(12, ANTHROPIC)
-  tool_result = unported_provider(12, ANTHROPIC)
-  pair_calls = unported_provider(12, ANTHROPIC)
-  digest = unported_provider(12, ANTHROPIC)
-  open_calls = unported_provider(12, ANTHROPIC)
-  strip_images = unported_provider(12, ANTHROPIC)
-  strip_reasoning = unported_provider(12, ANTHROPIC)
-  send = unported_provider(12, ANTHROPIC)
+
+  user(parts: ReadonlyArray<Dict>): Dict {
+    const content: Array<Dict> = []
+    for (const p of parts) {
+      const data = field(p, "type") === "input_image" ? _data_url(py_str(field(p, "image_url", ""))) : null
+      if (data === null) content.push({ type: "text", text: field(p, "text", "") })
+      else content.push({ type: "image", source: { type: "base64", media_type: data[0], data: data[1] } })
+    }
+    return { role: "user", content }
+  }
+
+  note(text: string): Dict {
+    return { role: "user", content: [{ type: "text", text }] }
+  }
+
+  add_note(agent: NoteAgent, text: string): void {
+    const items = agent.items
+    const last: Dict = items.at(-1) ?? {}
+    const system = takes_system(py_str(py_or(field(agent.cfg, "model"), "")))
+    const content = field(last, "content")
+    if (system && field(last, "role") === "system" && typeof content === "string") last.content = `${content}\n${text}`
+    else if (system && field(last, "role") === "user") items.push({ role: "system", content: text })
+    else items.push(this.note(text))
+  }
+
+  pair_calls(items: Array<Dict>, text: string): number {
+    const missing = new Set(this.open_calls(items))
+    let added = 0
+    for (let i = 0; i < items.length; i++) {
+      const content = field(items[i]!, "content")
+      const ids = field(items[i]!, "role") === "assistant" && Array.isArray(content)
+        ? content.filter((b) => isDict(b) && field(b, "type") === "tool_use").map((b) => field(b as Dict, "id"))
+        : []
+      const blocks = ids.filter((t) => missing.has(t)).map((t) => ({
+        type: "tool_result",
+        tool_use_id: t,
+        content: text,
+        is_error: true
+      }))
+      if (blocks.length > 0) {
+        items.splice(i + 1, 0, { role: "user", content: blocks })
+        added += blocks.length
+        i += 1
+      }
+    }
+    return added
+  }
+
+  static cache_points(ends: ReadonlyArray<number>, messages: ReadonlyArray<Dict>): Array<number> {
+    const cacheable = (m: Dict): boolean => {
+      const c = field(m, "content")
+      if (!py_in(field(m, "role"), ["user", "assistant"]) || !Array.isArray(c) || c.length === 0) return false
+      const last: unknown = c.at(-1)
+      return isDict(last) && !py_in(field(last, "type"), ["thinking", "redacted_thinking"]) &&
+        !(field(last, "type") === "text" && !truthy(field(last, "text"))) && !Object.hasOwn(last, "cache_control")
+    }
+    let used = 0
+    for (const m of messages) {
+      const c = field(m, "content")
+      if (Array.isArray(c)) used += c.filter((b) => isDict(b) && Object.hasOwn(b, "cache_control")).length
+    }
+    const points: Array<number> = []
+    for (const end of [...new Set(ends)].sort((a, b) => b - a)) {
+      if (points.length >= CACHE_BREAKPOINTS - 1 - used) break
+      let i = Math.min(end - 1, messages.length - 2)
+      while (i >= 0 && !cacheable(messages[i]!)) i -= 1
+      if (i >= 0 && !points.includes(i)) points.push(i)
+    }
+    return points.sort((a, b) => a - b)
+  }
+
+  tool_result(call_id: unknown, output: string): Dict {
+    return { role: "user", content: [{ type: "tool_result", tool_use_id: call_id, content: output }] }
+  }
+
+  static clean_block(block: Dict): Dict {
+    return Object.fromEntries(Object.entries(block).filter(([, v]) => v !== null))
+  }
+
+  digest(resp: Dict, keep_reasoning = true): readonly [Array<Dict>, Array<Dict>, string] {
+    const blocks = py_iter(py_or(field(resp, "output"), [])).map(dict_of).filter((b) =>
+      keep_reasoning || !py_in(field(b, "type"), ["thinking", "redacted_thinking"])
+    ).map(Anthropic.clean_block)
+    let text = ""
+    for (const b of blocks) if (field(b, "type") === "text") text = str_add(text, field(b, "text", ""))
+    const cut = py_in(field(resp, "stop_reason"), ["max_tokens", "refusal"])
+    const calls = blocks.filter((b) => field(b, "type") === "tool_use").map((b) => ({
+      call_id: field(b, "id"),
+      name: field(b, "name"),
+      arguments: dumps(field(b, "input")),
+      invalid: cut ? "the response was cut off before this call was complete; it was not run" : null
+    }))
+    return [blocks.length > 0 ? [{ role: "assistant", content: blocks }] : [], calls, text]
+  }
+
+  open_calls(items: ReadonlyArray<Dict>): Array<unknown> {
+    const blocks = (role: string, type: string): Array<Dict> =>
+      items.flatMap((i) => {
+        const c = field(i, "content")
+        return field(i, "role") === role && Array.isArray(c)
+          ? c.filter((b): b is Dict => isDict(b) && field(b, "type") === type)
+          : []
+      })
+    const answered = new Set(blocks("user", "tool_result").map((b) => field(b, "tool_use_id")))
+    return blocks("assistant", "tool_use").filter((b) => !answered.has(field(b, "id"))).map((b) => field(b, "id"))
+  }
+
+  strip_images(items: Array<Dict>): number {
+    let removed = 0
+    const clean = (content: ReadonlyArray<unknown>): Array<unknown> =>
+      content.map((b) => {
+        if (!isDict(b)) return b
+        if (field(b, "type") === "image") {
+          removed += 1
+          return { type: "text", text: IMAGE_REMOVED }
+        }
+        const inner = field(b, "content")
+        return field(b, "type") === "tool_result" && Array.isArray(inner) ? { ...b, content: clean(inner) } : b
+      })
+    for (const it of items) {
+      const content = field(it, "content")
+      if (Array.isArray(content)) it.content = clean(content)
+    }
+    return removed
+  }
+
+  strip_reasoning(items: Array<Dict>): number {
+    let removed = 0
+    for (const it of items) {
+      const content = field(it, "content")
+      if (field(it, "role") === "assistant" && Array.isArray(content)) {
+        const kept = content.filter((b) => !(isDict(b) && py_in(field(b, "type"), ["thinking", "redacted_thinking"])))
+        removed += content.length - kept.length
+        it.content = kept
+      }
+    }
+    return removed
+  }
+
+  static sendable(items: ReadonlyArray<Dict>): Array<Dict> {
+    const ok = (b: unknown): boolean => {
+      if (!isDict(b)) return true
+      const kind = field(b, "type")
+      if (kind === "thinking") return truthy(field(b, "signature"))
+      if (kind === "redacted_thinking") return truthy(field(b, "data"))
+      if (kind === "text") return truthy(field(b, "text"))
+      return true
+    }
+    const out: Array<Dict> = []
+    for (const m of items) {
+      const c = field(m, "content")
+      if (Array.isArray(c)) {
+        const kept = c.filter(ok)
+        if (kept.length > 0) out.push(kept.length === c.length ? m : { ...m, content: kept })
+      } else if (truthy(c)) {
+        out.push(m)
+      }
+    }
+    return out
+  }
+
+  static joined_results(messages: ReadonlyArray<Dict>): Array<Dict> {
+    const results = (m: Dict): boolean => {
+      const c = field(m, "content")
+      return field(m, "role") === "user" && Array.isArray(c) && c.length > 0 &&
+        c.every((b) => isDict(b) && field(b, "type") === "tool_result")
+    }
+    const out: Array<Dict> = []
+    for (const m of messages) {
+      const last = out.at(-1)
+      if (last !== undefined && results(m) && results(last)) {
+        const content = [...(last.content as Array<unknown>), ...(m.content as Array<unknown>)]
+        out[out.length - 1] = { ...last, content }
+      } else {
+        out.push(m)
+      }
+    }
+    return out
+  }
+
+  tools(specs: ReadonlyArray<Dict>): Array<Dict> {
+    return specs.map((t) => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.parameters,
+      eager_input_streaming: true
+    }))
+  }
 
   static valid_image_source(source: unknown): boolean {
     if (!isDict(source)) return false
@@ -1488,6 +2228,137 @@ export class Anthropic implements Provider {
     return field(source, "type") === "base64" &&
       py_in(field(source, "media_type"), ["image/png", "image/jpeg", "image/gif", "image/webp"]) &&
       typeof field(source, "data") === "string" && Boolean(source.data)
+  }
+
+  materialize_images(items: ReadonlyArray<Dict>, _workdir: string): Array<Dict> {
+    const image = (block: Dict): Dict => {
+      if (Anthropic.valid_image_source(field(block, "source"))) return block
+      const cache: Dict = Object.hasOwn(block, "cache_control") ? { cache_control: block.cache_control } : {}
+      const unavailable = (reason: string): Dict => ({
+        type: "text",
+        text: "[harness] image not sent: " + reason,
+        ...cache
+      })
+      const raw = field(block, "path")
+      if (typeof raw !== "string" || !raw) return unavailable("missing or invalid source and no local image path.")
+      if (raw.includes("\x00")) return unavailable("local image path contains a NUL byte.")
+      return unported(17, "an image block read from a local path")
+    }
+    const content = (blocks: ReadonlyArray<unknown>): Array<unknown> =>
+      blocks.map((b) => {
+        if (!isDict(b)) return b
+        if (field(b, "type") === "image") return image(b)
+        const inner = field(b, "content")
+        return field(b, "type") === "tool_result" && Array.isArray(inner) ? { ...b, content: content(inner) } : b
+      })
+    return items.map((m) => {
+      const c = field(m, "content")
+      return Array.isArray(c) ? { ...m, content: content(c) } : m
+    })
+  }
+
+  params(agent: BodyAgent): Dict {
+    const cfg = agent.cfg
+    const model = field(cfg, "model")
+    const old = starts(claude_name(model), NO_ADAPTIVE_THINKING)
+    const max_tokens = py_int(py_or(field(cfg, "max_output_tokens"), old ? 64000 : MAX_TOKENS))
+    const sent = this.materialize_images(
+      Anthropic.joined_results(Anthropic.sendable(agent.items)),
+      py_str(py_or(field(cfg, "workdir"), "/app"))
+    )
+    const system = takes_system(py_str(py_or(model, "")))
+    const messages = sent.map((m, i) =>
+      field(m, "role") === "system" &&
+        !(system && (i + 1 === sent.length || field(sent[i + 1]!, "role") === "assistant"))
+        ? { ...m, role: "user" }
+        : m
+    )
+    const params: Dict = {
+      model: deployment(model, field(cfg, "accounts")),
+      max_tokens,
+      system: agent.prompt,
+      messages,
+      tools: this.tools(agent.tools),
+      cache_control: { type: "ephemeral" }
+    }
+    const effort = py_str(py_or(field(cfg, "reasoning_effort"), "medium"))
+    if (!old && (effort === "none" || effort === "off")) {
+      params.thinking = { type: "disabled" }
+    } else if (!old) {
+      const thinking: Dict = { type: "adaptive" }
+      if (truthy(field(cfg, "reasoning_summary"))) thinking.display = "summarized"
+      params.thinking = thinking
+      params.output_config = { effort }
+    }
+    if (!truthy(field(cfg, "parallel_tool_calls", true))) {
+      params.tool_choice = { type: "auto", disable_parallel_tool_use: true }
+    }
+    return params
+  }
+
+  send(agent: SendAgent, token: string | null, _kind: string): Effect.Effect<Dict, SendError, HttpClient.HttpClient> {
+    return Effect.gen({ self: this }, function*() {
+      if (!token) {
+        const env = key_env(agent.cfg, this)
+        const need = env ? `set ${env}` : "name the variable that holds the key for this address (\"api_key_env\")"
+        const body = dumps({ error: { type: "authentication_error", message: need } })
+        return yield* new HTTPStatusError({ status: 401, body, retry_after: null })
+      }
+      const api_base = py_str(py_or(field(agent.cfg, "api_base"), this.api_base))
+      const client = yield* anthropic_client(token, api_base, agent.user_agent, field(agent.cfg, "auth") === "google")
+      const params = this.params(agent)
+      const messages = params.messages as Array<Dict>
+      const points = Anthropic.cache_points(agent.request_ends, messages)
+      agent.sending(params, "messages", points)
+      const wire = points.length > 0 ? { ...params, messages: mark_cache_points(messages, points) } : params
+      const data = yield* _messages_stream(agent, client, wire)
+      if (!truthy(field(data, "stop_reason"))) {
+        return yield* new StreamInterrupted({ message: "the stream ended before message_stop (no stop_reason)" })
+      }
+      agent.request_ends = [...agent.request_ends, messages.length].slice(-3)
+      const u = dict_of(py_or(field(data, "usage"), {}))
+      const read = py_int(py_or(field(u, "cache_read_input_tokens"), 0))
+      const written = py_int(py_or(field(u, "cache_creation_input_tokens"), 0))
+      const stop = field(data, "stop_reason")
+      const details: Dict = { reason: stop }
+      if (truthy(field(data, "stop_details"))) details.stop_details = data.stop_details
+      return {
+        output: py_or(field(data, "content"), []),
+        model: field(data, "model"),
+        stop_reason: stop,
+        status: py_in(stop, ["max_tokens", "model_context_window_exceeded"]) ? "incomplete" : "completed",
+        incomplete_details: py_in(stop, ["max_tokens", "refusal", "model_context_window_exceeded"]) ? details : null,
+        refusal: stop === "refusal" ? py_or(field(data, "stop_details"), { type: "refusal" }) : null,
+        input_transformations: field(data, "input_transformations"),
+        usage: {
+          input_tokens: py_int(py_or(field(u, "input_tokens"), 0)) + read + written,
+          input_tokens_details: { cached_tokens: read, cache_write_tokens: written },
+          output_tokens: py_int(py_or(field(u, "output_tokens"), 0)),
+          output_tokens_details: { reasoning_tokens: 0 }
+        }
+      }
+    })
+  }
+
+  static relay(agent: StreamAgent, event: Dict, kinds: Map<unknown, unknown>): void {
+    const t = field(event, "type", "")
+    if (t === "content_block_start") {
+      const block = dict_of(field(event, "content_block"))
+      kinds.set(field(event, "index"), field(block, "type"))
+      if (field(block, "type") === "thinking") agent._on_stream("response.reasoning_summary_part.added", {})
+    } else if (t === "content_block_delta") {
+      const d = dict_of(field(event, "delta"))
+      if (field(d, "type") === "text_delta") {
+        agent._on_stream("response.output_text.delta", { delta: field(d, "text") })
+      } else if (field(d, "type") === "thinking_delta") {
+        agent._on_stream("response.reasoning_summary_text.delta", { delta: field(d, "thinking") })
+      }
+    } else if (t === "content_block_stop") {
+      const done = kinds.get(field(event, "index")) === "thinking"
+      agent._on_stream(done ? "response.reasoning_summary_part.done" : "response.output_item.done", {})
+    } else if (t === "message_stop") {
+      agent._on_stream("response.completed", {})
+    }
   }
 }
 
