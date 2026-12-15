@@ -1,1 +1,6 @@
-{}
+{
+  "tests/test_provider_conformance.py::test_anthropic_preserves_the_selected_effort": "the Anthropic provider belongs to ticket 12",
+  "tests/test_provider_conformance.py::test_anthropic_sendable_drops_unsigned_thinking_and_fixes_system_placement": "the Anthropic provider belongs to ticket 12",
+  "tests/test_provider_conformance.py::test_future_model_generations_preserve_capabilities_without_hardcoded_bumps": "Responses.steerable belongs to the WebSocket transport and steering in ticket 11",
+  "tests/test_provider_conformance.py::test_responses_preserves_the_selected_effort": "the Responses provider belongs to ticket 10"
+}
