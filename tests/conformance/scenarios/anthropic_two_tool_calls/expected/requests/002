@@ -1,6 +1,5 @@
 POST /v1/messages?beta=true
 accept: application/json
-accept-encoding: gzip, deflate
 anthropic-version: 2023-06-01
 connection: keep-alive
 content-length: <body length>

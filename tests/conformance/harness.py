@@ -20,10 +20,11 @@ PROMPT = ROOT / "src" / "freehand" / "prompt.md"
 BINARY = ROOT / "build" / "freehand-runtime"
 USER = "conformance"
 FAKES = {"anthropic": FakeAnthropic, "chat": FakeChat, "responses": FakeResponses}
-SDK_HEADERS = frozenset({"user-agent", "x-stainless-arch", "x-stainless-async", "x-stainless-helper-method",
-                         "x-stainless-lang", "x-stainless-os", "x-stainless-package-version",
-                         "x-stainless-read-timeout", "x-stainless-retry-count", "x-stainless-runtime",
-                         "x-stainless-runtime-version", "x-stainless-stream-helper", "x-stainless-timeout"})
+CLIENT_HEADERS = frozenset({"accept-encoding", "user-agent", "x-stainless-arch", "x-stainless-async",
+                            "x-stainless-helper-method", "x-stainless-lang", "x-stainless-os",
+                            "x-stainless-package-version", "x-stainless-read-timeout", "x-stainless-retry-count",
+                            "x-stainless-runtime", "x-stainless-runtime-version", "x-stainless-stream-helper",
+                            "x-stainless-timeout"})
 
 TIMES = re.compile(r'("(?:ts|t0)":\s*)-?\d[\d.eE+-]*')
 DURATIONS = re.compile(r'("(?:elapsed_s|latency_s|duration_s|model_latency_s)":\s*)-?\d[\d.eE+-]*')
@@ -62,7 +63,7 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
     if "transcript.json" in files:
         literals[hashlib.sha256(files["transcript.json"].read_bytes()).hexdigest()] = "<sha256 of transcript.json>"
     observed = {"exit_code": f"{code}\n", "files": "".join(f"{entry}\n" for entry in sorted(files))}
-    dropped = SDK_HEADERS if spec["provider"] == "anthropic" else frozenset()
+    dropped = CLIENT_HEADERS if spec["provider"] == "anthropic" else frozenset()
     for n, (path, headers, raw) in enumerate(zip(server.paths, server.headers, server.raw_bodies), 1):
         observed[f"requests/{n:03d}"] = request(path, headers, raw, dropped)
     for entry, path in files.items():
