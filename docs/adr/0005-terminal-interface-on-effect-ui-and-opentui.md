@@ -29,8 +29,9 @@ Linux libraries because Bun keeps the glibc one even when the musl one is select
 Mach-O file with a code signature, for macOS 13 or later, and holds its target's `libopentui.dylib` byte for byte.
 
 Both screen modes that ticket 32 needs work in the executable. `screenMode: "split-footer"` keeps a live footer at
-the bottom of the normal screen and puts text written to stdout above it in the scrollback. This is how today's
-interface works when it is not full screen. `screenMode: "alternate-screen"`, the default, gives the full-screen mode.
+the bottom of the normal screen and puts text written to stdout above it in the scrollback. Today's interface
+works the same way when it is not full screen. `screenMode: "alternate-screen"`, the default, gives the full-screen
+mode.
 
 ## Considered options
 
@@ -42,7 +43,8 @@ interface works when it is not full screen. `screenMode: "alternate-screen"`, th
 ## Consequences
 
 - Each Linux build passes `--define 'process.env.OPENTUI_LIBC="glibc"'` or `"musl"`. Without it, OpenTUI loads the
-  glibc library on musl. That fails on linux-x64-musl and works on linux-arm64-musl only by accident.
+  glibc library on musl. The glibc library fails to load on linux-x64-musl and loads on linux-arm64-musl only by
+  accident.
 - The build machine runs `bun install --os='*' --cpu='*' --libc='*'`, so that every target's native package exists.
 - The executable needs a temporary directory that it can write to and execute from. It uses `TMPDIR`. A read-only
   `/tmp` or one mounted `noexec` stops the interface with "Failed to initialize OpenTUI render library".
