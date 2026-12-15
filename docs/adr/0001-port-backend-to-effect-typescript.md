@@ -30,6 +30,11 @@ be ported again by hand.
   has no direct equivalent.
 - On-disk state (session directories, `transcript.json`, `config.json`, `auth.json`) keeps its exact format, so an
   existing user switches without a migration and the two implementations can be compared by their state directories.
+- What the model sees (the prompt, tool descriptions, status line, harness notes, context block) stays byte-identical
+  across the port and is checked by comparing the first request of both implementations. Text describing the Python
+  runtime source is the one exception, and each changed sentence is approved individually.
+- Nothing above `runtime/` is started until `runtime/` passes its translated tests, passes the Python fake-provider
+  tests as a compiled binary, and completes a benchmark task in a container.
 - `web/` stays plain JavaScript with no build step; it is not part of the port.
 - FreeHand stops being a PyPI package. The Harbor benchmark adapter remains as one standalone Python file that copies
   the binary into the task container.
