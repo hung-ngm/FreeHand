@@ -51,7 +51,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "os: [ubuntu-latest]" in browser
     assert "shard: [1, 2, 3]" in browser
     assert "--shard=${{ matrix.shard }}/3" in browser
-    assert "os: [ubuntu-latest, macos-latest]" in job(source, "typescript")
+    assert "os: [ubuntu-latest, macos-15-intel]" in job(source, "typescript")
     assert "--python 3.9" in job(source, "runtime-python39")
     assert 'sh install.sh' in job(source, "install-script")
     dependencies = job(source, "desktop-dependencies")

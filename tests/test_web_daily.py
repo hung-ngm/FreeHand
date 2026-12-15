@@ -54,7 +54,7 @@ def test_settings_failed_load_retries_in_place(daily):
     hold_requests(daily, "path.startsWith('/api/settings') && !body")
     click(daily, "#settings")
     daily.eval("held[0].reject(new Error('Settings temporarily unavailable'))")
-    daily.wait_for("dialog.open && Boolean(dialog.querySelector('.settings-retry'))", timeout=3)
+    daily.wait_for("dialog.open && Boolean(dialog.querySelector('.settings-retry'))")
     assert daily.eval("dialog.textContent.includes('Settings temporarily unavailable')")
     review_screenshots(daily, "settings-load-error")
     click(daily, ".settings-retry")
