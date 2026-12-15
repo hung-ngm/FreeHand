@@ -1,0 +1,4 @@
+<time> start: model=fake effort=high api=http://<server>
+<time> turn 1 | context 1,000 tokens | total in 1,000 (cached 800) out 30 | $0.00 | <minutes> min elapsed | 2 tool calls | 5 items
+<time> turn 2 | context 1,001 tokens | total in 2,001 (cached 1,600) out 60 | $0.01 | <minutes> min elapsed | 0 tool calls | 7 items
+<time> finished: done after 2 turns, $0.01

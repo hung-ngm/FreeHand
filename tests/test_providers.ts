@@ -7,7 +7,7 @@ import * as Stream from "effect/Stream"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
-import { make_session, meta, run_agent } from "./fakes.ts"
+import { make_session, meta, run_agent, transcript } from "./fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -18,6 +18,44 @@ const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
 
 const chat_session = (tmp_path: string, url: string, cfg: Dict = {}) =>
   make_session(tmp_path, url + "/v1", { provider: "openai-chat", model: "some/model", pricing_per_token: null, ...cfg })
+
+it.effect("test_chat_loop_streams_tool_calls_and_keeps_reasoning_out_of_requests", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeChat([
+        { reasoning: "let me look", content: "Checking.", tool_calls: [["bash", { command: "echo hi" }]] },
+        { content: "said hi" }
+      ])
+      const h = chat_session(tmp_path, srv.url)
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      expect(srv.paths[0]).toBe("/v1/chat/completions")
+      const first = srv.requests[0]!
+      expect((first.messages as Array<Dict>)[0]!.role).toBe("system")
+      expect(first.stream_options).toEqual({ include_usage: true })
+      const tool = (first.tools as Array<Dict>)[0]!
+      const fn = tool.function as Dict
+      expect(tool).toEqual({
+        type: "function",
+        function: { name: "bash", description: fn.description, parameters: fn.parameters }
+      })
+      const second = srv.requests[1]!.messages as Array<Dict>
+      const assistant = second[2]!
+      expect(assistant.role).toBe("assistant")
+      expect(assistant.content).toBe("Checking.")
+      expect(Object.hasOwn(assistant, "reasoning_content")).toBe(false)
+      const call = (assistant.tool_calls as Array<Dict>)[0]!
+      expect(JSON.parse((call.function as Dict).arguments as string)).toEqual({ command: "echo hi" })
+      expect(second[3]!.role).toBe("tool")
+      expect(second[3]!.tool_call_id).toBe(call.id)
+      expect(second[3]!.content).toContain("hi")
+      const stored = transcript(h).filter((i) => i.role === "assistant")[0]!
+      expect(stored.reasoning_content).toBe("let me look")
+      const m = meta(h)
+      expect(m.status).toBe("done")
+      expect(m.cached_tokens).toBe(1600)
+      expect(m.reasoning_tokens).toBe(10)
+    })
+  ))
 
 it.effect("test_chat_service_that_ignores_stream_still_works", () =>
   temporary((tmp_path) =>
@@ -180,6 +218,91 @@ it("test_a_tool_result_that_is_already_a_string_goes_out_unchanged", () => {
   }
   expect((chat.body(agent).messages as Array<Dict>).filter((m) => m.role === "tool")).toEqual(items)
 })
+
+it.effect("test_deepseek_interleaved_thinking_sends_reasoning_content_and_fills_missing_field", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const message = "Missing `reasoning_content` field in assistant message"
+      const missing = ["error", 400, { error: { message } }] as const
+      const assistants = (body: Dict) => (body.messages as Array<Dict>).filter((m) => m.role === "assistant")
+      const second_turn = (body: Dict) => {
+        expect(body.thinking).toEqual({ type: "enabled" })
+        if (assistants(body).some((m) => !Object.hasOwn(m, "reasoning_content") || m.content === null)) return missing
+        expect(assistants(body)[0]!.reasoning_content).toBe("step 1")
+        return { tool_calls: [["bash", { command: "echo two" }]] } as const
+      }
+      const third_turn = (body: Dict) => {
+        if (assistants(body).some((m) => !Object.hasOwn(m, "reasoning_content"))) return missing
+        expect(assistants(body)[1]!.reasoning_content).toBe("")
+        expect(assistants(body)[1]!.content).toBe("")
+        return { content: "all done" }
+      }
+      const srv = new FakeChat([
+        { reasoning: "step 1", tool_calls: [["bash", { command: "echo one" }]] },
+        second_turn,
+        third_turn
+      ])
+      const h = chat_session(tmp_path, srv.url, { model: "deepseek-reasoner", reasoning_effort: "high" })
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      expect(meta(h).finish_summary).toBe("all done")
+    })
+  ))
+
+it.effect("test_gemini_thought_signature_on_tool_calls_is_preserved_across_turns", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const sig = { extra_content: { google: { thought_signature: "gem-sig-123" } } }
+      const verify_signature = (body: Dict) => {
+        expect(body.reasoning_effort).toBe("high")
+        const assistant = (body.messages as Array<Dict>).find((m) => m.role === "assistant")!
+        const tc = (assistant.tool_calls as Array<Dict>)[0]!
+        if (JSON.stringify(tc.extra_content) !== JSON.stringify(sig.extra_content)) {
+          return ["error", 400, { error: { message: "Function call is missing a thought_signature" } }] as const
+        }
+        return { content: "gemini ok" }
+      }
+      const srv = new FakeChat([{ tool_calls: [["bash", { command: "echo gem" }, sig]] }, verify_signature])
+      const h = chat_session(tmp_path, srv.url, { model: "gemini-2.5-pro", reasoning_effort: "high" })
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      expect(meta(h).finish_summary).toBe("gemini ok")
+    })
+  ))
+
+it.effect("test_openrouter_reasoning_details_and_mistral_quirks_and_stream_options_fallback", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const details = [{ type: "reasoning.encrypted", data: "enc-xyz", index: 0 }]
+      const first_rejects_stream_options = (body: Dict) => {
+        if (Object.hasOwn(body, "stream_options")) {
+          return ["error", 400, { error: { message: "Unknown parameter: stream_options" } }] as const
+        }
+        return { reasoning_details: details, tool_calls: [["bash", { command: "echo ok" }]] } as const
+      }
+      const second_checks_mistral_and_details = (body: Dict) => {
+        expect(Object.hasOwn(body, "stream_options")).toBe(false)
+        const msgs = body.messages as Array<Dict>
+        const assistant = msgs.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls))!
+        const tid = (assistant.tool_calls as Array<Dict>)[0]!.id as string
+        expect(tid).toMatch(/^[A-Za-z0-9]{9}$/)
+        expect(assistant.reasoning_details).toEqual(details)
+        const tool_idx = msgs.findIndex((m) => m.role === "tool")
+        expect(msgs[tool_idx]!.tool_call_id).toBe(tid)
+        expect(msgs[tool_idx + 1]!.role).toBe("assistant")
+        return { content: "mistral ok" }
+      }
+      const srv = new FakeChat(
+        [first_rejects_stream_options, first_rejects_stream_options, second_checks_mistral_and_details],
+        { prompt_tokens: 100, completion_tokens: 20, cost: 0.00125 }
+      )
+      const h = chat_session(tmp_path, srv.url, { model: "mistralai/devstral-2512" })
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      const m = meta(h)
+      expect(m.finish_summary).toBe("mistral ok")
+      expect(srv.requests.length).toBe(3)
+      expect(m.cost_known).toBe(true)
+      expect(m.cost_usd).toBe(0.0025)
+    })
+  ))
 
 it.effect("iter_sse yields what the Python reader yields, however the bytes are split", () =>
   Effect.gen(function*() {

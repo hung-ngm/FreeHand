@@ -201,7 +201,7 @@ exits 0. Its request is byte-identical to the Python runtime's.
 
 ### 06: The bash tool and the tool loop
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** the model can call the bash tool repeatedly within a turn; commands run in the session's working
 directory, long output is truncated in the middle with the full output saved to a file, a failing tool call is
@@ -220,10 +220,10 @@ returned to the model as a result, and the status line is appended as today.
 
 **Verify**
 
-- [ ] Passes conformance: a turn with two tool calls; a command that fails; a command whose output exceeds the
+- [x] Passes conformance: a turn with two tool calls; a command that fails; a command whose output exceeds the
       limit (compare the truncated result and the saved output file).
-- [ ] The tool specification JSON in the request is byte-identical to Python's.
-- [ ] The status line text is byte-identical to Python's for the same state.
+- [x] The tool specification JSON in the request is byte-identical to Python's.
+- [x] The status line text is byte-identical to Python's for the same state.
 
 ### 07: Interrupting a turn
 

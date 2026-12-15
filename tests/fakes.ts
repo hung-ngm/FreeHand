@@ -1,6 +1,8 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import * as BunChildProcessSpawner from "@effect/platform-bun/BunChildProcessSpawner"
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
+import * as BunPath from "@effect/platform-bun/BunPath"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Digest from "effect/crypto/Digest"
 import * as Effect from "effect/Effect"
@@ -45,6 +47,28 @@ export const transcript = (h: string): Array<Dict> =>
 
 export const meta = (h: string): Dict => JSON.parse(readFileSync(join(h, ".state", "meta.json"), "utf8"))
 
+const inherited = (): Record<string, string> => {
+  const out: Record<string, string> = {}
+  for (const name of ["PATH", "HOME"]) {
+    const value = process.env[name]
+    if (value !== undefined) out[name] = value
+  }
+  return out
+}
+
+export const agent_layer = (h: string, client: HttpClient.HttpClient, env: Record<string, string> = {}) =>
+  Layer.mergeAll(
+    BunFileSystem.layer,
+    BunChildProcessSpawner.layer.pipe(Layer.provide(Layer.merge(BunFileSystem.layer, BunPath.layer))),
+    Stdio.layerTest({}),
+    Digest.layerWebCrypto,
+    Layer.succeed(HttpClient.HttpClient, client),
+    ConfigProvider.layer(ConfigProvider.fromEnv({
+      env: { ...inherited(), FREEHAND_HOME: join(h, "..", "home"), USER: "tester", ...env },
+      preserveEmptyStrings: true
+    }))
+  )
+
 export const run_agent = (
   h: string,
   client: HttpClient.HttpClient,
@@ -52,14 +76,5 @@ export const run_agent = (
 ): Effect.Effect<number> =>
   Effect.flatMap(Agent.make(h), (agent) => agent.run()).pipe(
     Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-    Effect.provide(Layer.mergeAll(
-      BunFileSystem.layer,
-      Stdio.layerTest({}),
-      Digest.layerWebCrypto,
-      Layer.succeed(HttpClient.HttpClient, client),
-      ConfigProvider.layer(ConfigProvider.fromEnv({
-        env: { FREEHAND_HOME: join(h, "..", "home"), USER: "tester", ...env },
-        preserveEmptyStrings: true
-      }))
-    ))
+    Effect.provide(agent_layer(h, client, env))
   )

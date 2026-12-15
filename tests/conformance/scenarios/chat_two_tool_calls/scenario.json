@@ -1,0 +1,9 @@
+{
+ "provider": "chat",
+ "script": [
+  {"content": "Writing the file.",
+   "tool_calls": [["bash", {"command": "printf 'héllo ☃\\n' > hello.txt && cat hello.txt"}],
+                  ["bash", {"command": "ls; pwd", "timeout_s": "5"}]]},
+  {"content": "hello.txt holds héllo."}
+ ]
+}

@@ -1,0 +1,14 @@
+{
+ "provider": "chat",
+ "script": [
+  {"content": "Trying a few things.",
+   "tool_calls": [["bash", {"command": "echo to-stdout; echo to-stderr >&2; exit 3"}],
+                  ["bash", {"timeout_s": 5}],
+                  ["bash", "ls"],
+                  ["bash", {"command": "true", "timeout_s": 0}],
+                  ["bash", {"command": "true", "timeout_s": "soon"}],
+                  ["bash", {"command": "true", "timeout_s": [1]}],
+                  ["view_image", {"path": "img.png"}]]},
+  {"content": "The command failed with exit 3."}
+ ]
+}

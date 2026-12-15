@@ -1,0 +1,7 @@
+{
+ "provider": "chat",
+ "script": [
+  {"tool_calls": [["bash", {"command": "for i in $(seq 1 30); do echo \"line $i: ünïcödé 😀\"; done"}]]},
+  {"content": "Read the long output."}
+ ]
+}
