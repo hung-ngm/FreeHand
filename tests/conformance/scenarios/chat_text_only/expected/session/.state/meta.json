@@ -25,7 +25,7 @@
  "prompt_reloads": 0,
  "src_hash": "<src_hash>",
  "transcript_sha": "<sha256 of transcript.json>",
- "version": "0.1.5",
+ "version": "<version>",
  "cost_known": true,
  "session_id": "<session_id>",
  "auth": "none",
