@@ -1,0 +1,4 @@
+{"ts": <time>, "turn": 0, "kind": "user", "text": "sleep", "images": 0}
+{"ts": <time>, "turn": 1, "kind": "model_call", "request": 1, "model": "fake", "request_model": "fake", "status": "completed", "input_tokens": 1000, "cached_tokens": 800, "cache_write_tokens": 0, "output_tokens": 30, "reasoning_tokens": 5, "cost_usd": 0.0043, "latency_s": <duration>, "incomplete": null}
+{"ts": <time>, "turn": 1, "kind": "tool_call", "tool": "bash", "args": "{\"command\": \"echo $$ > pid; sleep 30\"}"}
+{"ts": <time>, "turn": 1, "kind": "interrupt"}

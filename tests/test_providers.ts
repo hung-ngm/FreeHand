@@ -2,12 +2,27 @@ import { expect, it } from "@effect/vitest"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import * as Cause from "effect/Cause"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Stream from "effect/Stream"
+import { Agent } from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
-import { make_session, meta, run_agent, transcript } from "./fakes.ts"
+import {
+  agent_layer,
+  fetch_client,
+  interrupt_fixture,
+  make_session,
+  meta,
+  run_agent,
+  saved,
+  serve,
+  transcript
+} from "./fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -339,3 +354,31 @@ it.effect("iter_sse yields what the Python reader yields, however the bytes are 
       expect(Array.from(events)).toEqual(expected)
     }
   }))
+
+it.effect("test_cancel_cuts_urllib_and_anthropic_during_ttft_before_headers_arrive", () =>
+  temporary((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const arrived = yield* Deferred.make<void>()
+      const cut = yield* Deferred.make<void>()
+      const server = yield* serve(async (request) => {
+        await request.arrayBuffer()
+        request.signal.addEventListener("abort", () => Deferred.doneUnsafe(cut, Effect.void))
+        Deferred.doneUnsafe(arrived, Effect.void)
+        return new Promise<Response>(() => {})
+      })
+      const h = chat_session(tmp_path, `http://127.0.0.1:${server.port}`)
+      const client = yield* fetch_client
+      yield* Effect.gen(function*() {
+        const agent = yield* Agent.make(h)
+        yield* agent.start()
+        const turn = yield* Effect.forkChild(agent.submit("think for a long time"))
+        yield* Deferred.await(arrived)
+        yield* Fiber.interrupt(turn)
+        const exit = yield* Fiber.await(turn)
+        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+        yield* Deferred.await(cut)
+        expect(saved(h, tmp_path)).toEqual(interrupt_fixture("before_headers"))
+        expect(meta(h).status).toBe("idle")
+      }).pipe(Effect.provide(agent_layer(h, client)))
+    }))
+  ))

@@ -227,7 +227,7 @@ returned to the model as a result, and the status line is appended as today.
 
 ### 07: Interrupting a turn
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** interrupting stops the model call (before headers, or mid-stream) and kills the running command and
 its process group, and the turn ends as "interrupted" with the same journal entries and transcript as today.
@@ -245,10 +245,10 @@ its process group, and the turn ends as "interrupted" with the same journal entr
 
 **Verify**
 
-- [ ] Translated tests pass for: interrupt before response headers, interrupt mid-stream, interrupt during a
+- [x] Translated tests pass for: interrupt before response headers, interrupt mid-stream, interrupt during a
       running command (the whole process group is gone).
-- [ ] After each, the saved transcript equals the Python fixture for the same case.
-- [ ] No test uses a real sleep; all use the test clock.
+- [x] After each, the saved transcript equals the Python fixture for the same case.
+- [x] No test uses a real sleep; all use the test clock.
 
 Note: the standalone runtime has no external interrupt signal, so these are verified by translated tests here and
 at the process level in ticket 23 through headless mode. An interrupt during a backoff wait is verified in ticket 08,
