@@ -306,7 +306,7 @@ today; a service-reported failure during the stall is kept as that failure.
 
 ### 10: Responses provider over HTTP
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** sessions using the OpenAI Responses API work: request body, streamed events, reasoning items, usage.
 
@@ -319,8 +319,8 @@ today; a service-reported failure during the stall is kept as that failure.
 
 **Verify**
 
-- [ ] Passes conformance: a turn with tool calls on the Responses provider, in comparison mode.
-- [ ] Translated provider tests for Responses pass.
+- [x] Passes conformance: a turn with tool calls on the Responses provider, in comparison mode.
+- [x] Translated provider tests for Responses pass.
 
 ### 11: WebSocket transport and steering
 

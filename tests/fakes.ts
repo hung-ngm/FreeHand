@@ -10,16 +10,105 @@ import * as Digest from "effect/crypto/Digest"
 import * as Effect from "effect/Effect"
 import type * as Exit from "effect/Exit"
 import * as HttpClient from "effect/http/HttpClient"
+import type * as HttpClientRequest from "effect/http/HttpClientRequest"
+import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Layer from "effect/Layer"
 import * as Stdio from "effect/Stdio"
 import * as TestClock from "effect/testing/TestClock"
 import { Agent } from "../src/freehand/runtime/agent.ts"
-import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
 
 export const PKG = join(import.meta.dirname, "..", "src", "freehand")
 export const FIXTURES = join(import.meta.dirname, "fixtures")
 export const PROMPT = join(PKG, "prompt.md")
 export const TEST_PRICING = { input: 1e-5, cached_input: 1e-6, output: 5e-5 }
+
+export const send_json = (status: number, payload: unknown, headers: Record<string, string> = {}): Response =>
+  new Response(dumps(payload), { status, headers: { "Content-Type": "application/json", ...headers } })
+
+export const stream_events = (resp: Dict): Array<Dict> => {
+  const output = resp.output as Array<Dict>
+  const events: Array<Dict> = [
+    { type: "response.created", response: { id: resp.id, status: "in_progress", output: [] } }
+  ]
+  output.forEach((item, i) => {
+    events.push({ type: "response.output_item.added", output_index: i, item: { ...item, status: "in_progress" } })
+    if (item.type === "message") {
+      for (const part of (item.content ?? []) as Array<Dict>) {
+        events.push({ type: "response.output_text.delta", output_index: i, delta: part.text ?? "" })
+      }
+    }
+    events.push({ type: "response.output_item.done", output_index: i, item })
+  })
+  events.push({ type: "response.completed", response: { ...resp, output: [] } })
+  return events
+}
+
+export const send_sse = (events: ReadonlyArray<Dict>, content_type: string | null = "text/event-stream"): Response =>
+  new Response(utf8_encode(events.map((ev) => `event: ${String(ev.type)}\ndata: ${dumps(ev)}\n\n`).join("")), {
+    status: 200,
+    headers: content_type === null ? {} : { "Content-Type": content_type }
+  })
+
+type ResponsesEntry = ReadonlyArray<Dict> | ((body: Dict) => ReadonlyArray<Dict>)
+
+export class FakeResponses {
+  readonly url = "http://127.0.0.1:9"
+  readonly requests: Array<Dict> = []
+  readonly raw_bodies: Array<Uint8Array> = []
+  readonly paths: Array<string> = []
+  readonly headers: Array<Record<string, string>> = []
+  readonly script: ReadonlyArray<ResponsesEntry>
+  readonly client: HttpClient.HttpClient
+
+  constructor(script: ReadonlyArray<ResponsesEntry>) {
+    this.script = script
+    this.client = HttpClient.make((request, url) =>
+      Effect.sync(() => HttpClientResponse.fromWeb(request, this.respond(request, url)))
+    )
+  }
+
+  respond(request: HttpClientRequest.HttpClientRequest, url: URL): Response {
+    const raw = request.body._tag === "Uint8Array" ? request.body.body : new Uint8Array()
+    this.raw_bodies.push(raw)
+    const body = JSON.parse(new TextDecoder().decode(raw)) as Dict
+    this.requests.push(body)
+    this.paths.push(url.pathname + url.search)
+    this.headers.push({ ...request.headers })
+    const k = this.requests.length - 1
+    const entry = this.script[k]
+    const output = entry === undefined ? [say("script exhausted")] : typeof entry === "function" ? entry(body) : entry
+    const resp = {
+      id: `resp${k}`,
+      status: "completed",
+      model: "fake",
+      output: [{ type: "reasoning", id: `rs${k}`, summary: [], encrypted_content: `enc${k}` }, ...output],
+      usage: {
+        input_tokens: 1000 + k,
+        input_tokens_details: { cached_tokens: 900 },
+        output_tokens: 50,
+        output_tokens_details: { reasoning_tokens: 20 }
+      }
+    }
+    return body.stream ? send_sse(stream_events(resp)) : send_json(200, resp)
+  }
+}
+
+export const call = (name: string, k: number, args: Dict): Dict => ({
+  type: "function_call",
+  id: `fc_${name}_${k}`,
+  call_id: `call_${name}_${k}`,
+  name,
+  arguments: dumps(args)
+})
+
+export const say = (text: string): Dict => ({
+  type: "message",
+  id: "msg1",
+  role: "assistant",
+  status: "completed",
+  content: [{ type: "output_text", text, annotations: [] }]
+})
 
 export const make_session = (tmp_path: string, url: string, config: Dict = {}): string => {
   const h = join(tmp_path, "session")
@@ -49,6 +138,11 @@ export const expected_prompt = (h: string, image_part = "an input_image part"): 
 
 export const transcript = (h: string): Array<Dict> =>
   JSON.parse(readFileSync(join(h, "transcript.json"), "utf8")).items
+
+export const developer_texts = (items: ReadonlyArray<Dict>): Array<string> =>
+  items.filter((i) => i.role === "developer").flatMap((i) =>
+    (i.content as Array<Dict>).map((c) => (c.text ?? "") as string)
+  )
 
 export const meta = (h: string): Dict => JSON.parse(readFileSync(join(h, ".state", "meta.json"), "utf8"))
 

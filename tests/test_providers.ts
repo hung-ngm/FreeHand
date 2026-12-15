@@ -31,6 +31,29 @@ const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
     (tmp_path) => Effect.sync(() => rmSync(tmp_path, { recursive: true, force: true }))
   )
 
+it("test_responses_and_chat_repair_tool_calls_without_a_result", () => {
+  const r = new providers.Responses()
+  const items: Array<Dict> = [
+    { type: "message", role: "user", content: [] },
+    { type: "function_call", call_id: "a" },
+    { type: "function_call", call_id: "b" },
+    { type: "function_call_output", call_id: "a", output: "ok" },
+    { type: "message", role: "developer", content: [] }
+  ]
+  expect(r.pair_calls(items, "none")).toBe(1)
+  expect(items[4]).toEqual({ type: "function_call_output", call_id: "b", output: "none" })
+  expect(r.open_calls(items)).toEqual([])
+  const c = new providers.Chat()
+  const msgs: Array<Dict> = [
+    { role: "assistant", content: null, tool_calls: [{ id: "a" }, { id: "b" }] },
+    { role: "tool", tool_call_id: "a", content: "ok" },
+    { role: "user", content: "next" }
+  ]
+  expect(c.pair_calls(msgs, "none")).toBe(1)
+  expect(msgs[1]).toEqual({ role: "tool", tool_call_id: "b", content: "none" })
+  expect(c.open_calls(msgs)).toEqual([])
+})
+
 const chat_session = (tmp_path: string, url: string, cfg: Dict = {}) =>
   make_session(tmp_path, url + "/v1", { provider: "openai-chat", model: "some/model", pricing_per_token: null, ...cfg })
 

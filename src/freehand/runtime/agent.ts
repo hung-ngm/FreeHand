@@ -1489,7 +1489,9 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     })
   }
 
-  model_failed(exc: ModelError): Effect.Effect<readonly [string, string], never, FileSystem.FileSystem> {
+  model_failed(
+    exc: ModelError
+  ): Effect.Effect<readonly [string, string] | null, never, FileSystem.FileSystem | Digest.Digest> {
     return Effect.gen({ self: this }, function*() {
       if (exc.status === 400 && /\beffort\b|\breasoning_effort\b/i.test(exc.body)) {
         return ["error", this.failure_text(exc)] as const
@@ -1517,7 +1519,14 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         exc.status === 400 && /reasoning|encrypted|thinking|signature|thought/i.test(exc.body) &&
         this.provider.strip_reasoning(this.items)
       ) {
-        return unported(10, "removing reasoning items the API rejected")
+        this.append_note(
+          "[harness] the API rejected earlier reasoning items (HTTP 400), so " +
+            "they were removed from your transcript. Error: " + py_head(exc.body, 1000)
+        )
+        yield* this.journal("reasoning_strip", { error: py_head(exc.body, 1000) })
+        yield* this.save_transcript()
+        yield* this.save_meta()
+        return null
       }
       if (exc.code === USAGE_LIMIT_CODE) {
         return [
@@ -1568,7 +1577,11 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         this.observe("model_call", { turn: m.turn })
         const checkpoint = truthy(_compaction.settings(this.cfg).enabled) ? _compaction.usage_checkpoint(this) : null
         const called = yield* Effect.result(this.call_model())
-        if (Result.isFailure(called)) return yield* this.model_failed(called.failure)
+        if (Result.isFailure(called)) {
+          const ended = yield* this.model_failed(called.failure)
+          if (ended !== null) return ended
+          continue
+        }
         const resp = called.success
         this.edited_pending = false
         if (truthy(field(resp, "_steered"))) return unported(11, "messages steered into a running call")

@@ -73,6 +73,7 @@ class FakeResponses:
     def __init__(self, script):
         self.script = list(script)
         self.requests: list[dict] = []
+        self.raw_bodies: list[bytes] = []
         self.paths: list[str] = []
         self.headers: list[dict] = []
         srv = self
@@ -82,8 +83,9 @@ class FakeResponses:
                 pass
 
             def do_POST(self):
-                n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(n))
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                srv.raw_bodies.append(raw)
+                body = json.loads(raw)
                 srv.requests.append(body)
                 srv.paths.append(self.path)
                 srv.headers.append(dict(self.headers))

@@ -371,21 +371,211 @@ export interface Provider {
 
 const unported_provider = (ticket: number, name: string) => (): never => unported(ticket, `the ${name} provider`)
 
+export const read_stream = <E, R>(
+  lines: Stream.Stream<Uint8Array, E, R>,
+  listener: ((kind: string, data: Dict) => void) | null = null
+): Effect.Effect<Dict, E | StreamFailure | StreamInterrupted, R> =>
+  Effect.suspend(() => {
+    const items: Array<readonly [number, Dict]> = []
+    let final: Dict | null = null
+    const event_of = ([event, data]: SSEvent): Effect.Effect<boolean, StreamFailure> => {
+      if (py_strip(data) === "[DONE]") return Effect.succeed(false)
+      let parsed: unknown
+      try {
+        parsed = loads(data)
+      } catch {
+        return Effect.succeed(true)
+      }
+      const d = dict_of(parsed)
+      const kind = py_or(py_or(field(d, "type"), event), "")
+      if (listener) listener(py_str(kind), d)
+      const item = field(d, "item")
+      if (kind === "response.output_item.done" && isDict(item)) {
+        items.push([py_int(field(d, "output_index", items.length)), item])
+      } else if (kind === "response.completed" || kind === "response.incomplete") {
+        final = { ...dict_of(py_or(field(d, "response"), {})) }
+        if (items.length > 0) final.output = [...items].sort((a, b) => a[0] - b[0]).map(([, it]) => it)
+        return Effect.succeed(false)
+      } else if (kind === "response.failed") {
+        const err = py_or(field(dict_of(py_or(field(d, "response"), {})), "error"), {})
+        return Effect.fail(stream_failure(field(dict_of(err), "code"), dumps({ error: err })))
+      } else if (kind === "error") {
+        const code = truthy(field(d, "code")) ? d.code : field(dict_of(py_or(field(d, "error"), {})), "code")
+        return Effect.fail(stream_failure(code, data))
+      }
+      return Effect.succeed(true)
+    }
+    return Stream.runForEachWhile(iter_sse(lines), (sse) => Effect.suspend(() => event_of(sse))).pipe(
+      Effect.flatMap(() =>
+        final === null
+          ? Effect.fail(new StreamInterrupted({ message: "the stream ended before response.completed" }))
+          : Effect.succeed(final)
+      )
+    )
+  })
+
+const UNSENT_ID = ["message", "reasoning", "function_call"]
+
+const responses_complete = (d: Dict): boolean =>
+  py_in(field(d, "status"), ["completed", "incomplete"]) && Array.isArray(field(d, "output", []))
+
 export class Responses implements Provider {
   readonly name = RESPONSES
   readonly api_base = "https://api.openai.com/v1"
   readonly api_key_env = "OPENAI_API_KEY"
   readonly image_part = "an input_image part"
-  user = unported_provider(10, RESPONSES)
-  note = unported_provider(10, RESPONSES)
-  add_note = unported_provider(10, RESPONSES)
-  tool_result = unported_provider(10, RESPONSES)
-  pair_calls = unported_provider(10, RESPONSES)
-  digest = unported_provider(10, RESPONSES)
-  open_calls = unported_provider(10, RESPONSES)
-  strip_images = unported_provider(10, RESPONSES)
-  strip_reasoning = unported_provider(10, RESPONSES)
-  send = unported_provider(10, RESPONSES)
+
+  user(parts: ReadonlyArray<Dict>): Dict {
+    return { type: "message", role: "user", content: parts }
+  }
+
+  note(text: string): Dict {
+    return { type: "message", role: "developer", content: [{ type: "input_text", text }] }
+  }
+
+  add_note(agent: NoteAgent, text: string): void {
+    agent.items.push(this.note(text))
+  }
+
+  pair_calls(items: Array<Dict>, text: string): number {
+    const have = new Set(
+      items.filter((it) => field(it, "type") === "function_call_output").map((it) => field(it, "call_id"))
+    )
+    const out: Array<Dict> = []
+    let pending: Array<unknown> = []
+    let added = 0
+    for (const it of [...items, {}]) {
+      if (pending.length > 0 && !py_in(field(it, "type"), ["function_call", "function_call_output"])) {
+        out.push(...pending.map((c) => ({ type: "function_call_output", call_id: c, output: text })))
+        added += pending.length
+        pending = []
+      }
+      if (truthy(it)) out.push(it)
+      if (field(it, "type") === "function_call" && !have.has(field(it, "call_id"))) pending.push(field(it, "call_id"))
+    }
+    items.splice(0, items.length, ...out)
+    return added
+  }
+
+  tool_result(call_id: unknown, output: string): Dict {
+    return { type: "function_call_output", call_id, output }
+  }
+
+  digest(resp: Dict, keep_reasoning = true): readonly [Array<Dict>, Array<Dict>, string] {
+    const picked = (it: Dict, keys: ReadonlyArray<string>): Dict =>
+      Object.fromEntries(keys.filter((k) => Object.hasOwn(it, k)).map((k) => [k, it[k]]))
+    const output = py_iter(py_or(field(resp, "output"), [])).map(dict_of)
+    const kept: Array<Dict> = []
+    let text = ""
+    for (const it of output) {
+      const t = field(it, "type")
+      if (t === "reasoning") {
+        if (keep_reasoning && truthy(field(it, "encrypted_content"))) {
+          kept.push(picked(it, ["type", "id", "summary", "encrypted_content", "content"]))
+        }
+      } else if (t === "message" && field(it, "role") === "user") {
+        kept.push(it)
+      } else if (t === "message") {
+        kept.push({
+          type: "message",
+          role: field(it, "role", "assistant"),
+          id: field(it, "id"),
+          content: field(it, "content", [])
+        })
+        text += _text(field(it, "content"))
+      } else if (t === "function_call") {
+        kept.push(picked(it, ["type", "id", "call_id", "name", "arguments"]))
+      } else {
+        kept.push(it)
+      }
+    }
+    const calls = output.filter((it) => field(it, "type") === "function_call").map((it) => ({
+      call_id: field(it, "call_id"),
+      name: field(it, "name"),
+      arguments: py_or(field(it, "arguments"), "{}")
+    }))
+    return [kept, calls, text]
+  }
+
+  open_calls(items: ReadonlyArray<Dict>): Array<unknown> {
+    const answered = new Set(
+      items.filter((i) => field(i, "type") === "function_call_output").map((i) => field(i, "call_id"))
+    )
+    return items.filter((i) => field(i, "type") === "function_call" && !answered.has(field(i, "call_id"))).map((i) =>
+      field(i, "call_id")
+    )
+  }
+
+  strip_images(items: Array<Dict>): number {
+    let removed = 0
+    for (const it of items) {
+      const content = field(it, "content")
+      if (!Array.isArray(content)) continue
+      it.content = content.map((part) => {
+        if (isDict(part) && field(part, "type") === "input_image") {
+          removed += 1
+          return { type: "input_text", text: IMAGE_REMOVED }
+        }
+        return part
+      })
+    }
+    return removed
+  }
+
+  strip_reasoning(items: Array<Dict>): number {
+    const kept = items.filter((it) => field(it, "type") !== "reasoning")
+    const removed = items.length - kept.length
+    items.splice(0, items.length, ...kept)
+    return removed
+  }
+
+  static sendable(items: ReadonlyArray<Dict>): Array<Dict> {
+    return items.filter((it) =>
+      !(isDict(it) && field(it, "type") === "reasoning" && !truthy(field(it, "encrypted_content")))
+    )
+  }
+
+  body(agent: BodyAgent & { readonly meta: Dict }, plan: boolean): Dict {
+    const cfg = agent.cfg
+    const items = Responses.sendable(agent.items).map((it) =>
+      py_in(field(dict_of(it), "type"), UNSENT_ID) && Object.hasOwn(it, "id")
+        ? Object.fromEntries(Object.entries(it).filter(([k]) => k !== "id"))
+        : it
+    )
+    const reasoning: Dict = { effort: py_or(field(cfg, "reasoning_effort"), "medium") }
+    const body: Dict = {
+      model: deployment(cfg.model, field(cfg, "accounts")),
+      instructions: agent.prompt,
+      input: items,
+      tools: agent.tools,
+      parallel_tool_calls: truthy(field(cfg, "parallel_tool_calls", true)),
+      reasoning,
+      store: false,
+      include: ["reasoning.encrypted_content"],
+      stream: truthy(field(cfg, "stream", true)) || plan
+    }
+    if (field(cfg, "service_tier") !== null) body.service_tier = cfg.service_tier
+    if (truthy(field(cfg, "reasoning_summary"))) reasoning.summary = cfg.reasoning_summary
+    if (truthy(field(cfg, "prompt_cache_key", true))) body.prompt_cache_key = field(agent.meta, "session_id")
+    if (truthy(field(cfg, "max_output_tokens")) && !plan) body.max_output_tokens = py_int(cfg.max_output_tokens)
+    return body
+  }
+
+  send(agent: SendAgent, token: string | null, kind: string): Effect.Effect<Dict, SendError, HttpClient.HttpClient> {
+    return Effect.gen({ self: this }, function*() {
+      const cfg = agent.cfg
+      const body = this.body(agent, kind === "chatgpt")
+      const headers: Record<string, string> = { "Content-Type": "application/json" }
+      if (token) headers.Authorization = `Bearer ${token}`
+      if (truthy(field(cfg, "prompt_cache_key", true))) headers.session_id = uuid_text(field(agent.meta, "session_id"))
+      const url = rstrip(py_str(field(cfg, "api_base")), "/") + "/responses"
+      agent.sending(body, "input")
+      agent._response_started = false
+      const out = yield* _post(agent, url, headers, body, (lines) =>
+        read_stream(lines, (event, data) => agent._on_stream(event, data)))
+      return yield* check_json_reply(out, responses_complete)
+    })
+  }
 }
 
 const POST_TIME = Effect.map(Clock.currentTimeMillis, (millis) => millis / 1000)

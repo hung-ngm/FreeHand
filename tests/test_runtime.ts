@@ -12,7 +12,20 @@ import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, float_ } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
-import { agent_layer, alive, make_session, meta, run_agent, transcript, until } from "./fakes.ts"
+import {
+  agent_layer,
+  alive,
+  call,
+  developer_texts,
+  expected_prompt,
+  FakeResponses,
+  make_session,
+  meta,
+  run_agent,
+  say,
+  transcript,
+  until
+} from "./fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -53,6 +66,71 @@ it("test_versions_match", () => {
   const manifest = JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")) as Dict
   expect(runtime.VERSION).toBe(manifest.version)
 })
+
+it.effect("test_loop_runs_bash_then_finishes_and_carries_reasoning", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeResponses([
+        [say("Let me create the file."), call("bash", 1, { command: "echo hello > hello.txt && cat hello.txt && ls" })],
+        [say("hello.txt written")]
+      ])
+      const h = make_session(tmp_path, srv.url + "/v1")
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      expect(readFileSync(join(tmp_path, "work", "hello.txt"), "utf8")).toBe("hello\n")
+      expect(srv.paths).toEqual(["/v1/responses", "/v1/responses"])
+      const items = transcript(h)
+      const kinds = items.map((i) => [i.type ?? null, i.role ?? null])
+      expect(kinds[0]).toEqual(["message", "user"])
+      expect(kinds).toContainEqual(["reasoning", null])
+      expect(kinds).toContainEqual(["function_call", null])
+      expect(kinds).toContainEqual(["function_call_output", null])
+      const out = items.find((i) => i.type === "function_call_output")!
+      expect(out.output).toContain("hello")
+      expect(out.output).toContain("[exit 0")
+      const status = developer_texts(items).filter((t) => t.includes("[harness] turn 1"))
+      expect(status[0]).toContain("context 1,000 tokens")
+      expect(status[0]).toContain("$0.0")
+      const req2 = srv.requests[1]!
+      const input = req2.input as Array<Dict>
+      expect(input.some((i) => i.type === "reasoning" && i.encrypted_content === "enc0")).toBe(true)
+      expect(input.filter((i) => Object.hasOwn(i, "id"))).toEqual([])
+      expect(transcript(h).filter((i) => i.type === "reasoning" && i.id).length).toBeGreaterThan(0)
+      expect(req2.instructions).toBe(expected_prompt(h))
+      expect(req2.reasoning).toEqual({ effort: "high" })
+      expect(req2.store).toBe(false)
+      const m = meta(h)
+      expect([m.status, m.turn, m.model_calls, m.bash_calls]).toEqual(["done", 2, 2, 1])
+      expect(m.finish_summary).toBe("hello.txt written")
+      expect(existsSync(join(h, "log", "result.md"))).toBe(true)
+      expect(m.version).toBe(runtime.VERSION)
+      expect(m.cost_known).toBe(true)
+      const cost = 2 * ((100 * 1e-5 + 900 * 1e-6) + 50 * 5e-5) + 1e-5
+      expect(Math.abs((m.cost_usd as number) - cost)).toBeLessThanOrEqual(cost * 0.05)
+    })
+  ))
+
+it.effect("test_prompt_names_the_real_transcript_path", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeResponses([[say("ok")]])
+      const h = make_session(tmp_path, srv.url)
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      const sent = srv.requests[0]!.instructions as string
+      expect(sent).not.toContain("{transcript_path}")
+      expect(sent).not.toContain("{image_part}")
+      expect(sent).toContain(`Your editable context is stored in ${join(h, "transcript.json")}.`)
+      expect(sent).toContain(
+        "so you can stay more focused and do better work. To view an image, add it as an input_image part to " +
+          `${join(h, "transcript.json")}; you will see it on the next turn.`
+      )
+      expect(sent).toContain("Tool: bash.")
+      expect(sent).not.toContain("finish")
+      expect(sent).toContain("When the task is done, reply without calling a tool")
+      const tools = srv.requests[0]!.tools as Array<Dict>
+      expect(tools.map((t) => t.name)).toEqual(["bash"])
+      expect(JSON.stringify(tools)).not.toContain("setsid")
+    })
+  ))
 
 it("test_truncate_middle_keeps_head_and_tail", () => {
   const s = runtime.truncate_middle("a".repeat(100) + "b".repeat(100), 50, "/x/out.txt")
