@@ -1,0 +1,23 @@
+{
+  "skill_name": "code-with-source-reference",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "In this TypeScript project (effect is a dependency in package.json), write an Effect Schema in src/schemas/order.ts for our order payload: id (UUID string), customerEmail (valid email), items (non-empty array of {sku: string, qty: positive int}), placedAt (ISO date string decoded to a Date). Export the decoded type too.",
+      "expected_output": "No repos/ folder exists, so the agent vendors Effect with git subtree at the tag matching the installed version, reads Schema tests/source, then writes src/schemas/order.ts importing from 'effect' (not repos/).",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "repos/effect is already vendored here. Add a retry-with-exponential-backoff wrapper around fetchInventory() in src/inventory.ts using Effect's Schedule, capped at 5 attempts, and log each retry.",
+      "expected_output": "The agent reads repos/effect (Schedule tests/source) before writing, does not re-vendor, imports from 'effect', and makes no edits under repos/.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "Create a pattern file for Effect Schema from the vendored source so future agents in this repo stop rediscovering the same idioms.",
+      "expected_output": "agent-patterns/effect-schema.md with constructors, decode/encode, transformations, error handling, examples citing repos/effect paths, and an avoid list; AGENTS.md mentions the file.",
+      "files": []
+    }
+  ]
+}
