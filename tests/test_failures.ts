@@ -131,3 +131,20 @@ it.effect("test_a_message_that_ends_with_a_link_gets_no_full_stop_after_it", () 
       expect(String(summary).endsWith("https://example.com/credits")).toBe(true)
     })
   ))
+
+it.effect("a streamed reply without a body is retried as a cut stream", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const hits: Array<number> = []
+      const [rc, summary] = yield* run_against(tmp_path, async (request) => {
+        await request.arrayBuffer()
+        hits.push(1)
+        return new Response(null, { status: 204 })
+      })
+      expect(rc).toBe(1)
+      expect(hits.length).toBe(6)
+      const [before, after] = String(summary).split(/ \d+s: /)
+      expect(before).toBe("No answer from 127.0.0.1, still after retrying for")
+      expect(after).toBe("the connection was cut before the reply was finished.")
+    })
+  ))

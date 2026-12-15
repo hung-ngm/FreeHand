@@ -285,7 +285,7 @@ waits, the same limits and the same message to the person.
 
 ### 09: Stall timeout
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** a stream that sends only keep-alives is cut after the stall limit and handled as a timeout, exactly as
 today; a service-reported failure during the stall is kept as that failure.
@@ -300,9 +300,9 @@ today; a service-reported failure during the stall is kept as that failure.
 
 **Verify**
 
-- [ ] Translated tests pass using the test clock: keep-alives only; data resumes just before the limit; a service
+- [x] Translated tests pass using the test clock: keep-alives only; data resumes just before the limit; a service
       failure arrives after the limit.
-- [ ] Passes conformance: a keep-alive-only stream with a short configured limit.
+- [x] Passes conformance: a keep-alive-only stream with a short configured limit.
 
 ### 10: Responses provider over HTTP
 

@@ -1,5 +1,6 @@
 import * as Clock from "effect/Clock"
 import * as Data from "effect/Data"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientError from "effect/http/HttpClientError"
@@ -13,6 +14,7 @@ import {
   dict_update,
   dumps,
   field,
+  format_g,
   getenv,
   isDict,
   is_number,
@@ -85,7 +87,16 @@ export class HTTPStatusError extends Data.TaggedError("HTTPStatusError")<{
 }
 
 export class NetworkError extends Data.TaggedError("NetworkError")<{
-  readonly kind: "refused" | "dns" | "unreachable" | "timeout" | "certificate" | "closed" | "reset" | "other"
+  readonly kind:
+    | "refused"
+    | "dns"
+    | "unreachable"
+    | "timeout"
+    | "stalled"
+    | "certificate"
+    | "closed"
+    | "reset"
+    | "other"
   readonly text: string
 }> {
   override get message(): string {
@@ -162,25 +173,26 @@ const concat = (parts: ReadonlyArray<Uint8Array>): Uint8Array => {
   return out
 }
 
-const decode_line = (parts: ReadonlyArray<Uint8Array>) => rstrip(utf8_decode(concat(parts), "replace"), "\r\n")
-
-const lines_of = <E, R>(bytes: Stream.Stream<Uint8Array, E, R>): Stream.Stream<string, E, R> =>
+const byte_lines = <E, R>(bytes: Stream.Stream<Uint8Array, E, R>): Stream.Stream<Uint8Array, E, R> =>
   Stream.mapAccum(
     bytes,
     (): ReadonlyArray<Uint8Array> => [],
     (pending, chunk) => {
-      const lines: Array<string> = []
+      const lines: Array<Uint8Array> = []
       let parts = pending
       let start = 0
       for (let at = chunk.indexOf(NEWLINE); at !== -1; at = chunk.indexOf(NEWLINE, start)) {
-        lines.push(decode_line([...parts, chunk.subarray(start, at + 1)]))
+        lines.push(concat([...parts, chunk.subarray(start, at + 1)]))
         parts = []
         start = at + 1
       }
       return [start < chunk.length ? [...parts, chunk.slice(start)] : parts, lines]
     },
-    { onHalt: (pending) => (pending.length > 0 ? [decode_line(pending)] : []) }
+    { onHalt: (pending) => (pending.length > 0 ? [concat(pending)] : []) }
   )
+
+const lines_of = <E, R>(bytes: Stream.Stream<Uint8Array, E, R>): Stream.Stream<string, E, R> =>
+  Stream.map(byte_lines(bytes), (line) => rstrip(utf8_decode(line, "replace"), "\r\n"))
 
 export type SSEvent = readonly [event: string | null, data: string]
 
@@ -294,6 +306,16 @@ export const _retry_after = (headers: Dict | null, now_s: number): number | null
   return Number.isFinite(seconds) ? Math.max(0, seconds) : null
 }
 
+export const response_timeout = (agent: { readonly cfg: Dict }): number => {
+  const value = field(agent.cfg, "stream_idle_timeout_ms")
+  const seconds = py_float(value === null ? 300000 : value) / 1000
+  return seconds > 0.001 ? seconds : 0.001
+}
+
+export const KEEPALIVE_GRACE = 4
+
+export const stall_timeout = (agent: { readonly cfg: Dict }): number => response_timeout(agent) * KEEPALIVE_GRACE
+
 const _text = (parts: unknown): string => {
   if (typeof parts === "string") return parts
   let out = ""
@@ -368,10 +390,46 @@ export class Responses implements Provider {
 
 const POST_TIME = Effect.map(Clock.currentTimeMillis, (millis) => millis / 1000)
 
+const _KEEPALIVE_DATA = /^data:[ \t\n\r\f\v]*\{[ \t\n\r\f\v]*"type"[ \t\n\r\f\v]*:[ \t\n\r\f\v]*"(?:ping|keepalive)"/
+
+export const _reply_data = (line: Uint8Array): boolean => {
+  const text = utf8_decode(line, "replace")
+  return text.startsWith("data:") && !_KEEPALIVE_DATA.test(text)
+}
+
+const MONOTONIC_MS = Effect.map(Clock.monotonicTimeNanos, (nanos) => Number(nanos) / 1e6)
+
+export const _stall_watch = <E, R>(
+  lines: Stream.Stream<Uint8Array, E, R>,
+  limit: number
+): Stream.Stream<Uint8Array, E | NetworkError, R> =>
+  Stream.transformPull(lines, (pull) =>
+    Effect.map(MONOTONIC_MS, (started) => {
+      let seen = started
+      const stalled = new NetworkError({
+        kind: "stalled",
+        text: `only keep-alives and no reply data for ${format_g(limit)} s`
+      })
+      return Effect.gen(function*() {
+        const left = seen + limit * 1000 - (yield* MONOTONIC_MS)
+        const chunk = yield* Effect.timeoutOrElse(pull, {
+          duration: Math.max(0, left),
+          orElse: () => Effect.fail(stalled)
+        })
+        if (chunk.some(_reply_data)) seen = yield* MONOTONIC_MS
+        return chunk
+      })
+    }))
+
+const timed_out = () => new NetworkError({ kind: "timeout", text: "timed out" })
+
 export interface PostAgent {
+  readonly cfg: Dict
   readonly user_agent: string
   _response_started: boolean
 }
+
+export type BodyLines = Stream.Stream<Uint8Array, HttpClientError.HttpClientError | NetworkError>
 
 export const _post = (
   agent: PostAgent,
@@ -379,11 +437,12 @@ export const _post = (
   headers: Record<string, string>,
   body: Dict,
   read_stream: (
-    lines: Stream.Stream<Uint8Array, HttpClientError.HttpClientError>
-  ) => Effect.Effect<Dict, StreamFailure | StreamInterrupted | HttpClientError.HttpClientError>
+    lines: BodyLines
+  ) => Effect.Effect<Dict, StreamFailure | StreamInterrupted | HttpClientError.HttpClientError | NetworkError>
 ): Effect.Effect<unknown, SendError, HttpClient.HttpClient> =>
   Effect.gen(function*() {
     const client = yield* HttpClient.HttpClient
+    const timeout = Duration.seconds(response_timeout(agent))
     const named = (name: string) => Object.keys(headers).find((key) => key.toLowerCase() === name)
     const content_type = named("content-type")
     const user_agent = named("user-agent") === undefined ? { "User-Agent": agent.user_agent } : {}
@@ -394,16 +453,23 @@ export const _post = (
         content_type === undefined ? "application/x-www-form-urlencoded" : headers[content_type]
       )
     )
-    const response = yield* client.execute(request)
+    const response = yield* Effect.timeoutOrElse(client.execute(request), {
+      duration: timeout,
+      orElse: () => Effect.fail(timed_out())
+    })
+    const bytes = response.stream.pipe(
+      Stream.catchReason("HttpClientError", "EmptyBodyError", () => Stream.empty),
+      Stream.timeoutOrElse({ duration: timeout, orElse: () => Stream.fail(timed_out()) })
+    )
     if (response.status < 200 || response.status >= 300) {
-      const text = utf8_decode(new Uint8Array(yield* response.arrayBuffer), "replace")
+      const text = utf8_decode(yield* Stream.mkUint8Array(bytes), "replace")
       const retry_after = _retry_after(response.headers, yield* POST_TIME)
       return yield* new HTTPStatusError({ status: response.status, body: text, retry_after })
     }
     agent._response_started = true
     const ctype = response.headers["content-type"] ?? ""
     if (ctype.includes("event-stream") || (truthy(field(body, "stream")) && !ctype.includes("json"))) {
-      return yield* read_stream(response.stream).pipe(
+      return yield* read_stream(_stall_watch(byte_lines(bytes), stall_timeout(agent))).pipe(
         Effect.catchTag("StreamFailure", (exc) =>
           exc.retry_after !== null ? Effect.fail(exc) : Effect.flatMap(POST_TIME, (now_s) =>
             Effect.fail(new StreamFailure({ ...exc, retry_after: _retry_after(response.headers, now_s) }))
@@ -411,7 +477,7 @@ export const _post = (
         )
       )
     }
-    return yield* json_loads(utf8_decode(new Uint8Array(yield* response.arrayBuffer)))
+    return yield* json_loads(utf8_decode(yield* Stream.mkUint8Array(bytes)))
   }).pipe(Effect.catchTag("HttpClientError", network_error))
 
 const _INTERLEAVED_HOSTS = [
@@ -813,7 +879,7 @@ export class Chat implements Provider {
       const url = rstrip(py_str(api_base), "/") + "/chat/completions"
       let body = this.body(agent)
       agent.sending(body, "messages")
-      const read = (lines: Stream.Stream<Uint8Array, HttpClientError.HttpClientError>) => this.read_stream(lines, agent)
+      const read = (lines: BodyLines) => this.read_stream(lines, agent)
       const out = yield* _post(agent, url, headers, body, read).pipe(
         Effect.catchTag("HTTPStatusError", (exc) => {
           if (!(exc.status === 400 && exc.body.includes("stream_options") && truthy(field(body, "stream_options")))) {

@@ -498,6 +498,8 @@ export const _connection_problem = (
       switch (error.kind) {
         case "timeout":
           return "the service did not answer in time"
+        case "stalled":
+          return `the service did not answer in time (${error.text})`
         case "refused":
           return "the connection was refused (is the service running at that address?)"
         case "dns":
