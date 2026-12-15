@@ -116,3 +116,24 @@ export const context_tokens = (agent: CompactionAgent): number => {
   }
   return estimate(agent.prompt) + estimate(agent.tools) + estimate(agent.items)
 }
+
+const OVERFLOW = new RegExp(
+  "context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|" +
+    "maximum context|prompt (?:is )?too long|input token count.*exceeds|" +
+    "maximum prompt length|exceeded model token limit|context window exceeds|" +
+    "reduce the length of the messages|exceeds the available context size|" +
+    "exceeded the model's context size",
+  "i"
+)
+
+export interface Failure {
+  readonly status: number
+  readonly body: string
+  readonly code: unknown
+}
+
+export const overflow = (exc: Failure): boolean => {
+  const body = exc.body
+  if (/rate limit|too many requests|throttl/i.test(body)) return false
+  return exc.status === 413 || exc.code === "context_length_exceeded" || OVERFLOW.test(body)
+}

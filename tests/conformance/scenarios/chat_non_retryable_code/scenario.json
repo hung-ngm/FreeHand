@@ -1,0 +1,7 @@
+{
+ "provider": "chat",
+ "script": [
+  ["error", 429, {"error": {"message": "You exceeded your current quota.", "code": "insufficient_quota"}}, {"Retry-After": "10"}],
+  {"content": "Never sent."}
+ ]
+}

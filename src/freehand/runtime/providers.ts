@@ -2,8 +2,9 @@ import * as Clock from "effect/Clock"
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as HttpClient from "effect/http/HttpClient"
-import type * as HttpClientError from "effect/http/HttpClientError"
+import * as HttpClientError from "effect/http/HttpClientError"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
+import * as Predicate from "effect/Predicate"
 import * as Stream from "effect/Stream"
 import {
   type Dict,
@@ -83,12 +84,70 @@ export class HTTPStatusError extends Data.TaggedError("HTTPStatusError")<{
   }
 }
 
-export type SendError =
-  | StreamFailure
-  | StreamInterrupted
-  | HTTPStatusError
-  | JSONDecodeError
-  | HttpClientError.HttpClientError
+export class NetworkError extends Data.TaggedError("NetworkError")<{
+  readonly kind: "refused" | "dns" | "unreachable" | "timeout" | "certificate" | "closed" | "reset" | "other"
+  readonly text: string
+}> {
+  override get message(): string {
+    return this.text
+  }
+}
+
+export type SendError = StreamFailure | StreamInterrupted | HTTPStatusError | JSONDecodeError | NetworkError
+
+const ERRNO: Record<string, readonly [linux: number, darwin: number, text: string]> = {
+  ECONNREFUSED: [111, 61, "Connection refused"],
+  ECONNRESET: [104, 54, "Connection reset by peer"],
+  ENETUNREACH: [101, 51, "Network is unreachable"],
+  EHOSTUNREACH: [113, 65, "No route to host"],
+  ENETDOWN: [100, 50, "Network is down"]
+}
+
+const VERIFY: Record<string, string> = {
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: "unable to get local issuer certificate",
+  UNABLE_TO_GET_ISSUER_CERT: "unable to get issuer certificate",
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: "unable to verify the first certificate",
+  SELF_SIGNED_CERT_IN_CHAIN: "self-signed certificate in certificate chain",
+  DEPTH_ZERO_SELF_SIGNED_CERT: "self-signed certificate",
+  CERT_HAS_EXPIRED: "certificate has expired",
+  CERT_NOT_YET_VALID: "certificate is not yet valid"
+}
+
+const CERTIFICATE = "CERTIFICATE_VERIFY_FAILED] certificate verify failed:"
+
+const errno_text = (code: string): string => {
+  const [linux, darwin, text] = ERRNO[code]!
+  return `[Errno ${process.platform === "darwin" ? darwin : linux}] ${text}`
+}
+
+const network_error = (error: HttpClientError.HttpClientError): Effect.Effect<never, NetworkError> => {
+  const reason = error.reason
+  if (reason._tag !== "TransportError" && reason._tag !== "DecodeError") return Effect.die(error)
+  const cause = reason.cause
+  const code = Predicate.hasProperty(cause, "code") && typeof cause.code === "string" ? cause.code : ""
+  const text = cause instanceof Error ? cause.message : reason.message
+  if (reason._tag === "DecodeError") {
+    return Effect.fail(new NetworkError({ kind: "reset", text: errno_text("ECONNRESET") }))
+  }
+  if (code === "ECONNREFUSED") return Effect.fail(new NetworkError({ kind: "refused", text: errno_text(code) }))
+  if (code === "ENOTFOUND" || code.startsWith("EAI_") || code === "DNSException") {
+    return Effect.fail(new NetworkError({ kind: "dns", text }))
+  }
+  if (code === "ENETUNREACH" || code === "EHOSTUNREACH" || code === "ENETDOWN") {
+    return Effect.fail(new NetworkError({ kind: "unreachable", text: errno_text(code) }))
+  }
+  if (code === "ETIMEDOUT" || code === "ConnectionTimeout" || code === "TimeoutError") {
+    return Effect.fail(new NetworkError({ kind: "timeout", text: "timed out" }))
+  }
+  if (code === "ECONNRESET" || code === "ConnectionClosed" || code === "EPIPE") {
+    return Effect.fail(new NetworkError({ kind: "closed", text: "Remote end closed connection without response" }))
+  }
+  if (Object.hasOwn(VERIFY, code) || /CERT/.test(code)) {
+    const why = VERIFY[code] ?? text
+    return Effect.fail(new NetworkError({ kind: "certificate", text: `[SSL: ${CERTIFICATE} ${why}` }))
+  }
+  return Effect.fail(new NetworkError({ kind: "other", text }))
+}
 
 const NEWLINE = 0x0a
 
@@ -221,9 +280,9 @@ const parsedate_seconds = (text: string): number | null => {
 }
 
 export const _retry_after = (headers: Dict | null, now_s: number): number | null => {
-  let raw = headers ? field(headers, "Retry-After", undefined) : undefined
-  if (raw === undefined && headers) raw = field(headers, "retry-after", undefined)
-  if (raw === undefined || raw === null) return null
+  let raw = headers ? field(headers, "Retry-After") : null
+  if (raw === null && headers) raw = field(headers, "retry-after")
+  if (raw === null) return null
   let seconds: number
   try {
     seconds = py_float(raw)
@@ -353,7 +412,7 @@ export const _post = (
       )
     }
     return yield* json_loads(utf8_decode(new Uint8Array(yield* response.arrayBuffer)))
-  })
+  }).pipe(Effect.catchTag("HttpClientError", network_error))
 
 const _INTERLEAVED_HOSTS = [
   "deepseek.com",

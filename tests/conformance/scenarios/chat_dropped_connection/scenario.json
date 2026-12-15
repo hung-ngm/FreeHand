@@ -1,0 +1,7 @@
+{
+ "provider": "chat",
+ "script": [
+  ["drop"],
+  {"content": "Done after the connection came back."}
+ ]
+}

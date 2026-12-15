@@ -1,0 +1,16 @@
+{
+ "items": [
+  {
+   "role": "user",
+   "content": "Reply with one word: done.\n"
+  },
+  {
+   "role": "assistant",
+   "content": "Done after a retry."
+  },
+  {
+   "role": "user",
+   "content": "[harness] turn 1 | context 1,001 tokens | total in 1,001 (cached 800) out 30 | $0.00 | <minutes> min elapsed"
+  }
+ ]
+}
