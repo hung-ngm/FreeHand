@@ -774,6 +774,8 @@ through the daemon. Servers are still reached from bash and never become model t
    under `repos` first and read it.
 2. Keep the one-turn adapter contract: no tools execute in the SDK; pending tool calls are returned to FreeHand.
 3. Keep the sign-in, status cache and error messages.
+4. `Agent.switch_api` closes the provider it leaves when that provider has `close`, as Python does for Copilot;
+   ticket 16 ported the switch before Copilot had one, so add the call with it.
 
 **Verify**
 
