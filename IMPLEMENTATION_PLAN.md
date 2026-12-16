@@ -393,7 +393,7 @@ and reports "sign in needed" with the same message.
 
 ### 14: Edited transcript, configuration reload and harness notes
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** an edit to the transcript file is adopted before the next call and reverted with the error shown if the
 service rejects it; invalid configuration produces a harness note instead of a crash; tool-call pairs are repaired.
@@ -409,8 +409,8 @@ service rejects it; invalid configuration produces a harness note instead of a c
 
 **Verify**
 
-- [ ] Passes conformance: an accepted edit; a rejected edit that is reverted; invalid configuration JSON.
-- [ ] Every harness note string is byte-identical to Python's (compare against strings extracted from the original).
+- [x] Passes conformance: an accepted edit; a rejected edit that is reverted; invalid configuration JSON.
+- [x] Every harness note string is byte-identical to Python's (compare against strings extracted from the original).
 
 ### 15: Resume, state and crash recording
 

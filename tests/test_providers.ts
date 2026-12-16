@@ -185,6 +185,39 @@ it.effect("test_a_tool_call_cut_off_by_max_tokens_is_not_run", () =>
     })
   ))
 
+it.effect("test_a_refusal_ends_the_interactive_turn_with_an_explanation", () =>
+  temporary((tmp_path) => {
+    const srv = new FakeAnthropic([[[], "refusal"]])
+    const h = anthropic_session(tmp_path, srv.url, { model: "claude-opus-4-8" })
+    return Effect.gen(function*() {
+      const agent = yield* Agent.make(h)
+      yield* agent.start()
+      const [status, reply] = yield* agent.submit("hello")
+      expect(status).toBe("stopped_refusal")
+      expect(reply).toContain("declined")
+    }).pipe(Effect.provide(agent_layer(h, srv.client, ANTHROPIC_KEY)))
+  }))
+
+it.effect("test_a_refusal_stops_the_run_and_nothing_from_it_is_kept_or_run", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const cyber: AnthropicEntry = [
+        [tool_use("bash", 1, { command: "touch refused" })],
+        "refusal",
+        { type: "refusal", category: "cyber" }
+      ]
+      const srv = new FakeAnthropic([[tool_use("bash", 0, { command: "true" })], cyber, [text("never asked")]])
+      const h = anthropic_session(tmp_path, srv.url, { model: "my-gateway-claude-opus-5-5" })
+      expect(yield* run_anthropic(h, srv)).toBe(0)
+      expect(srv.requests.map((r) => r.model)).toEqual(Array(2).fill("my-gateway-claude-opus-5-5"))
+      expect(existsSync(join(tmp_path, "work", "refused"))).toBe(false)
+      expect(JSON.stringify(transcript(h))).not.toContain("touch refused")
+      const m = meta(h)
+      expect(m.status).toBe("stopped_refusal")
+      expect(m).not.toHaveProperty("claude_refusal_fallback")
+    })
+  ))
+
 it.effect("test_anthropic_without_a_key_says_which_variable_to_set", () =>
   temporary((tmp_path) =>
     Effect.gen(function*() {

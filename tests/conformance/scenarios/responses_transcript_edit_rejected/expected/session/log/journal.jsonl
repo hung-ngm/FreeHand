@@ -1,0 +1,8 @@
+{"ts": <time>, "turn": 1, "kind": "model_call", "request": 1, "model": "fake", "request_model": "fake", "status": "completed", "input_tokens": 1000, "cached_tokens": 900, "cache_write_tokens": 0, "output_tokens": 50, "reasoning_tokens": 20, "cost_usd": 0.0044, "latency_s": <duration>, "incomplete": null}
+{"ts": <time>, "turn": 1, "kind": "tool_call", "tool": "bash", "args": "{\"command\": \"cd \\\"$FREEHAND_SESSION\\\" && cp orphan_transcript.json transcript.json\"}"}
+{"ts": <time>, "turn": 1, "kind": "tool_result", "tool": "bash", "exit_code": 0, "killed": false, "duration_s": <duration>, "chars": 0, "output": "<tmp>/session/log/outputs/t001_c1.txt"}
+{"ts": <time>, "turn": 1, "kind": "transcript_edit", "when": "mid-turn", "items_before": 1, "items_after": 2, "tail": 3, "bytes_before": 167, "bytes_after": 212, "tokens_before": 1000, "tokens_after_est": 1743, "images_before": 0, "images_after": 0, "viewed": null}
+{"ts": <time>, "turn": 2, "kind": "transcript_revert", "error": "{\"error\": {\"code\": \"validation_error\", \"message\": \"No tool call found for function call output with call_id orphan.\"}}"}
+{"ts": <time>, "turn": 3, "kind": "model_call", "request": 3, "model": "fake", "request_model": "fake", "status": "completed", "input_tokens": 1002, "cached_tokens": 900, "cache_write_tokens": 0, "output_tokens": 50, "reasoning_tokens": 20, "cost_usd": 0.00442, "latency_s": <duration>, "incomplete": null}
+{"ts": <time>, "turn": 3, "kind": "assistant", "text": "Recovered from the rejected edit."}
+{"ts": <time>, "turn": 3, "kind": "finish", "status": "done", "summary": "Recovered from the rejected edit."}

@@ -1,0 +1,1 @@
+$ echo 'not json' > "$FREEHAND_SESSION/transcript.json"

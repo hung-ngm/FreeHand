@@ -1,0 +1,1 @@
+$ cd "$FREEHAND_SESSION" && cp orphan_transcript.json transcript.json

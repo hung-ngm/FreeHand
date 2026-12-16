@@ -1,0 +1,6 @@
+{
+ "items": [
+  {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Edit your transcript.\n"}]},
+  {"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"}
+ ]
+}

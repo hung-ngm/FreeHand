@@ -4,10 +4,12 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
-import { agent_layer, clocked, make_session, meta, say, transcript } from "./fakes.ts"
+import { agent_layer, clocked, FakeResponses, make_session, meta, say, transcript } from "./fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -132,3 +134,39 @@ it.effect("test_an_empty_response_keeps_a_message_delivered_mid_call", () =>
       expect(agent.take_inbox()).toEqual([])
     }).pipe(Effect.provide(agent_layer(h, new FakeChat([]).client)))
   }))
+
+const REFUSALS = ["responses", "chat-json", "chat-stream", "chat-filter-json", "chat-filter-stream"] as const
+
+const refusing = (kind: (typeof REFUSALS)[number], requests: Array<Dict>) =>
+  HttpClient.make((request) =>
+    Effect.sync(() => {
+      requests.push(request.body._tag === "Uint8Array" ? JSON.parse(new TextDecoder().decode(request.body.body)) : {})
+      const finish = kind.includes("filter") ? "content_filter" : "stop"
+      const delta = kind.includes("filter") ? {} : { refusal: "Declined." }
+      const body = kind.endsWith("json")
+        ? dumps({ choices: [{ finish_reason: finish, message: { role: "assistant", content: null, ...delta } }] })
+        : `data: ${dumps({ choices: [{ delta, finish_reason: finish }] })}\n\ndata: [DONE]\n\n`
+      const type = kind.endsWith("json") ? "application/json" : "text/event-stream"
+      return HttpClientResponse.fromWeb(request, new Response(body, { status: 200, headers: { "Content-Type": type } }))
+    })
+  )
+
+it.effect("test_explicit_refusals_are_not_retried_as_empty_replies", () =>
+  Effect.forEach(REFUSALS, (kind) =>
+    temporary((tmp_path) => {
+      const refused = { ...say(""), content: [{ type: "refusal", refusal: "Declined." }] }
+      const chat_requests: Array<Dict> = []
+      const srv = kind === "responses" ? new FakeResponses([[refused]]) : null
+      const client = srv === null ? refusing(kind, chat_requests) : srv.client
+      const provider = kind === "responses" ? "openai-responses" : "openai-chat"
+      const h = make_session(tmp_path, srv === null ? "http://127.0.0.1:9" : srv.url, { auth: "none", provider })
+      return Effect.gen(function*() {
+        const agent = yield* runtime.Agent.make(h)
+        yield* agent.start()
+        const [status, summary] = yield* agent.submit("check this")
+        expect((srv === null ? chat_requests : srv.requests).length).toBe(1)
+        expect(status).toBe("stopped_refusal")
+        expect(summary).toContain("declined")
+        expect(meta(h).status).toBe("stopped_refusal")
+      }).pipe(Effect.provide(agent_layer(h, client)))
+    })))
