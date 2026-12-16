@@ -22,7 +22,8 @@ bun run lint                                       # oxlint; must print nothing
 bun run typecheck                                  # tsc, strict
 bun run test tests/test_<name>.ts                  # targeted test file; `bun run test` runs them all
 bun run check:deps                                 # runtime .ts modules import only effect and @effect/platform-bun
-bun run check:tests                                # each ported test file keeps its Python test names
+bun run check:tests                                # tests/test_x.ts has it("test_y", ...) for each test_y in
+                                                   # tests/test_x.py, or scripts/check-tests-exemptions.json says why
 bun run build:runtime && build/freehand-runtime    # compiled runtime executable; `bun run build` for build/freehand
 ```
 
