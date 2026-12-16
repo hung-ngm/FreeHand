@@ -369,7 +369,7 @@ prompt placement, streamed events and usage.
 
 ### 13: Sign-in and credentials
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** the runtime finds an API key or saved sign-in as today, refreshes an expired sign-in once and retries,
 and reports "sign in needed" with the same message.
@@ -387,9 +387,9 @@ and reports "sign in needed" with the same message.
 
 **Verify**
 
-- [ ] Translated sign-in tests pass, including concurrent refresh under the file lock.
-- [ ] Passes conformance: an authorisation failure, one refresh, then success.
-- [ ] The credential-leak test passes.
+- [x] Translated sign-in tests pass, including concurrent refresh under the file lock.
+- [x] Passes conformance: an authorisation failure, one refresh, then success.
+- [x] The credential-leak test passes.
 
 ### 14: Edited transcript, configuration reload and harness notes
 

@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 from fake_providers import FakeAnthropic, FakeChat
-from fakes import FakeResponses
+from fakes import FakeAuth, FakeResponses, signed_in_store
 
 ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = Path(__file__).resolve().parent / "scenarios"
@@ -48,14 +48,23 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
     scenario = SCENARIOS / name
     spec = json.loads((scenario / "scenario.json").read_text(encoding="utf-8"))
     server = FAKES[spec["provider"]]([tuple(entry) if isinstance(entry, list) else entry for entry in spec["script"]])
+    auth = FakeAuth() if "sign_in" in spec else None
+    env = dict(spec.get("env", {}))
+    if auth:
+        signed_in_store(tmp / "home" / ".freehand", **spec["sign_in"])
+        env["FREEHAND_AUTH_BASE"] = auth.url
     try:
         session = prepare(scenario / "session", tmp, server.url)
-        code = start(impl, session, tmp, spec.get("env", {}))
+        code = start(impl, session, tmp, env)
     finally:
         server.close()
+        if auth:
+            auth.close()
     files = {path.relative_to(session).as_posix() + ("/" if path.is_dir() else ""): path
              for path in session.rglob("*") if path.relative_to(session).parts[0] != "src"}
     literals = {str(tmp): "<tmp>", str(tmp.resolve()): "<tmp>", server.url.split("//", 1)[1]: "<server>"}
+    if auth:
+        literals[auth.url.split("//", 1)[1]] = "<auth>"
     meta = files.get(".state/meta.json")
     found = SESSION_ID.search(meta.read_text(encoding="utf-8")) if meta else None
     if found:
@@ -66,6 +75,8 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
     dropped = CLIENT_HEADERS if spec["provider"] == "anthropic" else frozenset()
     for n, (path, headers, raw) in enumerate(zip(server.paths, server.headers, server.raw_bodies), 1):
         observed[f"requests/{n:03d}"] = request(path, headers, raw, dropped)
+    for n, form in enumerate(auth.forms if auth else [], 1):
+        observed[f"auth/{n:03d}"] = json.dumps(form, indent=1, sort_keys=True) + "\n"
     for entry, path in files.items():
         if path.is_file():
             observed[f"session/{entry}"] = path.read_bytes().decode("utf-8", "backslashreplace")
@@ -85,7 +96,7 @@ def prepare(source: Path, tmp: Path, api_base: str) -> Path:
 
 def start(impl: str, session: Path, tmp: Path, extra: dict[str, str]) -> int:
     home = tmp / "home"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "FREEHAND_HOME": str(home / ".freehand"),
            "FREEHAND_SESSION": str(session), "LOGNAME": USER, "USER": USER, **extra}
     if impl == "python":

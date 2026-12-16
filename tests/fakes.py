@@ -67,8 +67,9 @@ def send_sse(handler, events, content_type="text/event-stream"):
 
 
 class FakeResponses:
-    """Scripted Responses API: each entry is a list of output items (or a callable returning one) for one request.
-    Streams server-sent events when the request asks for it, otherwise returns one JSON response."""
+    """Scripted Responses API: each entry is a list of output items, ("error", status, payload), or a callable
+    returning one of those, for one request. Streams server-sent events when the request asks for it, otherwise
+    returns one JSON response."""
 
     def __init__(self, script):
         self.script = list(script)
@@ -94,6 +95,9 @@ class FakeResponses:
                     output = [say("script exhausted")]
                 else:
                     output = srv.script[k](body) if callable(srv.script[k]) else srv.script[k]
+                if isinstance(output, tuple) and output and output[0] == "error":
+                    send_json(self, output[1], output[2])
+                    return
                 output = [{"type": "reasoning", "id": f"rs{k}", "summary": [], "encrypted_content": f"enc{k}"}] + list(output)
                 resp = {"id": f"resp{k}", "status": "completed", "model": "fake", "output": output,
                         "usage": {"input_tokens": 1000 + k, "input_tokens_details": {"cached_tokens": 900},

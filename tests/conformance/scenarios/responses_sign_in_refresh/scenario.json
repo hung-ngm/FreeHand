@@ -1,0 +1,9 @@
+{
+ "provider": "responses",
+ "sign_in": {"access": "stale-token"},
+ "script": [
+  ["error", 401, {"detail": "token revoked"}],
+  [{"type": "message", "id": "msg1", "role": "assistant", "status": "completed",
+    "content": [{"type": "output_text", "text": "Signed in again.", "annotations": []}]}]
+ ]
+}

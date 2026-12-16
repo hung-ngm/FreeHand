@@ -11,6 +11,7 @@ import * as Predicate from "effect/Predicate"
 import * as Semaphore from "effect/Semaphore"
 import type * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
+import * as _auth from "./auth.ts"
 import { mark_cache_points } from "./calltrace.ts"
 import {
   type Dict,
@@ -2404,10 +2405,13 @@ export const key_env = (cfg: Dict, provider: Provider): string | null => {
   return own && rstrip(configured, "/") === own ? provider.api_key_env : null
 }
 
-export const api_key = (env_name: string | null): Effect.Effect<string | null> =>
+export const api_key = (env_name: string | null): Effect.Effect<string | null, never, FileSystem.FileSystem> =>
   Effect.gen(function*() {
     if (!env_name) return null
     const value = yield* getenv(env_name)
     if (value) return value
-    return unported(13, `an API key saved with freehand login (${env_name} is not set)`)
+    const saved = yield* Effect.flatMap(_auth.Store.make(), (store) => store.api_keys()).pipe(
+      Effect.catchDefect(() => Effect.succeed<Record<string, string>>({}))
+    )
+    return Object.hasOwn(saved, env_name) ? saved[env_name]! : null
   })

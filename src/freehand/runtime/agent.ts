@@ -424,7 +424,7 @@ export const getuser: Effect.Effect<string, never, FileSystem.FileSystem> = Effe
   return entry === null ? "the current user" : entry[0]!
 })
 
-export const plan_signs = (cfg: Dict): Effect.Effect<boolean> =>
+export const plan_signs = (cfg: Dict): Effect.Effect<boolean, never, FileSystem.FileSystem> =>
   Effect.gen(function*() {
     if (py_str(py_or(field(cfg, "provider"), _providers.RESPONSES)) !== _providers.RESPONSES) return false
     const mode = py_str(py_or(field(cfg, "auth"), "auto"))
@@ -434,7 +434,7 @@ export const plan_signs = (cfg: Dict): Effect.Effect<boolean> =>
     if (rstrip(api_base, "/") !== rstrip(fallback.api_base, "/")) return false
     const env = field(cfg, "api_key_env")
     if (truthy(env) && !py_eq(env, fallback.api_key_env) && (yield* _providers.api_key(py_str(env)))) return false
-    return unported(13, "the ChatGPT sign-in")
+    return yield* Effect.orDie((yield* _auth.Store.make()).has_login())
   })
 
 export const REQUIRED_ARGS: Record<string, ReadonlyArray<string>> = { bash: ["command"] }
@@ -508,10 +508,11 @@ export const image_input_error = (body: string): boolean =>
   ).test(body)
 
 export const _connection_problem = (
-  exc: _providers.NetworkError | _providers.StreamInterrupted | null
+  exc: _providers.NetworkError | _providers.StreamInterrupted | _auth.AuthError | null
 ): string => {
   if (exc === null) return "no answer"
   return Match.valueTags(exc, {
+    AuthError: (error) => error.message,
     StreamInterrupted: () => "the connection was cut before the reply was finished",
     NetworkError: (error) => {
       switch (error.kind) {
@@ -681,8 +682,13 @@ const descriptor = (file: FileSystem.File): Effect.Effect<number> =>
 
 export type ToolServices = FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 
-type Gave = ModelError | _providers.NetworkError | _providers.StreamInterrupted | null
-type CallError = _providers.SendError | ModelError
+type Gave = ModelError | _providers.NetworkError | _providers.StreamInterrupted | _auth.AuthError | null
+type CallError = _providers.SendError | ModelError | _auth.AuthError | _auth.NeedLogin
+
+interface SignIn {
+  force_refresh: boolean
+  refreshed: boolean
+}
 
 type Listener = (kind: string, data: Dict) => void
 
@@ -1058,12 +1064,20 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     })
   }
 
-  credentials(_force_refresh = false): Effect.Effect<readonly [string | null, string]> {
+  credentials(
+    force_refresh = false
+  ): Effect.Effect<
+    readonly [string | null, string],
+    _auth.NeedLogin | _auth.AuthError,
+    FileSystem.FileSystem | HttpClient.HttpClient
+  > {
     return Effect.gen({ self: this }, function*() {
       if (this.provider.name === _providers.COPILOT) return [null, "copilot"] as const
       const mode = py_str(py_or(field(this.cfg, "auth"), "auto"))
-      if (mode === "google") return unported(13, "the Google Cloud sign-in")
-      if (yield* plan_signs(this.cfg)) return unported(13, "the ChatGPT sign-in")
+      if (mode === "google") return [yield* _auth.google_token(force_refresh), "google"] as const
+      if (yield* plan_signs(this.cfg)) {
+        return [yield* (yield* _auth.Store.make()).access_token(force_refresh), "chatgpt"] as const
+      }
       if (mode === "auto" || mode === "api_key") {
         const key = yield* _providers.api_key(_providers.key_env(this.cfg, this.provider))
         if (key) return [key, "api_key"] as const
@@ -1269,7 +1283,9 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     return `${host} answered HTTP ${status}: ${detail}`
   }
 
-  _call_policy(): Schedule.Schedule<Gave, CallError, ModelError, FileSystem.FileSystem | Stdio.Stdio> {
+  _call_policy(
+    sign_in: SignIn
+  ): Schedule.Schedule<Gave, CallError, ModelError | _auth.NeedLogin, FileSystem.FileSystem | Stdio.Stdio> {
     return Schedule.fromStepWithMetadata(Effect.gen({ self: this }, function*() {
       const limit = this._retry_limit("stream_max_retries")
       let stream = yield* Schedule.toStepWithMetadata(retry_budget(limit))
@@ -1298,6 +1314,18 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       return (meta: Schedule.InputMetadata<CallError>) =>
         Match.valueTags(meta.input, {
           ModelError: (exc) => Effect.fail(exc),
+          NeedLogin: (exc) => Effect.fail(exc),
+          AuthError: (exc) =>
+            Effect.gen({ self: this }, function*() {
+              last = exc
+              const next = yield* next_retry(stream, null)
+              const reason = `sign-in refresh: ${exc.message}`
+              const options = { max_retries: limit }
+              if (next === null || !(yield* this._backoff(next.wait, reason, next.attempt, null, "", options))) {
+                return yield* Cause.done(last)
+              }
+              return yield* again()
+            }),
           JSONDecodeError: (exc) =>
             Effect.gen({ self: this }, function*() {
               const err = new ModelError({
@@ -1312,6 +1340,11 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
             Effect.gen({ self: this }, function*() {
               const err = new ModelError({ status: exc.status, body: exc.body })
               last = err
+              const kind = field(this.meta, "auth")
+              if (exc.status === 401 && (kind === "chatgpt" || kind === "google") && !sign_in.refreshed) {
+                sign_in.refreshed = sign_in.force_refresh = true
+                return yield* again()
+              }
               if (NON_RETRYABLE_CODES.has(err.code)) return yield* err
               const rate_limit = err.code === "rate_limit_exceeded" || err.code === "rate_limit_error"
               const advised = (exc.status === 429 || exc.status >= 500) && exc.retry_after !== null
@@ -1360,17 +1393,19 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     }))
   }
 
-  call_model(): Effect.Effect<Dict, ModelError, _providers.SendServices> {
+  call_model(): Effect.Effect<Dict, ModelError | _auth.NeedLogin, _providers.SendServices> {
     return Effect.gen({ self: this }, function*() {
       this._retry_waited = 0
+      const sign_in: SignIn = { force_refresh: false, refreshed: false }
       const attempt = Effect.gen({ self: this }, function*() {
-        const [token, kind] = yield* this.credentials(false)
+        const [token, kind] = yield* this.credentials(sign_in.force_refresh)
+        sign_in.force_refresh = false
         this.meta.auth = kind
         return yield* this._send_request(token, kind)
       })
       return yield* Effect.retryOrElse(
         attempt,
-        this._call_policy(),
+        this._call_policy(sign_in),
         (_, last) => Effect.flatMap(this._gave_up(last), Effect.fail)
       )
     })
@@ -1658,6 +1693,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         const checkpoint = truthy(_compaction.settings(this.cfg).enabled) ? _compaction.usage_checkpoint(this) : null
         const called = yield* Effect.result(this.call_model())
         if (Result.isFailure(called)) {
+          if (Predicate.isTagged(called.failure, "NeedLogin")) return ["error", called.failure.message] as const
           const ended = yield* this.model_failed(called.failure)
           if (ended !== null) return ended
           continue
