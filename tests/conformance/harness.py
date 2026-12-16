@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 from fake_providers import FakeChat
+from fakes import FakeResponses
 
 ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = Path(__file__).resolve().parent / "scenarios"
@@ -18,7 +19,7 @@ RUNTIME = ROOT / "src" / "freehand" / "runtime"
 PROMPT = ROOT / "src" / "freehand" / "prompt.md"
 BINARY = ROOT / "build" / "freehand-runtime"
 USER = "conformance"
-FAKES = {"chat": FakeChat}
+FAKES = {"chat": FakeChat, "responses": FakeResponses}
 
 TIMES = re.compile(r'("(?:ts|t0)":\s*)-?\d[\d.eE+-]*')
 DURATIONS = re.compile(r'("(?:elapsed_s|latency_s|duration_s|model_latency_s)":\s*)-?\d[\d.eE+-]*')
@@ -94,7 +95,7 @@ def start(impl: str, session: Path, tmp: Path) -> int:
 
 def request(path: str, headers: dict[str, str], raw: bytes) -> str:
     lines = [f"POST {path}"]
-    for key, value in sorted(headers.items()):
+    for key, value in sorted((key.lower(), value) for key, value in headers.items()):
         lines.append(f"{key}: {'<body length>' if key == 'content-length' and value == str(len(raw)) else value}")
     return "\n".join(lines) + "\n\n" + split_json(raw.decode("utf-8", "backslashreplace")) + "\n"
 

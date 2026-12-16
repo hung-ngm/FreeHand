@@ -165,6 +165,15 @@ it("test_mistral_normalizes_tool_ids_and_bridges_tool_to_user_turn", () => {
   expect(msgs[5]!.role).toBe("user")
 })
 
+it("test_responses_preserves_the_selected_effort", () => {
+  for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
+    for (const model of ["gpt-5.6-sol", "gpt-6-astra", "gw-gpt-6-astra"]) {
+      const body = new providers.Responses().body(_dummy_agent(model, undefined, null, effort), false)
+      expect((body.reasoning as Dict).effort).toBe(effort)
+    }
+  }
+})
+
 it("test_chat_preserves_the_selected_effort", () => {
   const targets = [
     ["https://openrouter.ai/api/v1", "anthropic/claude-opus-5-5"],
