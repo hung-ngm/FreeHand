@@ -71,7 +71,7 @@ class FakeResponses:
     returning one of those, for one request. Streams server-sent events when the request asks for it, otherwise
     returns one JSON response."""
 
-    def __init__(self, script):
+    def __init__(self, script, host="127.0.0.1"):
         self.script = list(script)
         self.requests: list[dict] = []
         self.raw_bodies: list[bytes] = []
@@ -107,8 +107,8 @@ class FakeResponses:
                 else:
                     send_json(self, 200, resp)
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.httpd = ThreadingHTTPServer((host, 0), Handler)
+        self.url = f"http://{host}:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
                          daemon=True).start()
 

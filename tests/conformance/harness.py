@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 from fake_providers import FakeAnthropic, FakeChat
 from fakes import FakeAuth, FakeResponses, signed_in_store
@@ -48,11 +49,28 @@ BLOB_HASH = re.compile(r"[0-9a-f]{64}")
 SENT = re.compile(r'"sha":"[0-9a-f]{64}","bytes":\d+')
 
 
+class Binary(NamedTuple):
+    path: Path = BINARY
+    image: str | None = None
+
+    def command(self, session: Path, tmp: Path, env: dict[str, str]) -> list[str]:
+        if self.image is None:
+            return [str(self.path)]
+        root = str(tmp.resolve())
+        with open(self.path, "rb") as elf:
+            platform = {b"\x3e\x00": "linux/amd64", b"\xb7\x00": "linux/arm64"}[elf.read(20)[18:]]
+        return ["docker", "run", "--rm", f"--platform={platform}", "--network=host",
+                f"--user={os.getuid()}:{os.getgid()}",
+                f"--volume={root}:{root}", f"--volume={self.path.resolve()}:/freehand-runtime:ro",
+                f"--workdir={session}", *(f"--env={key}={value}" for key, value in env.items() if key != "PATH"),
+                self.image, "/freehand-runtime"]
+
+
 def names() -> list[str]:
     return sorted(path.parent.name for path in SCENARIOS.glob("*/scenario.json"))
 
 
-def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
+def run(name: str, impl: str, tmp: Path, binary: Binary = Binary()) -> dict[str, str]:
     scenario = SCENARIOS / name
     spec = json.loads((scenario / "scenario.json").read_text(encoding="utf-8"))
     server = FAKES[spec["provider"]]([tuple(entry) if isinstance(entry, list) else entry for entry in spec["script"]])
@@ -69,7 +87,7 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
         codes = []
         for each in runs:
             with held_elsewhere(session, each) if spec.get("locked") else contextlib.nullcontext():
-                codes.append(start(each, session, tmp, env))
+                codes.append(start(each, session, tmp, env, binary))
     finally:
         server.close()
         if auth:
@@ -154,7 +172,7 @@ def held_elsewhere(session: Path, impl: str):
             owner.unlink()
 
 
-def start(impl: str, session: Path, tmp: Path, extra: dict[str, str]) -> int:
+def start(impl: str, session: Path, tmp: Path, extra: dict[str, str], binary: Binary = Binary()) -> int:
     home = tmp / "home"
     home.mkdir(exist_ok=True)
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "FREEHAND_HOME": str(home / ".freehand"),
@@ -167,7 +185,8 @@ def start(impl: str, session: Path, tmp: Path, extra: dict[str, str]) -> int:
     (session / "log").mkdir(exist_ok=True)
     (session / ".state").mkdir(exist_ok=True)
     with open(session / "log" / "stderr.log", "ab") as stderr:
-        return subprocess.run([str(BINARY)], cwd=session, env=env, stdout=subprocess.DEVNULL, stderr=stderr,
+        return subprocess.run(binary.command(session, tmp, env), cwd=session, env={**os.environ, **env}
+                              if binary.image else env, stdout=subprocess.DEVNULL, stderr=stderr,
                               timeout=120).returncode
 
 

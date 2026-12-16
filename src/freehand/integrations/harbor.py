@@ -4,8 +4,9 @@
         --ak reasoning_effort=high --ak api_base=http://<proxy>/v1
 
 api_base includes the API version (".../v1"); a tagged proxy path keeps its tag, e.g. http://<host>:<port>/t/<job>/v1.
-The host side only uploads the session dir (src/, prompt.md, config.json, task.md), starts src/run.sh in the container,
-polls .state/meta.json for Harbor's token/cost fields, and downloads the session dir into the trial's agent dir afterwards.
+The host side only uploads the session dir (src/ with run.sh and the compiled runtime for the container's architecture
+and libc, prompt.md, config.json, task.md), starts src/run.sh in the container, polls .state/meta.json for Harbor's
+token/cost fields, and downloads the session dir into the trial's agent dir afterwards.
 """
 
 from __future__ import annotations
@@ -34,6 +35,8 @@ log = logging.getLogger("freehand.harbor")
 PKG = Path(__file__).resolve().parents[1]
 RUNTIME = PKG / "runtime"
 PROMPT = PKG / "prompt.md"
+BINARIES = PKG.parents[1] / "build" / "runtime"
+ARCHES = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
 ENV_NOTE = "<environment>\ncwd: /app (the task's container; you are {user})\n</environment>\n\n"
 
 
@@ -61,6 +64,8 @@ class FreehandAgent(BaseAgent):
                          load_trajectory=load_trajectory, environment_logs_dir=environment_logs_dir)
         self.overrides: dict[str, Any] = dict(kwargs)
         self.root = str(self.overrides.pop("session_root", "/freehand"))
+        self.binaries = Path(self.overrides.pop("runtime_dir", BINARIES))
+        self.binary: Path | None = None
         self._user = "root"
         self._context: AgentContext | None = None
         self._t0 = 0.0
@@ -94,20 +99,6 @@ class FreehandAgent(BaseAgent):
                 self.logger.warning("freehand: ignoring unknown agent kwarg %s", key)
         return cfg
 
-    # The in-container harness is pure stdlib, so an image without python3 only needs the distro package: the harness
-    # bootstraps its own runtime, never the task's.
-    _PY_BOOTSTRAP = (
-        "command -v python3 >/dev/null 2>&1 || { "
-        "if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; "
-        "apt-get update -qq && apt-get install -y -qq --no-install-recommends python3; "
-        "elif command -v apk >/dev/null 2>&1; then apk add --no-cache python3; "
-        "elif command -v microdnf >/dev/null 2>&1; then microdnf install -y python3; "
-        "elif command -v dnf >/dev/null 2>&1; then dnf install -y python3; "
-        "elif command -v yum >/dev/null 2>&1; then yum install -y python3; "
-        "elif command -v zypper >/dev/null 2>&1; then zypper -n install python3; "
-        "fi; }"
-    )
-
     # The agent user is whatever the task image declares (USER in its Dockerfile); it is not always root,
     # and a non-root user cannot create a directory at / . Probe candidates and keep the first writable one.
     _ROOT_CANDIDATES = ("$HOME/.freehand/session", "/tmp/.freehand/session", "/var/tmp/.freehand/session")
@@ -132,17 +123,17 @@ class FreehandAgent(BaseAgent):
         u = await environment.exec("id -un 2>/dev/null || id -u")
         self._user = (u.stdout or "").strip() or "an unknown user"
         await self._pick_root(environment)
-        q = shlex.quote(self.root)
-        r = await environment.exec(f"mkdir -p {q}/src {q}/log {q}/.state && python3 --version")
-        if r.return_code != 0:
-            log.info("freehand: no python3 in the image, installing it with the distro package manager")
-            b = await environment.exec(self._PY_BOOTSTRAP)
-            r = await environment.exec("python3 --version")
-            if r.return_code != 0:
-                raise RuntimeError("freehand setup failed (python3 missing and could not be installed): "
-                                   f"{(b.stdout or '')[-800:]} {(b.stderr or '')[-800:]}")
-            log.info("freehand: installed %s (bootstrap exit %s)", (r.stdout or "").strip(), b.return_code)
-        log.info("freehand %s: container %s", freehand.__version__, (r.stdout or "").strip())
+        r = await environment.exec("uname -m; ls /lib/ld-musl-* >/dev/null 2>&1 && echo musl || echo glibc")
+        machine, libc = ((r.stdout or "").split() + ["", ""])[:2]
+        if machine not in ARCHES:
+            raise RuntimeError(f"freehand setup failed: no runtime binary for the container's architecture "
+                               f"{machine or '?'} (exit {r.return_code}): {(r.stderr or '')[-400:]}")
+        name = f"freehand-runtime-linux-{ARCHES[machine]}" + ("-musl" if libc == "musl" else "")
+        self.binary = self.binaries / name
+        if not self.binary.is_file():
+            raise RuntimeError(f"freehand setup failed: {self.binary} is missing; build it with "
+                               "`bun run build:runtimes` or pass --ak runtime_dir=<directory holding it>")
+        log.info("freehand %s: container %s %s, runtime %s", freehand.__version__, machine, libc, name)
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         self._context = context
@@ -163,14 +154,14 @@ class FreehandAgent(BaseAgent):
             # cannot delete it afterwards and it must not sit inside the tree we download later.
             stage = f"{self.root}.stage"
             await environment.exec(f"rm -rf {shlex.quote(stage)} && mkdir -p {shlex.quote(stage)}")
-            # Copy the harness into the tempdir first: that drops __pycache__ and gives every uploaded file a
-            # predictable mode, instead of inheriting whatever the checkout's umask left behind.
+            assert self.binary is not None, "setup() picks the runtime binary"
             src = tmp / "harness"
-            shutil.copytree(RUNTIME, src, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            src.chmod(0o755)  # copytree preserves a checkout's private root mode; non-root task users must read it.
-            shutil.copy2(PROMPT, tmp / "prompt.md")
-            for f in src.rglob("*"):
-                f.chmod(0o755 if (f.is_dir() or f.suffix == ".sh" or f.name == "agent.py") else 0o644)
+            src.mkdir()
+            shutil.copyfile(RUNTIME / "run.sh", src / "run.sh")
+            shutil.copyfile(self.binary, src / "freehand-runtime")
+            shutil.copyfile(PROMPT, tmp / "prompt.md")
+            for f in (src, src / "run.sh", src / "freehand-runtime"):
+                f.chmod(0o755)
             (tmp / "prompt.md").chmod(0o644)
             await environment.upload_dir(src, f"{stage}/src")
             await environment.upload_file(tmp / "prompt.md", f"{stage}/prompt.md")
@@ -182,7 +173,7 @@ class FreehandAgent(BaseAgent):
             f"set -ex; cd {q}; mkdir -p src log .state; "
             f"cp -r {st}/src/. src/; cp {st}/prompt.md {st}/config.json {st}/task.md .; "
             f"rm -rf {st} 2>/dev/null || true; "
-            "rm -rf src/__pycache__; chmod +x src/run.sh src/agent.py; chmod -R u+rwX ."
+            "chmod +x src/run.sh src/freehand-runtime; chmod -R u+rwX ."
         )
         r = await environment.exec(f"sh -c {shlex.quote(install)} 2>&1")
         if r.return_code != 0:
