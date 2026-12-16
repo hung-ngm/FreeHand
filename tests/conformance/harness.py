@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import uuid
+from pathlib import Path
+
+from fake_providers import FakeChat
+
+ROOT = Path(__file__).resolve().parents[2]
+SCENARIOS = Path(__file__).resolve().parent / "scenarios"
+RUNTIME = ROOT / "src" / "freehand" / "runtime"
+PROMPT = ROOT / "src" / "freehand" / "prompt.md"
+BINARY = ROOT / "build" / "freehand-runtime"
+USER = "conformance"
+FAKES = {"chat": FakeChat}
+
+TIMES = re.compile(r'("(?:ts|t0)":\s*)-?\d[\d.eE+-]*')
+DURATIONS = re.compile(r'("(?:elapsed_s|latency_s|duration_s|model_latency_s)":\s*)-?\d[\d.eE+-]*')
+SOURCE_HASH = re.compile(r'("src_hash":\s*")[^"]*"')
+SESSION_ID = re.compile(r'"session_id":\s*"([0-9a-f]{32})"')
+MINUTES = re.compile(r"\d+\.\d min elapsed")
+CLOCK = re.compile(r"^\d\d:\d\d:\d\d ", re.M)
+
+
+def names() -> list[str]:
+    return sorted(path.parent.name for path in SCENARIOS.glob("*/scenario.json"))
+
+
+def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
+    scenario = SCENARIOS / name
+    spec = json.loads((scenario / "scenario.json").read_text(encoding="utf-8"))
+    server = FAKES[spec["provider"]]([tuple(entry) if isinstance(entry, list) else entry for entry in spec["script"]])
+    try:
+        session = prepare(scenario / "session", tmp, server.url)
+        code = start(impl, session, tmp)
+    finally:
+        server.close()
+    files = {path.relative_to(session).as_posix() + ("/" if path.is_dir() else ""): path
+             for path in session.rglob("*") if path.relative_to(session).parts[0] != "src"}
+    literals = {str(tmp): "<tmp>", str(tmp.resolve()): "<tmp>", server.url.split("//", 1)[1]: "<server>"}
+    meta = files.get(".state/meta.json")
+    found = SESSION_ID.search(meta.read_text(encoding="utf-8")) if meta else None
+    if found:
+        literals[found[1]] = literals[str(uuid.UUID(found[1]))] = "<session_id>"
+    if "transcript.json" in files:
+        literals[hashlib.sha256(files["transcript.json"].read_bytes()).hexdigest()] = "<sha256 of transcript.json>"
+    observed = {"exit_code": f"{code}\n", "files": "".join(f"{entry}\n" for entry in sorted(files))}
+    for n, (path, headers, raw) in enumerate(zip(server.paths, server.headers, server.raw_bodies), 1):
+        observed[f"requests/{n:03d}"] = request(path, headers, raw)
+    for entry, path in files.items():
+        if path.is_file():
+            observed[f"session/{entry}"] = path.read_bytes().decode("utf-8", "backslashreplace")
+    return {entry: normalise(entry, text, literals) for entry, text in observed.items()}
+
+
+def prepare(source: Path, tmp: Path, api_base: str) -> Path:
+    session = tmp / "session"
+    shutil.copytree(source, session)
+    for path in session.rglob("*"):
+        if path.is_file():
+            path.write_bytes(path.read_bytes().replace(b"{api_base}", api_base.encode())
+                             .replace(b"{tmp}", str(tmp).encode()))
+    shutil.copyfile(PROMPT, session / "prompt.md")
+    return session
+
+
+def start(impl: str, session: Path, tmp: Path) -> int:
+    home = tmp / "home"
+    home.mkdir()
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "FREEHAND_HOME": str(home / ".freehand"),
+           "FREEHAND_SESSION": str(session), "LOGNAME": USER, "USER": USER}
+    if impl == "python":
+        shutil.copytree(RUNTIME, session / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        return subprocess.run(["bash", str(session / "src" / "run.sh")], env=env, capture_output=True,
+                              timeout=120).returncode
+    (session / "log").mkdir(exist_ok=True)
+    (session / ".state").mkdir(exist_ok=True)
+    with open(session / "log" / "stderr.log", "ab") as stderr:
+        return subprocess.run([str(BINARY)], cwd=session, env=env, stdout=subprocess.DEVNULL, stderr=stderr,
+                              timeout=120).returncode
+
+
+def request(path: str, headers: dict[str, str], raw: bytes) -> str:
+    lines = [f"POST {path}"]
+    for key, value in sorted(headers.items()):
+        lines.append(f"{key}: {'<body length>' if key == 'content-length' and value == str(len(raw)) else value}")
+    return "\n".join(lines) + "\n\n" + split_json(raw.decode("utf-8", "backslashreplace")) + "\n"
+
+
+def split_json(text: str) -> str:
+    out, quoted, escaped = [], False, False
+    for char in text:
+        out.append(char)
+        if escaped:
+            escaped = False
+            if char == "n":
+                out.append("\n")
+        elif quoted:
+            escaped, quoted = char == "\\", char != '"'
+        elif char == '"':
+            quoted = True
+        elif char == ",":
+            out.append("\n")
+    return "".join(out)
+
+
+def normalise(entry: str, text: str, literals: dict[str, str]) -> str:
+    for value in sorted(literals, key=len, reverse=True):
+        text = text.replace(value, literals[value])
+    text = TIMES.sub(r"\1<time>", text)
+    text = DURATIONS.sub(r"\1<duration>", text)
+    text = SOURCE_HASH.sub(r'\1<src_hash>"', text)
+    text = MINUTES.sub("<minutes> min elapsed", text)
+    return CLOCK.sub("<time> ", text) if entry.endswith(".log") else text
+
+
+def expected(name: str) -> dict[str, str]:
+    root = SCENARIOS / name / "expected"
+    return {path.relative_to(root).as_posix(): path.read_bytes().decode("utf-8")
+            for path in root.rglob("*") if path.is_file()}
+
+
+def record(name: str, observed: dict[str, str]) -> None:
+    root = SCENARIOS / name / "expected"
+    shutil.rmtree(root, ignore_errors=True)
+    for entry, text in observed.items():
+        (root / entry).parent.mkdir(parents=True, exist_ok=True)
+        (root / entry).write_bytes(text.encode("utf-8"))
+
+
+def diff(want: dict[str, str], got: dict[str, str], labels: tuple[str, str] = ("expected", "actual")) -> str:
+    out = []
+    for entry in sorted(set(want) | set(got)):
+        if want.get(entry) != got.get(entry):
+            old = f"{labels[0]}/{entry}" if entry in want else "(none)"
+            new = f"{labels[1]}/{entry}" if entry in got else "(none)"
+            lines = list(difflib.unified_diff(want.get(entry, "").splitlines(keepends=True),
+                                              got.get(entry, "").splitlines(keepends=True), old, new))
+            out.extend(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                       for line in lines or [f"--- {old}\n", f"+++ {new}\n"])
+    return "".join(out)

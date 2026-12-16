@@ -21,6 +21,7 @@ def _sse(handler, events, content_type="text/event-stream"):
 class _Server:
     def __init__(self, respond):
         self.requests: list[dict] = []
+        self.raw_bodies: list[bytes] = []
         self.headers: list[dict] = []
         self.paths: list[str] = []
         srv = self
@@ -30,7 +31,9 @@ class _Server:
                 pass
 
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                srv.raw_bodies.append(raw)
+                body = json.loads(raw)
                 srv.requests.append(body)
                 srv.headers.append({k.lower(): v for k, v in self.headers.items()})
                 srv.paths.append(self.path)

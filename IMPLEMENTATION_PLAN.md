@@ -88,7 +88,7 @@ locally and in CI, with the same commands every later ticket uses.
 
 ### 02: Conformance harness at the session-directory seam
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** one Python test harness that runs a scenario against either implementation and compares what a model
 service received and what was left in the session directory. It passes against the Python runtime today.
@@ -111,11 +111,11 @@ service received and what was left in the session directory. It passes against t
 
 **Verify**
 
-- [ ] `uv run pytest -q tests/conformance --impl=python` passes.
-- [ ] `uv run pytest -q tests/conformance --impl=binary` reports a skip, not an error, with no executable built.
-- [ ] Changing one byte of the expected request body makes the scenario fail with a readable diff.
-- [ ] Running the scenario twice produces identical normalised output.
-- [ ] `uv run pyflakes src tests .github/scripts` prints nothing.
+- [x] `uv run pytest -q tests/conformance --impl=python` passes.
+- [x] `uv run pytest -q tests/conformance --impl=binary` reports a skip, not an error, with no executable built.
+- [x] Changing one byte of the expected request body makes the scenario fail with a readable diff.
+- [x] Running the scenario twice produces identical normalised output.
+- [x] `uv run pyflakes src tests .github/scripts` prints nothing.
 
 ### 03: Test-name parity check
 
