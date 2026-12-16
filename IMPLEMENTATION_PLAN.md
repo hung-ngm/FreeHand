@@ -227,7 +227,7 @@ returned to the model as a result, and the status line is appended as today.
 
 ### 07: Interrupting a turn
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** interrupting stops the model call (before headers, or mid-stream) and kills the running command and
 its process group, and the turn ends as "interrupted" with the same journal entries and transcript as today.
@@ -245,13 +245,14 @@ its process group, and the turn ends as "interrupted" with the same journal entr
 
 **Verify**
 
-- [ ] Translated tests pass for: interrupt before response headers, interrupt mid-stream, interrupt during a
-      running command (the whole process group is gone), interrupt during a backoff wait.
-- [ ] After each, the saved transcript equals the Python fixture for the same case.
-- [ ] No test uses a real sleep; all use the test clock.
+- [x] Translated tests pass for: interrupt before response headers, interrupt mid-stream, interrupt during a
+      running command (the whole process group is gone).
+- [x] After each, the saved transcript equals the Python fixture for the same case.
+- [x] No test uses a real sleep; all use the test clock.
 
 Note: the standalone runtime has no external interrupt signal, so these are verified by translated tests here and
-at the process level in ticket 23 through headless mode.
+at the process level in ticket 23 through headless mode. An interrupt during a backoff wait is verified in ticket 08,
+which ports the backoff; until then no model call waits.
 
 ### 08: Retry and failure policy
 
@@ -278,6 +279,9 @@ waits, the same limits and the same message to the person.
 - [ ] Passes conformance: HTTP 429 with a server delay; HTTP 500 then success; a non-retryable code; a dropped
       connection then success; an unreadable response twice.
 - [ ] For each, the number of requests and the journal's retry entries match Python's.
+- [ ] Interrupting during a backoff wait ends the turn as interrupted with no further request, and an interrupt
+      wins over a stream failure that arrives with it (`test_retry.py`: `test_cancel_interrupts_the_network_wait`,
+      `test_cancellation_takes_precedence_over_a_concurrent_stream_failure`).
 
 ### 09: Stall timeout
 
@@ -360,7 +364,8 @@ prompt placement, streamed events and usage.
 
 - [ ] Passes conformance: a turn with tool calls on the Anthropic provider, in comparison mode; body identical,
       and headers identical apart from an explicit, reviewed list of SDK-identifying headers.
-- [ ] Translated Anthropic, Bedrock and Azure tests pass.
+- [ ] Translated Anthropic, Bedrock and Azure tests pass, including the Anthropic half of
+      `test_cancel_cuts_urllib_and_anthropic_during_ttft_before_headers_arrive` (ticket 07 ported its Chat half).
 
 ### 13: Sign-in and credentials
 

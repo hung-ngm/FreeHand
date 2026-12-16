@@ -1,7 +1,9 @@
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { copyFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import * as BunChildProcessSpawner from "@effect/platform-bun/BunChildProcessSpawner"
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
+import * as BunHttpClient from "@effect/platform-bun/BunHttpClient"
 import * as BunPath from "@effect/platform-bun/BunPath"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Digest from "effect/crypto/Digest"
@@ -13,6 +15,7 @@ import { Agent } from "../src/freehand/runtime/agent.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 
 export const PKG = join(import.meta.dirname, "..", "src", "freehand")
+export const FIXTURES = join(import.meta.dirname, "fixtures")
 export const PROMPT = join(PKG, "prompt.md")
 export const TEST_PRICING = { input: 1e-5, cached_input: 1e-6, output: 5e-5 }
 
@@ -77,4 +80,53 @@ export const run_agent = (
   Effect.flatMap(Agent.make(h), (agent) => agent.run()).pipe(
     Effect.provideService(HttpClient.TracerPropagationEnabled, false),
     Effect.provide(agent_layer(h, client, env))
+  )
+
+export const fetch_client: Effect.Effect<HttpClient.HttpClient> = Effect.service(HttpClient.HttpClient).pipe(
+  Effect.provide(BunHttpClient.layer)
+)
+
+export const serve = (fetch: (request: Request) => Response | Promise<Response>) =>
+  Effect.acquireRelease(
+    Effect.sync(() => Bun.serve({ hostname: "127.0.0.1", port: 0, fetch })),
+    (server) => Effect.promise(() => server.stop(true))
+  )
+
+export const alive = (pid: number): boolean => {
+  try {
+    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z")
+  } catch {
+    return false
+  }
+}
+
+export const group_alive = (pgid: number): boolean =>
+  execFileSync("ps", ["-e", "-o", "pgid=,stat="], { encoding: "utf8" }).split("\n").some((line) => {
+    const [group, stat] = line.trim().split(/\s+/)
+    return Number(group) === pgid && stat !== undefined && !stat.startsWith("Z")
+  })
+
+export const until = (ready: () => boolean): Effect.Effect<void> =>
+  Effect.gen(function*() {
+    while (!ready()) yield* Effect.yieldNow
+  })
+
+const TIMES = /("(?:ts|t0)":\s*)-?\d[\d.eE+-]*/g
+const DURATIONS = /("(?:elapsed_s|latency_s|duration_s|model_latency_s)":\s*)-?\d[\d.eE+-]*/g
+const TOOL_SECONDS = /(\[exit -?\d+, )\d+\.\ds\]/g
+const SAVED = { "transcript.json": "transcript.json", "journal.jsonl": join("log", "journal.jsonl") }
+
+export const saved = (h: string, tmp_path: string): Record<string, string> => {
+  const literals = [realpathSync(tmp_path), tmp_path].sort((a, b) => b.length - a.length)
+  const normalise = (text: string) =>
+    literals.reduce((out, literal) => out.replaceAll(literal, "<tmp>"), text).replace(TIMES, "$1<time>")
+      .replace(DURATIONS, "$1<duration>").replace(TOOL_SECONDS, "$1<seconds>s]")
+  return Object.fromEntries(
+    Object.entries(SAVED).map(([name, path]) => [name, normalise(readFileSync(join(h, path), "utf8"))])
+  )
+}
+
+export const interrupt_fixture = (name: string): Record<string, string> =>
+  Object.fromEntries(
+    Object.keys(SAVED).map((file) => [file, readFileSync(join(FIXTURES, "interrupt", name, file), "utf8")])
   )

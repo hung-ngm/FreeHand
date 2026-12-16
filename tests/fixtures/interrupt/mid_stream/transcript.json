@@ -1,0 +1,8 @@
+{
+ "items": [
+  {
+   "role": "user",
+   "content": "say something long"
+  }
+ ]
+}

@@ -1,0 +1,40 @@
+{
+ "items": [
+  {
+   "role": "user",
+   "content": "run two commands"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "call_0_0",
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "arguments": "{\"command\": \"echo one\"}"
+     }
+    },
+    {
+     "id": "call_0_1",
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "arguments": "{\"command\": \"echo two\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0_0",
+   "content": "one\n[exit 0, <seconds>s]"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0_1",
+   "content": "[interrupted by the user before this finished]"
+  }
+ ]
+}

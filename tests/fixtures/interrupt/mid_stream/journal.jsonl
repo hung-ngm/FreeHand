@@ -1,0 +1,2 @@
+{"ts": <time>, "turn": 0, "kind": "user", "text": "say something long", "images": 0}
+{"ts": <time>, "turn": 1, "kind": "interrupt"}

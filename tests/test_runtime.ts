@@ -1,5 +1,4 @@
 import { expect, it } from "@effect/vitest"
-import { execFileSync } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -13,7 +12,7 @@ import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, float_ } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
-import { make_session, meta, run_agent, transcript } from "./fakes.ts"
+import { agent_layer, alive, make_session, meta, run_agent, transcript, until } from "./fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -49,19 +48,6 @@ const chat_json = (replies: ReadonlyArray<Dict>, hits: Array<Dict> = []) =>
       )
     })
   )
-
-const alive = (pid: number): boolean => {
-  try {
-    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z")
-  } catch {
-    return false
-  }
-}
-
-const until = (ready: () => boolean): Effect.Effect<void> =>
-  Effect.gen(function*() {
-    while (!ready()) yield* Effect.yieldNow
-  })
 
 it("test_versions_match", () => {
   const manifest = JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")) as Dict
@@ -133,6 +119,24 @@ it.effect("the status line is byte-identical to Python's for the same state", ()
       }
     }).pipe(Effect.provide(BunFileSystem.layer))
   ))
+
+it.effect("test_max_turns_resets_for_each_submission_without_restarting", () =>
+  temporary((tmp_path) => {
+    const keep_going = { tool_calls: [["bash", { command: "true" }]] as const }
+    const srv = new FakeChat([keep_going, keep_going, keep_going, keep_going, { content: "done" }])
+    const h = chat_session(tmp_path, srv.url, { max_turns: 2 })
+    return Effect.gen(function*() {
+      const agent = yield* runtime.Agent.make(h)
+      yield* agent.start()
+      for (const total of [2, 4]) {
+        expect(yield* agent.submit("keep going")).toEqual(["stopped_max_turns", "max_turns=2 reached"])
+        expect([meta(h).turn, meta(h).model_calls, srv.requests.length]).toEqual([total, total, total])
+      }
+      expect(yield* agent.submit("finish")).toEqual(["replied", "done"])
+      expect([meta(h).turn, meta(h).model_calls, srv.requests.length]).toEqual([5, 5, 5])
+      expect(meta(h).status).toBe("idle")
+    }).pipe(Effect.provide(agent_layer(h, srv.client)))
+  }))
 
 it.effect("test_gateway_model_names_get_the_builtin_price", () =>
   temporary((tmp_path) =>
