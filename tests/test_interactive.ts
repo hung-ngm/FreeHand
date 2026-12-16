@@ -15,6 +15,7 @@ import { FakeChat } from "./fake_providers.ts"
 import {
   agent_layer,
   alive,
+  FakeResponses,
   fetch_client,
   group_alive,
   interrupt_fixture,
@@ -65,6 +66,29 @@ it.effect("test_a_reply_without_tools_ends_the_turn_and_the_next_message_continu
     }).pipe(Effect.provide(agent_layer(h, srv.client)))
   }))
 
+it.effect("test_a_session_open_in_two_processes_takes_up_the_others_turns_and_counts", () =>
+  temporary((tmp_path) => {
+    const srv = new FakeResponses([[say("Hi.")], [say("noted")], [say("BANANA")], [say("again")]])
+    const h = make_session(tmp_path, srv.url, { max_turns: null })
+    return Effect.gen(function*() {
+      const web = yield* runtime.Agent.make(h)
+      const term = yield* runtime.Agent.make(h)
+      yield* web.start()
+      yield* web.submit("hello")
+      yield* term.start()
+      yield* term.submit("Remember the word BANANA.")
+      expect(yield* web.submit("Which word?")).toEqual(["replied", "BANANA"])
+      expect(yield* term.submit("And now?")).toEqual(["replied", "again"])
+      const sent = JSON.stringify(srv.requests[2]!.input)
+      expect(sent).toContain("Remember the word BANANA.")
+      expect(sent).not.toContain("edited transcript.json")
+      expect(readFileSync(join(h, "log", "journal.jsonl"), "utf8")).not.toContain('"transcript_edit"')
+      expect(meta(h).model_calls).toBe(4)
+      const users = transcript(h).filter((i) => i.role === "user").map((i) => (i.content as Array<Dict>)[0]!.text)
+      expect(users).toEqual(["hello", "Remember the word BANANA.", "Which word?", "And now?"])
+    }).pipe(Effect.provide(agent_layer(h, srv.client)))
+  }))
+
 it.effect("test_finish_is_not_a_tool_and_a_reply_ends_the_turn", () =>
   temporary((tmp_path) => {
     const srv = new FakeChat([{ tool_calls: [["finish", { summary: "all done" }]] }, { content: "all done" }])
@@ -87,7 +111,7 @@ it.effect("test_an_interrupt_closes_open_tool_calls_and_tells_the_model", () =>
     const h = chat_session(tmp_path, srv.url)
     return Effect.gen(function*() {
       const agent = yield* started(h)
-      let turn: Fiber.Fiber<unknown> | undefined
+      let turn: Fiber.Fiber<unknown, unknown> | undefined
       agent.observer = (kind, data) => {
         if (kind === "tool_start" && (data.args as Dict).command === "echo two") turn?.interruptUnsafe()
       }

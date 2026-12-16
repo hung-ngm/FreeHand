@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
@@ -198,6 +199,26 @@ it.effect("the status line is byte-identical to Python's for the same state", ()
         expect(yield* agent.status_line()).toBe(wanted)
       }
     }).pipe(Effect.provide(BunFileSystem.layer))
+  ))
+
+it.effect("test_max_turns_limits_each_headless_run_after_resume", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeResponses([...[1, 2, 3, 4].map((k) => [call("bash", k, { command: "true" })]), [say("done")]])
+      const h = make_session(tmp_path, srv.url, { max_turns: 2 })
+      for (const total of [2, 4]) {
+        expect(yield* run_agent(h, srv.client)).toBe(0)
+        const m = meta(h)
+        expect([m.status, m.finish_summary]).toEqual(["stopped_max_turns", "max_turns=2 reached"])
+        expect([m.turn, m.model_calls, m.bash_calls, srv.requests.length]).toEqual([total, total, total, total])
+      }
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      const m = meta(h)
+      expect([m.status, m.finish_summary]).toEqual(["done", "done"])
+      expect([m.turn, m.model_calls, srv.requests.length]).toEqual([5, 5, 5])
+      expect(developer_texts(transcript(h)).some((text) => text.includes("[harness] turn 5"))).toBe(true)
+      expect(existsSync(join(h, "log", "outputs", "t004_c1.txt"))).toBe(true)
+    })
   ))
 
 it.effect("test_max_turns_resets_for_each_submission_without_restarting", () =>
@@ -398,8 +419,14 @@ it.effect("test_invalid_transcript_json_keeps_the_previous_context", () =>
     })
   ))
 
+const each_rejection_and_resume = <A, E>(use: (rejection: string, resume: boolean) => Effect.Effect<A, E>) =>
+  Effect.forEach(
+    ["http-400", "response.failed", "error"].flatMap((rejection) => [[rejection, false], [rejection, true]] as const),
+    ([rejection, resume]) => use(rejection, resume)
+  )
+
 it.effect("test_api_rejected_transcript_edit_restores_last_accepted_context", () =>
-  Effect.forEach(["http-400", "response.failed", "error"], (rejection) =>
+  each_rejection_and_resume((rejection, resume) =>
     temporary((tmp_path) =>
       Effect.gen(function*() {
         const requests: Array<Dict> = []
@@ -431,7 +458,15 @@ it.effect("test_api_rejected_transcript_edit_restores_last_accepted_context", ()
             return HttpClientResponse.fromWeb(request, respond())
           })
         )
-        const h = make_session(tmp_path, "http://127.0.0.1:9", { max_turns: 4 })
+        const h = make_session(tmp_path, "http://127.0.0.1:9", { max_turns: resume ? 1 : 4 })
+        if (resume) {
+          expect(yield* run_agent(h, client)).toBe(0)
+          expect(meta(h).transcript_edit_pending).toBe(true)
+          const good = JSON.parse(readFileSync(join(h, ".state", "transcript.last_good.json"), "utf8")) as Dict
+          expect(good.items).toEqual(requests[0]!.input)
+          const config = JSON.parse(readFileSync(join(h, "config.json"), "utf8")) as Dict
+          writeFileSync(join(h, "config.json"), JSON.stringify({ ...config, max_turns: 4 }))
+        }
         expect(yield* run_agent(h, client)).toBe(0)
         expect(requests.length).toBe(3)
         expect((requests[2]!.input as Array<Dict>)[0]).toEqual((requests[0]!.input as Array<Dict>)[0])
@@ -486,6 +521,19 @@ it.effect("a tool call the API finds without a result gets an error result and t
       expect(meta(h).status).toBe("done")
     })
   ))
+
+it.effect("test_unhandled_runtime_error_is_recorded_as_stopped", () =>
+  temporary((tmp_path) => {
+    const h = make_session(tmp_path, "http://127.0.0.1:1", { max_turns: { invalid: "type" } })
+    return Effect.gen(function*() {
+      expect(yield* runtime.main).toBe(1)
+      expect([meta(h).status, meta(h).crashes]).toEqual(["error", 1])
+      expect(readFileSync(join(h, ".state", "last_error.txt"), "utf8")).toContain("TypeError")
+    }).pipe(
+      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      Effect.provide(agent_layer(h, new FakeChat([]).client, { FREEHAND_SESSION: h }))
+    )
+  }))
 
 it.effect("test_the_model_views_an_image_by_adding_it_to_the_transcript", () =>
   temporary((tmp_path) =>
@@ -738,6 +786,29 @@ it.effect("test_a_tool_that_raises_answers_the_model_instead_of_crashing", () =>
       expect(journal(h).filter((e) => e.kind === "tool_error").map((e) => e.error)).toEqual([outs[0]])
     })
   ))
+
+it.effect("test_a_tool_call_left_without_a_result_is_repaired_on_resume", () =>
+  temporary((tmp_path) => {
+    const srv = new FakeResponses([[call("bash", 1, { command: "sleep 30", timeout_s: 60 })], [say("ok")]])
+    const h = make_session(tmp_path, srv.url)
+    return Effect.gen(function*() {
+      const agent = yield* runtime.Agent.make(h)
+      agent.tool_bash = () => Effect.interrupt
+      expect(Exit.hasInterrupts(yield* Fiber.await(yield* Effect.forkChild(agent.run())))).toBe(true)
+      yield* agent.save_transcript(false)
+      yield* agent.save_meta()
+      expect(transcript(h).at(-1)?.type).toBe("function_call")
+      expect(yield* Effect.flatMap(runtime.Agent.make(h), (resumed) => resumed.run())).toBe(0)
+      const sent = srv.requests[1]!.input as Array<Dict>
+      const out = sent.filter((i) => i.type === "function_call_output").map((i) => String(i.output))
+      expect(out.length).toBe(1)
+      expect(out[0]!.startsWith("[harness] this tool call has no result")).toBe(true)
+      expect(developer_texts(sent).some((text) => text.includes("1 tool call(s) had no result"))).toBe(true)
+    }).pipe(
+      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      Effect.provide(agent_layer(h, srv.client))
+    )
+  }))
 
 it.effect("test_a_reply_without_a_tool_call_ends_a_headless_run", () =>
   temporary((tmp_path) =>

@@ -359,6 +359,57 @@ it.effect("test_anthropic_parallel_tool_results_go_out_in_one_message", () =>
     })
   ))
 
+const resume_anthropic = (h: string, srv: FakeAnthropic, items: ReadonlyArray<Dict>) =>
+  Effect.gen(function*() {
+    yield* Effect.gen(function*() {
+      const agent = yield* Agent.make(h)
+      yield* agent.start()
+      agent.items.push(...items)
+      yield* agent.save_transcript()
+      yield* agent.save_meta()
+    }).pipe(Effect.provide(agent_layer(h, srv.client, ANTHROPIC_KEY)))
+    return yield* run_anthropic(h, srv)
+  })
+
+it.effect("test_anthropic_session_stuck_on_split_tool_results_continues", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeAnthropic([strict_pairing([text("back")])])
+      const result = (n: number, content: string) => ({
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: `toolu_bash_${n}`, content }]
+      })
+      const stuck = [
+        { role: "assistant", content: [tool_use("bash", 1, { command: "a" }), tool_use("bash", 2, { command: "b" })] },
+        result(1, "a"),
+        result(2, "b"),
+        { role: "user", content: [text("go on")] }
+      ]
+      const h = anthropic_session(tmp_path, srv.url, { model: "deepseek-v4-pro", status_line: false })
+      expect(yield* resume_anthropic(h, srv, stuck)).toBe(0)
+      expect(srv.requests.length).toBe(1)
+      expect(meta(h).finish_summary).toBe("back")
+    })
+  ))
+
+it.effect("test_anthropic_result_added_after_a_crash_joins_the_ones_already_there", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeAnthropic([strict_pairing([text("resumed")])])
+      const crashed = [
+        { role: "assistant", content: [tool_use("bash", 1, { command: "a" }), tool_use("bash", 2, { command: "b" })] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_bash_1", content: "a" }] }
+      ]
+      const h = anthropic_session(tmp_path, srv.url, { model: "deepseek-v4-pro", status_line: false })
+      expect(yield* resume_anthropic(h, srv, crashed)).toBe(0)
+      expect(srv.requests.length).toBe(1)
+      expect(meta(h).finish_summary).toBe("resumed")
+      const sent = srv.requests[0]!.messages as Array<Dict>
+      const at = sent.findIndex((m) => m.role === "assistant")
+      expect(result_ids(sent[at + 1]!).toSorted()).toEqual(["toolu_bash_1", "toolu_bash_2"])
+    })
+  ))
+
 it("test_anthropic_joins_only_messages_made_of_tool_results", () => {
   const result = (n: number) => ({ type: "tool_result", tool_use_id: `toolu_bash_${n}`, content: String(n) })
   const items: Array<Dict> = [

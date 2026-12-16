@@ -1,0 +1,11 @@
+.state/
+.state/meta.json
+.state/session.lock
+config.json
+log/
+log/harness.log
+log/outputs/
+log/stderr.log
+prompt.md
+task.md
+transcript.json

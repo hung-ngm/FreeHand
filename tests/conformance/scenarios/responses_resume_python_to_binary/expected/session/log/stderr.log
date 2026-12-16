@@ -1,0 +1,9 @@
+<time> start: model=fake effort=high api=http://<server>
+<time> crash:
+Traceback (most recent call last):
+<frames>
+KeyboardInterrupt
+
+<time> resumed at turn 1 (4 items)
+<time> turn 2 | context 1,001 tokens | total in 2,001 (cached 1,800) out 100 | $0.01 | <minutes> min elapsed | 0 tool calls | 8 items
+<time> finished: done after 2 turns, $0.01

@@ -26,6 +26,7 @@ import * as ChildProcess from "effect/process/ChildProcess"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Runtime from "effect/Runtime"
 import * as Schedule from "effect/Schedule"
+import type * as Scope from "effect/Scope"
 import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
 import { version } from "../../../package.json"
@@ -76,6 +77,7 @@ import {
   rstrip,
   signal_number,
   truthy,
+  type_name,
   unported,
   urlparse_hostname,
   urlsplit,
@@ -373,7 +375,14 @@ const read_optional = (path: string): Effect.Effect<Uint8Array | null, never, Fi
   })
 
 export const read_json = (path: string, fallback: unknown): Effect.Effect<unknown, never, FileSystem.FileSystem> =>
-  Effect.map(read_optional(path), (raw) => (raw === null ? fallback : loads(read_text(raw))))
+  Effect.map(read_optional(path), (raw) => (raw === null ? fallback : loads_utf8(raw)))
+
+const saved_items = (raw: Uint8Array): unknown => {
+  const data = loads_utf8(raw)
+  if (!isDict(data)) throw new TypeError(`'${type_name(data)}' object is not subscriptable`)
+  if (!Object.hasOwn(data, "items")) throw py_error("KeyError", "'items'")
+  return data.items
+}
 
 export const write_json = (path: string, data: unknown): Effect.Effect<Uint8Array, never, FileSystem.FileSystem> =>
   Effect.gen(function*() {
@@ -732,6 +741,8 @@ export const retry_delay = (attempt: number): Effect.Effect<number> =>
 
 export const connection_failure = (exc: _providers.NetworkError): boolean =>
   ["refused", "dns", "unreachable", "closed", "reset", "connection"].includes(exc.kind)
+
+export class SessionBusy extends Data.TaggedError("SessionBusy")<{ readonly message: string }> {}
 
 interface Retry {
   readonly attempt: number
@@ -1279,11 +1290,29 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     })
   }
 
-  load_state(): Effect.Effect<boolean, never, FileSystem.FileSystem> {
+  load_state(): Effect.Effect<boolean, never, FileSystem.FileSystem | Digest.Digest> {
     return Effect.gen({ self: this }, function*() {
       const meta = yield* read_json(path_join(this.state_dir, "meta.json"), null)
       if (!truthy(meta)) return false
-      return unported(15, "resuming a session from its saved state")
+      dict_update(this.meta, meta)
+      this.edited_pending = truthy(field(this.meta, "transcript_edit_pending"))
+      const raw = yield* read_optional(path_join(this.h, "transcript.json"))
+      if (raw !== null) {
+        let items: unknown
+        try {
+          items = saved_items(raw)
+          this.transcript_sha = yield* sha(raw)
+        } catch {
+          const fs = yield* FileSystem.FileSystem
+          const good = yield* fs.readFile(path_join(this.state_dir, "transcript.last_good.json")).pipe(Effect.orDie)
+          items = saved_items(good)
+          this.transcript_sha = ""
+        }
+        if (!Array.isArray(items)) throw new TypeError(`object of type '${type_name(items)}' has no len()`)
+        this.items = items
+        this.saved_len = items.length
+      }
+      return true
     })
   }
 
@@ -1714,11 +1743,14 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     return unported(18, "compacting the context")
   }
 
-  _session_lock(): Effect.Effect<void, never, FileSystem.FileSystem> {
+  _session_lock(): Effect.Effect<void, SessionBusy, FileSystem.FileSystem | Scope.Scope> {
     return Effect.gen({ self: this }, function*() {
       const fs = yield* FileSystem.FileSystem
       yield* fs.makeDirectory(this.state_dir, { recursive: true }).pipe(Effect.orDie)
       yield* fs.writeFile(path_join(this.state_dir, "session.lock"), new Uint8Array(), { flag: "a" }).pipe(Effect.orDie)
+      const name = (pure_path(this.h).split("/").at(-1) ?? "").replace(/^\.$/, "")
+      const busy = new SessionBusy({ message: `session ${name} is already running in another Freehand process` })
+      yield* _auth._take_lock(fs, path_join(this.state_dir, "session.pid"), Effect.fail(busy), false)
     })
   }
 
@@ -1770,8 +1802,8 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     })
   }
 
-  run(): Effect.Effect<number, never, AgentServices> {
-    return Effect.gen({ self: this }, function*() {
+  run(): Effect.Effect<number, SessionBusy, AgentServices> {
+    return Effect.scoped(Effect.gen({ self: this }, function*() {
       yield* this._session_lock()
       const resumed = yield* this.start()
       if (!resumed) {
@@ -1783,18 +1815,20 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         yield* this.log(
           `start: model=${py_str(cfg.model)} effort=${py_str(cfg.reasoning_effort)} api=${py_str(cfg.api_base)}`
         )
+      } else {
+        yield* this.log(`resumed at turn ${py_str(this.meta.turn)} (${this.items.length} items)`)
       }
       const [status, summary] = yield* this.run_turn(false)
       yield* this.finish(status, summary)
       return status === "error" || status === "stopped_usage_limit" ? 1 : 0
-    })
+    }))
   }
 
   submit(
     text: string,
     images: ReadonlyArray<Dict> = []
-  ): Effect.Effect<readonly [string, string], never, AgentServices> {
-    return Effect.gen({ self: this }, function*() {
+  ): Effect.Effect<readonly [string, string], SessionBusy, AgentServices> {
+    return Effect.scoped(Effect.gen({ self: this }, function*() {
       yield* this._session_lock()
       return yield* Effect.gen({ self: this }, function*() {
         yield* this.sync()
@@ -1812,7 +1846,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         yield* this.save_meta()
         return [status, summary] as const
       }).pipe(Effect.onInterrupt(() => this.interrupted()))
-    })
+    }))
   }
 
   interrupted(): Effect.Effect<void, never, FileSystem.FileSystem | Digest.Digest> {
@@ -2040,9 +2074,34 @@ export type AgentServices =
   | ChildProcessSpawner.ChildProcessSpawner
   | _wsclient.Dialer
 
+const format_exc = (error: unknown): string => {
+  const stack = error instanceof Error ? error.stack ?? "" : ""
+  const frames = stack.split("\n").filter((line) => /^\s+at /.test(line)).reverse()
+  return ["Traceback (most recent call last):", ...frames, exception_text(error)].join("\n") + "\n"
+}
+
+const KEYBOARD_INTERRUPT = "Traceback (most recent call last):\nKeyboardInterrupt\n"
+
+const crashed = (agent: Agent, tb: string): Effect.Effect<void, never, AgentServices> =>
+  Effect.gen(function*() {
+    yield* agent.log("crash:\n" + tb)
+    agent.meta.status = "error"
+    agent.meta.crashes = (agent.meta.crashes as number) + 1
+    agent.meta.finish_summary = "harness process crashed; see .state/last_error.txt"
+    if (agent.state_loaded) {
+      yield* agent.save_transcript(false).pipe(Effect.andThen(agent.save_meta()), Effect.catchDefect(() => Effect.void))
+    }
+    const fs = yield* FileSystem.FileSystem
+    yield* fs.writeFileString(path_join(agent.state_dir, "last_error.txt"), tb).pipe(Effect.orDie)
+  })
+
 export const main: Effect.Effect<number, never, AgentServices> = Effect.gen(function*() {
   const agent = yield* Agent.make()
-  return yield* agent.run()
+  return yield* agent.run().pipe(
+    Effect.catchTag("SessionBusy", (exc) => Effect.as(agent.log(`not started: ${exc.message}`), 2)),
+    Effect.catchDefect((defect) => Effect.as(crashed(agent, format_exc(defect)), 1)),
+    Effect.onInterrupt(() => crashed(agent, KEYBOARD_INTERRUPT))
+  )
 })
 
 export const layer = Layer.mergeAll(
@@ -2062,6 +2121,8 @@ if (import.meta.main) {
       teardown: (exit, onExit) =>
         Exit.isSuccess(exit) && typeof exit.value === "number"
           ? onExit(exit.value)
+          : Exit.hasInterrupts(exit)
+          ? onExit(1)
           : Runtime.defaultTeardown(exit, onExit)
     }
   )

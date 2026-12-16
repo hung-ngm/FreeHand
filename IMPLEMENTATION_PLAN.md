@@ -414,7 +414,7 @@ service rejects it; invalid configuration produces a harness note instead of a c
 
 ### 15: Resume, state and crash recording
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** a session resumes after a restart, the session lock prevents two runs on one directory, and a crash is
 recorded with the error status. A session written by either implementation resumes in the other.
@@ -429,10 +429,10 @@ recorded with the error status. A session written by either implementation resum
 
 **Verify**
 
-- [ ] Passes conformance: resume Python to binary; resume binary to Python; a second run on a locked directory; a
+- [x] Passes conformance: resume Python to binary; resume binary to Python; a second run on a locked directory; a
       forced crash.
-- [ ] The state file written by the binary is accepted unchanged by the Python runtime.
-- [ ] The resumed-edit half of `test_api_rejected_transcript_edit_restores_last_accepted_context` passes (ticket 14
+- [x] The state file written by the binary is accepted unchanged by the Python runtime.
+- [x] The resumed-edit half of `test_api_rejected_transcript_edit_restores_last_accepted_context` passes (ticket 14
       ported its same-run half).
 
 ### 16: Switching provider mid-session

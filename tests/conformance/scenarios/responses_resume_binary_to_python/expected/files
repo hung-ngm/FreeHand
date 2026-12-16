@@ -1,0 +1,16 @@
+.state/
+.state/last_error.txt
+.state/meta.json
+.state/session.lock
+.state/transcript.last_good.json
+config.json
+log/
+log/harness.log
+log/journal.jsonl
+log/outputs/
+log/outputs/t001_c1.txt
+log/result.md
+log/stderr.log
+prompt.md
+task.md
+transcript.json

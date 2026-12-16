@@ -10,6 +10,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
 import type * as PlatformError from "effect/PlatformError"
 import * as Predicate from "effect/Predicate"
+import type * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import { version } from "../../../package.json"
 import {
@@ -156,19 +157,29 @@ const _in_process = (path: string): Semaphore.Semaphore => {
 
 type LockState = "free" | "held" | "stale"
 
-const _lock_state = (fs: FileSystem.FileSystem, path: string): Effect.Effect<LockState> =>
+const _lock_state = (
+  fs: FileSystem.FileSystem,
+  path: string,
+  live_owner_expires: boolean
+): Effect.Effect<LockState> =>
   Effect.gen(function*() {
     const info = yield* Effect.option(fs.stat(path))
     if (Option.isNone(info)) return "free"
     const text = yield* fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""))
     const pid = /^\d+$/.test(text.trim()) ? Number(text.trim()) : 0
     if (pid > 0 && !_alive(pid)) return "stale"
+    if (pid > 0 && !live_owner_expires) return "held"
     const mtime = Option.getOrUndefined(info.value.mtime)
     const age = (yield* Clock.currentTimeMillis) - (mtime?.getTime() ?? Number.POSITIVE_INFINITY)
     return age > LOCK_STALE_S * 1000 ? "stale" : "held"
   })
 
-const _take_lock = (fs: FileSystem.FileSystem, path: string) =>
+export const _take_lock = <E>(
+  fs: FileSystem.FileSystem,
+  path: string,
+  held: Effect.Effect<void, E>,
+  live_owner_expires: boolean
+): Effect.Effect<void, E, Scope.Scope> =>
   Effect.gen(function*() {
     while (true) {
       const taken = yield* Effect.uninterruptible(
@@ -179,9 +190,9 @@ const _take_lock = (fs: FileSystem.FileSystem, path: string) =>
         )
       )
       if (taken) return
-      const state = yield* _lock_state(fs, path)
+      const state = yield* _lock_state(fs, path, live_owner_expires)
       if (state === "stale") yield* Effect.ignore(fs.remove(path))
-      if (state === "held") yield* Effect.sleep(LOCK_POLL)
+      if (state === "held") yield* held
     }
   })
 
@@ -261,7 +272,7 @@ export class Store {
       Effect.scoped(Effect.gen({ self: this }, function*() {
         const fs = yield* FileSystem.FileSystem
         yield* fs.makeDirectory(this.root, { recursive: true, mode: 0o700 }).pipe(Effect.orDie)
-        yield* _take_lock(fs, lock)
+        yield* _take_lock(fs, lock, Effect.sleep(LOCK_POLL), true)
         return yield* effect
       }))
     )

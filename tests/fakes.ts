@@ -16,7 +16,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Layer from "effect/Layer"
 import * as Stdio from "effect/Stdio"
 import * as TestClock from "effect/testing/TestClock"
-import { Agent } from "../src/freehand/runtime/agent.ts"
+import { Agent, type SessionBusy } from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
 import * as wsclient from "../src/freehand/runtime/wsclient.ts"
 
@@ -270,7 +270,7 @@ export const run_agent = (
   h: string,
   client: HttpClient.HttpClient,
   env: Record<string, string> = {}
-): Effect.Effect<number> =>
+): Effect.Effect<number, SessionBusy> =>
   Effect.flatMap(Agent.make(h), (agent) => agent.run()).pipe(
     Effect.provideService(HttpClient.TracerPropagationEnabled, false),
     Effect.provide(agent_layer(h, client, env))
