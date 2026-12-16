@@ -226,7 +226,6 @@ const python_strings = (): Array<string> => {
 }
 
 const NOT_YET_PORTED: Record<string, number> = {
-  "[harness]": 18,
   ["[harness] The user hasn't heard from you in a while. As you continue, keep them updated when there's " +
     "something to tell: a finding, a change of plan, or a blocker. One short sentence is enough; don't narrate " +
     "internal deliberation or invent progress. If work remains, include the update with your next tool call in " +

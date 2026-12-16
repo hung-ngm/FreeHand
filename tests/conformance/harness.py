@@ -41,6 +41,8 @@ FETCH_ACCEPT = re.compile(r"^accept: \*/\*\n", re.M)
 JITTERED_WAIT = re.compile(r"(retrying in )\d+\.\d\d+s")
 JITTERED_TOTAL = re.compile(r'("throttle_wait_s":\s*)\d+\.\d\d+')
 TRACEBACK = re.compile(r"^Traceback \(most recent call last\):\n(?:[ \t].*\n)*", re.M)
+ARCHIVE_ID = re.compile(r"(compaction-\d{4}-)[0-9a-f]{8}(?=\.json)")
+COMPACTION_ESTIMATES = re.compile(r'("kind": "compaction", "tokens_before": )\d+(, "estimated_tokens_after": )\d+')
 
 
 def names() -> list[str]:
@@ -92,7 +94,7 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
     for entry, path in files.items():
         if path.is_file():
             observed[f"session/{entry}"] = path.read_bytes().decode("utf-8", "backslashreplace")
-    return {entry: normalise(entry, text, literals) for entry, text in observed.items()}
+    return {ARCHIVE_ID.sub(r"\1xxxxxxxx", entry): normalise(entry, text, literals) for entry, text in observed.items()}
 
 
 def prepare(source: Path, tmp: Path, api_base: str) -> Path:
@@ -174,6 +176,8 @@ def normalise(entry: str, text: str, literals: dict[str, str]) -> str:
     text = TOOL_SECONDS.sub(r"\1<seconds>s]", text)
     text = JITTERED_WAIT.sub(r"\1<jittered>s", text)
     text = JITTERED_TOTAL.sub(r"\1<jittered>", text)
+    text = ARCHIVE_ID.sub(r"\1xxxxxxxx", text)
+    text = COMPACTION_ESTIMATES.sub(r"\1<estimate>\2<estimate>", text)
     if entry.startswith("requests/"):
         text = FETCH_ACCEPT.sub("", USER_AGENT.sub(r"\1<version>", text))
     if entry == "session/.state/meta.json":

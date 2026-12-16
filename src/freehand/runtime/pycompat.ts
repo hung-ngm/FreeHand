@@ -94,6 +94,19 @@ const STRIP = new RegExp(`^[${WHITESPACE}]+|[${WHITESPACE}]+$`, "g")
 
 export const py_strip = (text: string): string => text.replace(STRIP, "")
 
+export const py_title = (text: string): string => {
+  let out = ""
+  let cased = false
+  for (const char of text) {
+    const upper = char.toUpperCase()
+    const lower = char.toLowerCase()
+    const [head = "", ...rest] = upper
+    out += cased ? lower : head + rest.join("").toLowerCase()
+    cased = upper !== lower
+  }
+  return out
+}
+
 const INT_LITERAL = /^[+-]?\d+(?:_\d+)*$/
 const FLOAT_LITERAL = /^[+-]?(?:\d+(?:_\d+)*(?:\.(?:\d+(?:_\d+)*)?)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+(?:_\d+)*)?$/
 const FLOAT_SPECIAL = /^([+-]?)(inf|infinity|nan)$/i

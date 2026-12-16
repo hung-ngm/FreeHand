@@ -1,0 +1,15 @@
+.state/
+.state/meta.json
+.state/session.lock
+.state/transcript.last_good.json
+config.json
+log/
+log/harness.log
+log/journal.jsonl
+log/outputs/
+log/outputs/compaction-0004-xxxxxxxx.json
+log/result.md
+log/stderr.log
+prompt.md
+task.md
+transcript.json

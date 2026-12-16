@@ -475,7 +475,7 @@ recovered from.
 
 ### 18: Compaction on context overflow
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** when the service reports a context overflow, the runtime compacts as today and the turn continues.
 
@@ -488,8 +488,8 @@ recovered from.
 
 **Verify**
 
-- [ ] Translated compaction and context-window tests pass.
-- [ ] Passes conformance: an overflow error followed by a successful compacted request, in comparison mode.
+- [x] Translated compaction and context-window tests pass.
+- [x] Passes conformance: an overflow error followed by a successful compacted request, in comparison mode.
 
 ### 19: Call trace, usage accounting and progress
 
