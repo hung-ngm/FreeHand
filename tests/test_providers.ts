@@ -185,6 +185,21 @@ it.effect("test_a_tool_call_cut_off_by_max_tokens_is_not_run", () =>
     })
   ))
 
+it.effect("test_anthropic_without_a_key_says_which_variable_to_set", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeAnthropic([])
+      const h = make_session(tmp_path, "http://127.0.0.1:1", {
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        api_key_env: "FH_ANTHROPIC_KEY"
+      })
+      expect(yield* run_agent(h, srv.client)).toBe(1)
+      expect(meta(h).finish_summary).toContain("FH_ANTHROPIC_KEY")
+      expect(srv.requests.length).toBe(0)
+    })
+  ))
+
 it("test_anthropic_transcript_helpers", () => {
   const p = new providers.Anthropic()
   const msg = p.user([

@@ -5,6 +5,7 @@ import * as BunChildProcessSpawner from "@effect/platform-bun/BunChildProcessSpa
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
 import * as BunHttpClient from "@effect/platform-bun/BunHttpClient"
 import * as BunPath from "@effect/platform-bun/BunPath"
+import * as Clock from "effect/Clock"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Digest from "effect/crypto/Digest"
 import * as Effect from "effect/Effect"
@@ -94,6 +95,96 @@ export class FakeResponses {
     return body.stream ? send_sse(stream_events(resp)) : send_json(200, resp)
   }
 }
+
+interface FakeAuthOptions {
+  readonly scope?: string
+  readonly rotate_refresh_tokens?: boolean
+}
+
+export class FakeAuth {
+  readonly url = "http://127.0.0.1:8"
+  readonly forms: Array<Record<string, string>> = []
+  readonly revoked: Array<Record<string, string>> = []
+  readonly client_id = "oaiapp_test"
+  readonly scope: string
+  readonly rotate_refresh_tokens: boolean
+  readonly client: HttpClient.HttpClient
+  refresh_error: string | null = null
+  issued = 0
+  valid_refresh = "refresh-0"
+
+  constructor(options: FakeAuthOptions = {}) {
+    this.scope = options.scope ?? "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+    this.rotate_refresh_tokens = options.rotate_refresh_tokens ?? false
+    this.client = HttpClient.make((request, url) =>
+      Effect.sync(() => HttpClientResponse.fromWeb(request, this.respond(request, url)))
+    )
+  }
+
+  respond(request: HttpClientRequest.HttpClientRequest, url: URL): Response {
+    const raw = request.body._tag === "Uint8Array" ? request.body.body : new Uint8Array()
+    const form = Object.fromEntries(new URLSearchParams(new TextDecoder().decode(raw)))
+    if (url.pathname === "/oauth/revoke") {
+      this.revoked.push(form)
+      return new Response(null, { status: 200 })
+    }
+    this.forms.push(form)
+    if (form.grant_type === "refresh_token" && this.refresh_error !== null) {
+      return send_json(400, { error: this.refresh_error })
+    }
+    const reused = this.rotate_refresh_tokens && form.refresh_token !== this.valid_refresh
+    if (form.grant_type === "refresh_token" && reused) {
+      return send_json(400, { error: "refresh_token_reused" })
+    }
+    this.issued += 1
+    if (this.rotate_refresh_tokens) this.valid_refresh = `refresh-${this.issued}`
+    return send_json(200, {
+      access_token: `access-${this.issued}`,
+      refresh_token: `refresh-${this.issued}`,
+      token_type: "Bearer",
+      expires_in: 3600,
+      scope: this.scope
+    })
+  }
+}
+
+interface SignedIn {
+  readonly access?: string
+  readonly expires_in?: number
+  readonly client_id?: string
+  readonly plan?: boolean
+}
+
+export const signed_in_store = (home: string, options: SignedIn = {}): Effect.Effect<string> =>
+  Effect.map(Clock.currentTimeMillis, (millis) => {
+    const plan = options.plan ?? true
+    const record = {
+      subject: "user-1",
+      email: "dev@example.com",
+      client_id: options.client_id ?? "oaiapp_test",
+      access_token: options.access ?? "access-0",
+      refresh_token: "refresh-0",
+      expires_at: millis / 1000 + (options.expires_in ?? 3600),
+      plan_usage: plan,
+      scopes: plan ? ["chatgpt.tokens.use.direct"] : []
+    }
+    mkdirSync(home, { recursive: true })
+    writeFileSync(join(home, "auth.json"), JSON.stringify({ active: "user-1", accounts: { "user-1": record } }))
+    return join(home, "auth.json")
+  })
+
+interface Served {
+  readonly url: string
+  respond(request: HttpClientRequest.HttpClientRequest, url: URL): Response
+}
+
+export const serving = (...fakes: ReadonlyArray<Served>): HttpClient.HttpClient =>
+  HttpClient.make((request, url) =>
+    Effect.sync(() => {
+      const fake = fakes.find((candidate) => new URL(candidate.url).origin === url.origin) ?? fakes.at(-1)!
+      return HttpClientResponse.fromWeb(request, fake.respond(request, url))
+    })
+  )
 
 export const call = (name: string, k: number, args: Dict): Dict => ({
   type: "function_call",

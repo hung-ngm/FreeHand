@@ -1,16 +1,23 @@
 import { expect, it } from "@effect/vitest"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as HttpClient from "effect/http/HttpClient"
+import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
+import * as Layer from "effect/Layer"
+import * as Sink from "effect/Sink"
+import * as Stdio from "effect/Stdio"
+import { Agent } from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, uuid_text } from "../src/freehand/runtime/pycompat.ts"
 import {
+  agent_layer,
   call,
   clocked,
+  FakeAuth,
   FakeResponses,
   fetch_client,
   make_session,
@@ -20,6 +27,8 @@ import {
   send_json,
   send_sse,
   serve,
+  serving,
+  signed_in_store,
   stream_events
 } from "./fakes.ts"
 
@@ -157,6 +166,124 @@ it.effect("test_api_key_is_used_when_auto_finds_no_sign_in", () =>
       expect(srv.requests[0]!.max_output_tokens).toBe(500)
       expect(meta(h).auth).toBe("api_key")
     })
+  ))
+
+it.effect("test_chatgpt_sign_in_forces_streaming_and_drops_rejected_fields", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      yield* signed_in_store(join(tmp_path, "home"), { access: "plan-token" })
+      const srv = new FakeResponses([[say("ok")]])
+      const h = make_session(tmp_path, srv.url, {
+        auth: "chatgpt",
+        api_key_env: "OPENAI_API_KEY",
+        stream: false,
+        max_output_tokens: 500
+      })
+      expect(yield* run_agent(h, srv.client, { OPENAI_API_KEY: "should-not-be-used" })).toBe(0)
+      const req = srv.requests[0]!
+      expect(lowered(srv.headers[0]!).authorization).toBe("Bearer plan-token")
+      expect([req.stream, req.store, Object.hasOwn(req, "max_output_tokens")]).toEqual([true, false, false])
+      expect(meta(h).auth).toBe("chatgpt")
+    })
+  ))
+
+type Respond = (request: HttpClientRequest.HttpClientRequest, url: URL) => Response
+
+const revoking = (stale: string, seen: Array<string>, then: Respond) => ({
+  url: "http://127.0.0.1:9",
+  respond: (request: HttpClientRequest.HttpClientRequest, url: URL) => {
+    const authorization = lowered(request.headers).authorization ?? ""
+    seen.push(authorization)
+    return authorization === `Bearer ${stale}` ? send_json(401, { detail: "token revoked" }) : then(request, url)
+  }
+})
+
+it.effect("test_401_refreshes_the_sign_in_once_and_retries", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const fake_auth = new FakeAuth()
+      yield* signed_in_store(join(tmp_path, "home"), { access: "stale-token" })
+      const seen: Array<string> = []
+      const model = revoking("stale-token", seen, () => send_sse(stream_events(finish_response())))
+      const h = make_session(tmp_path, model.url, { auth: "chatgpt" })
+      expect(yield* run_agent(h, serving(fake_auth, model), { FREEHAND_AUTH_BASE: fake_auth.url })).toBe(0)
+      expect(seen).toEqual(["Bearer stale-token", "Bearer access-1"])
+      expect(fake_auth.forms[0]!.grant_type).toBe("refresh_token")
+    })
+  ))
+
+it.effect("test_signed_out_run_stops_with_a_login_hint", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeResponses([[say("ok")]])
+      const h = make_session(tmp_path, srv.url, { auth: "chatgpt" })
+      expect(yield* run_agent(h, srv.client)).toBe(1)
+      expect(srv.requests.length).toBe(0)
+      const m = meta(h)
+      expect(m.status).toBe("error")
+      expect(m.finish_summary).toContain("run `freehand login`")
+    })
+  ))
+
+const files_under = (root: string): Array<string> =>
+  readdirSync(root, { recursive: true, encoding: "utf8" })
+    .map((name) => join(root, name))
+    .filter((path) => statSync(path).isFile())
+
+const run_capturing_stderr = (h: string, client: HttpClient.HttpClient, env: Record<string, string>) => {
+  const stderr: Array<string> = []
+  const capture = Stdio.layerTest({
+    stderr: () =>
+      Sink.forEach((chunk: string | Uint8Array) =>
+        Effect.sync(() => stderr.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk)))
+      )
+  })
+  return Effect.flatMap(Agent.make(h), (agent) => agent.run()).pipe(
+    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+    Effect.provide(Layer.merge(agent_layer(h, client, env), capture)),
+    Effect.map((code) => [code, stderr.join("")] as const)
+  )
+}
+
+it.effect("test_no_credential_reaches_the_journal_the_logs_or_the_session_files", () =>
+  Effect.forEach(
+    ["sign-in", "api key"] as const,
+    (credential) =>
+      temporary((tmp_path) =>
+        Effect.gen(function*() {
+          const fake_auth = new FakeAuth()
+          const srv = new FakeResponses([[call("bash", 1, { command: "echo done > hello.txt" })], [say("ok")]])
+          const seen: Array<string> = []
+          let h: string
+          let env: Record<string, string>
+          let secrets: Array<string>
+          if (credential === "sign-in") {
+            yield* signed_in_store(join(tmp_path, "home"), { access: "fixture-stale-access" })
+            h = make_session(tmp_path, srv.url, { auth: "chatgpt" })
+            env = { FREEHAND_AUTH_BASE: fake_auth.url }
+            secrets = ["fixture-stale-access", "refresh-0", "access-1", "refresh-1"]
+          } else {
+            h = make_session(tmp_path, srv.url, { auth: "api_key", api_key_env: "FH_FIXTURE_KEY" })
+            env = { FH_FIXTURE_KEY: "fixture-api-key-not-real" }
+            secrets = ["fixture-api-key-not-real"]
+          }
+          const stale = credential === "sign-in" ? "fixture-stale-access" : "none"
+          const model = revoking(stale, seen, (request, url) => srv.respond(request, url))
+          const [code, stderr] = yield* run_capturing_stderr(h, serving(fake_auth, model), env)
+          expect(code).toBe(0)
+          expect(srv.requests.length).toBe(2)
+          const written = files_under(tmp_path).filter((path) => path !== join(tmp_path, "home", "auth.json"))
+          expect(written.map((path) => relative(h, path))).toContain(join("log", "journal.jsonl"))
+          expect(written.map((path) => relative(h, path))).toContain(join("log", "harness.log"))
+          for (const secret of secrets) {
+            expect(stderr).not.toContain(secret)
+            for (const path of written) {
+              expect([path, readFileSync(path, "utf8").includes(secret)]).toEqual([path, false])
+            }
+          }
+        })
+      ),
+    { discard: true }
   ))
 
 it.effect("test_a_stream_without_content_type_is_read_as_a_stream", () =>

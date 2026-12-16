@@ -1,0 +1,9 @@
+{
+ "api_base": "http://<server>",
+ "auth": "chatgpt",
+ "model": "fake",
+ "api_key_env": null,
+ "workdir": "<tmp>/work",
+ "bash_timeout_s": 20,
+ "pricing_per_token": {"input": 1e-05, "cached_input": 1e-06, "output": 5e-05}
+}
