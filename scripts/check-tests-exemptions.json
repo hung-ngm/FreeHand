@@ -1,4 +1,5 @@
 {
+  "tests/test_anthropic_images.py::test_providers_stay_python39_compatible": "checks the Python runtime's syntax; it has no TypeScript counterpart and goes with the Python harness in ticket 34",
   "tests/test_auth.py::test_first_sign_in_registers_and_stores_credentials_privately": "the browser sign-in of `freehand login` belongs to ticket 27",
   "tests/test_auth.py::test_grant_without_plan_scope_disables_plan_usage": "the browser sign-in of `freehand login` belongs to ticket 27",
   "tests/test_auth.py::test_later_sign_in_reuses_the_issued_client_id": "the browser sign-in of `freehand login` and `freehand logout` belong to ticket 27",
@@ -17,6 +18,7 @@
   "tests/test_bedrock.py::test_login_bedrock_saves_the_key_and_reaches_claude_in_the_region_named": "`freehand login` belongs to ticket 27",
   "tests/test_bedrock.py::test_the_page_offers_bedrock_with_a_region_and_refuses_an_address_left_unfilled": "connections belong to ticket 27",
   "tests/test_bedrock.py::test_the_region_comes_from_the_aws_tools_setting_and_a_wrong_one_saves_nothing": "`freehand login` belongs to ticket 27",
+  "tests/test_chat_images.py::test_runtime_changes_stay_python39_compatible": "checks the Python runtime's syntax; it has no TypeScript counterpart and goes with the Python harness in ticket 34",
   "tests/test_compaction.py::test_compaction_notifications_survive_history_and_html_export": "compaction summaries, splitting and overflow recovery belong to ticket 18",
   "tests/test_compaction.py::test_concurrent_transcript_edit_wins": "compaction summaries, splitting and overflow recovery belong to ticket 18",
   "tests/test_compaction.py::test_disabled_keeps_existing_behavior": "compaction summaries, splitting and overflow recovery belong to ticket 18",

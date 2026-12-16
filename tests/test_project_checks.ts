@@ -226,8 +226,6 @@ const python_strings = (): Array<string> => {
 }
 
 const NOT_YET_PORTED: Record<string, number> = {
-  ["[harness] the API rejected an attached image (HTTP {}), so every image attached so far was removed from " +
-    "your transcript. Inspect such files with bash before viewing them. Error: {}"]: 17,
   "[harness]": 18,
   ["[harness] The user hasn't heard from you in a while. As you continue, keep them updated when there's " +
     "something to tell: a finding, a change of plan, or a blocker. One short sentence is enough; don't narrate " +

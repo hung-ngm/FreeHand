@@ -1,0 +1,75 @@
+{
+ "items": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Save the screenshot as shot.png and look at it.\n"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "[screenshot of shot.png]"
+    },
+    {
+     "type": "image",
+     "path": "shot.png"
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "text": "Saving the screenshot and viewing it.",
+     "type": "text"
+    },
+    {
+     "id": "toolu_bash_1",
+     "input": {
+      "command": "python3 - <<'PY'\nimport base64, json, os\nfrom pathlib import Path\nPath('shot.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII='))\np = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'\nt = json.loads(p.read_text())\nt['items'].append({'role': 'user', 'content': [{'type': 'text', 'text': '[screenshot of shot.png]'},\n                                               {'type': 'image', 'path': 'shot.png'}]})\np.write_text(json.dumps(t))\nPY"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "toolu_bash_1",
+     "content": "[exit 0, <seconds>s]"
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": "[harness] loaded your edited transcript.json (1 -> 2 items; the 2 items of the current turn were appended after them).\n[harness] turn 1 | context 1,000 tokens | total in 1,000 (cached 850) out 40 | $0.00 | <minutes> min elapsed"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "text": "The screenshot is a single pixel.",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "[harness] turn 2 | context 1,000 tokens | total in 2,000 (cached 1,700) out 80 | $0.01 | <minutes> min elapsed"
+    }
+   ]
+  }
+ ]
+}

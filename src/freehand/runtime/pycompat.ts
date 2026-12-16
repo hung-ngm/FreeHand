@@ -659,6 +659,18 @@ export const uuid_text = (value: unknown): string => {
 
 export const py_or = (value: unknown, fallback: unknown): unknown => (truthy(value) ? value : fallback)
 
+const DECIMAL = /^\p{Nd}$/u
+
+export const decimal_int = (text: string): bigint | null => {
+  const digits = [...text]
+  if (digits.length === 0 || !digits.every((char) => DECIMAL.test(char))) return null
+  return digits.reduce((total, char) => {
+    let zero = char.codePointAt(0)!
+    while (DECIMAL.test(String.fromCodePoint(zero - 1))) zero -= 1
+    return total * 10n + BigInt((char.codePointAt(0)! - zero) % 10)
+  }, 0n)
+}
+
 export const getpwuid = (uid: number): Effect.Effect<ReadonlyArray<string> | null, never, FileSystem.FileSystem> =>
   Effect.gen(function*() {
     const fs = yield* FileSystem.FileSystem
@@ -668,6 +680,32 @@ export const getpwuid = (uid: number): Effect.Effect<ReadonlyArray<string> | nul
       if (fields.length >= 7 && fields[2] === String(uid)) return fields
     }
     return null
+  })
+
+export const getpwnam = (name: string): Effect.Effect<ReadonlyArray<string> | null, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const passwd = yield* fs.readFileString("/etc/passwd").pipe(Effect.orElseSucceed(() => ""))
+    for (const line of passwd.split("\n")) {
+      const fields = line.split(":")
+      if (fields.length >= 7 && fields[0] === name) return fields
+    }
+    return null
+  })
+
+export const expanduser = (path: string): Effect.Effect<string, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    if (!path.startsWith("~")) return path
+    const end = path.indexOf("/", 1) < 0 ? path.length : path.indexOf("/", 1)
+    let home: string | undefined
+    if (end === 1) {
+      home = yield* getenv("HOME")
+      const uid = process.getuid?.()
+      if (home === undefined && uid !== undefined) home = (yield* getpwuid(uid))?.[5]
+    } else {
+      home = (yield* getpwnam(path.slice(1, end)))?.[5]
+    }
+    return home === undefined ? path : rstrip(home, "/") + path.slice(end) || "/"
   })
 
 export const user_home: Effect.Effect<string, never, FileSystem.FileSystem> = Effect.gen(function*() {
@@ -787,12 +825,11 @@ const OS_ERRORS: Record<string, readonly [string, string]> = {
   ELOOP: ["OSError", "Too many levels of symbolic links"]
 }
 
-const os_error_text = (error: PlatformError.PlatformError): string => {
+const os_error = (error: PlatformError.PlatformError): readonly [string, string] => {
   const reason = error.reason
   if (reason instanceof PlatformError.BadArgument) {
-    return /NUL character|null bytes/.test(reason.description ?? "")
-      ? "ValueError: embedded null byte"
-      : `ValueError: ${reason.message}`
+    const nul = /NUL character|null bytes/.test(reason.description ?? "")
+    return ["ValueError", nul ? "embedded null byte" : reason.message]
   }
   const cause = reason.cause
   const code = Predicate.hasProperty(cause, "code") && typeof cause.code === "string" ? cause.code : ""
@@ -801,14 +838,20 @@ const os_error_text = (error: PlatformError.PlatformError): string => {
     ? cause.path
     : reason.pathOrDescriptor
   const known = OS_ERRORS[code]
-  if (known === undefined || errno === 0) return `OSError: ${reason.message}`
-  return `${known[0]}: [Errno ${errno}] ${known[1]}${path === undefined ? "" : `: ${py_repr(path)}`}`
+  if (known === undefined || errno === 0) return ["OSError", reason.message]
+  return [known[0], `[Errno ${errno}] ${known[1]}${path === undefined ? "" : `: ${py_repr(path)}`}`]
 }
 
 export const exception_text = (error: unknown): string => {
-  if (PlatformError.isPlatformError(error)) return os_error_text(error)
+  if (PlatformError.isPlatformError(error)) return os_error(error).join(": ")
   if (error instanceof Error) return `${error.name}: ${error.message}`
   return `Exception: ${py_str(error)}`
+}
+
+export const exception_str = (error: unknown): string => {
+  if (PlatformError.isPlatformError(error)) return os_error(error)[1]
+  if (error instanceof Error) return error.message
+  return py_str(error)
 }
 
 class JsonFailure {

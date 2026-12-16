@@ -1,0 +1,8 @@
+{
+ "provider": "chat",
+ "script": [
+  {"content": "Viewing the screenshot.", "tool_calls": [["bash", {"command": "python3 - <<'PY'\nimport json, os\nfrom pathlib import Path\np = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'\nt = json.loads(p.read_text())\nt['items'].append({'role': 'user', 'content': [\n    {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII='}}]})\np.write_text(json.dumps(t))\nPY"}]]},
+  ["error", 422, {"error": {"message": "invalid image data"}}],
+  {"content": "The service refused the screenshot, so I continued without it."}
+ ]
+}

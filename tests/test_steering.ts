@@ -129,7 +129,12 @@ it.effect("test_image_messages_wait_whole_and_later_text_does_not_overtake_them"
           sent.push(text)
           return true
         })
-      const image: Dict = { type: "input_image", image_url: "data:image/png;base64,iVBORw0KGgpxdWV1ZWQ=" }
+      const image = runtime.image_part(Uint8Array.from([0x89, ...new TextEncoder().encode("PNG\r\n\x1a\nqueued")]))!
+      expect(image).toEqual({
+        type: "input_image",
+        image_url: "data:image/png;base64,iVBORw0KGgpxdWV1ZWQ=",
+        detail: "auto"
+      })
       yield* agent.queue_message("same")
       yield* agent.queue_message("same", [image])
       yield* agent.steered(["same"])

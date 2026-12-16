@@ -1,10 +1,15 @@
+import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
 import { describe, expect, it } from "@effect/vitest"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
+import * as ConfigProvider from "effect/ConfigProvider"
+import * as Effect from "effect/Effect"
 import { DEFAULT_CONFIG, tool_specs } from "../src/freehand/runtime/agent.ts"
 import {
   b64decode,
+  decimal_int,
   dumps,
+  expanduser,
   float_,
   format_fixed,
   group_thousands,
@@ -181,6 +186,32 @@ describe("decoding matches Python", () => {
       null,
       null,
       null
+    ])
+  })
+})
+
+describe("paths and numbers match Python", () => {
+  it.effect("expanduser expands a leading tilde as os.path.expanduser does", () =>
+    Effect.forEach(
+      ["~", "~/a.png", "~//a.png", "~nobody-here/x", "a/~/b", "/~"],
+      (path) => expanduser(path)
+    ).pipe(
+      Effect.map((expanded) =>
+        expect(expanded).toEqual(["/home/me", "/home/me/a.png", "/home/me//a.png", "~nobody-here/x", "a/~/b", "/~"])
+      ),
+      Effect.provide(BunFileSystem.layer),
+      Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HOME: "/home/me/" } })))
+    ))
+
+  it("decimal_int reads what str.isdecimal accepts the way int does", () => {
+    expect(["0007", "١٢", "𝟗𝟘", "", "12a", "notes", "00012345678901234567890"].map(decimal_int)).toEqual([
+      7n,
+      12n,
+      90n,
+      null,
+      null,
+      null,
+      12345678901234567890n
     ])
   })
 })
