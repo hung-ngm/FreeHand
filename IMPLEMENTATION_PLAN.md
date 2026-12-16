@@ -688,6 +688,9 @@ and `check` work as today, including Google sign-in.
 2. Implement the Google credential source from ticket 13 with the vendor's authentication library, above the
    runtime.
 3. Keep output text, exit codes and file formats unchanged.
+4. Port the parts of the sign-in module that only these commands use: the browser sign-in, sign-out, model listing,
+   the host ID, saving an API key, and the Google sign-in checks (`google_problem` and the files it reads). Port
+   with them the tests of `tests/test_auth.py` and `tests/test_vertex.py` that ticket 13 left exempt.
 
 **Verify**
 
