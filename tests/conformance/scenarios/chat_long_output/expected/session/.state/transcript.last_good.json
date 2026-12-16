@@ -1,0 +1,39 @@
+{
+ "items": [
+  {
+   "role": "user",
+   "content": "Print thirty lines.\n"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "call_0_0",
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "arguments": "{\"command\": \"for i in $(seq 1 30); do echo \\\"line $i: \\u00fcn\\u00efc\\u00f6d\\u00e9 \\ud83d\\ude00\\\"; done\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_0_0",
+   "content": "line 1: ünïcödé 😀\nline 2: ünïcödé 😀\nline 3: ünïcödé 😀\nline 4\n…[441 chars truncated; full output: <tmp>/session/log/outputs/t001_c1.txt]…\n 😀\nline 28: ünïcödé 😀\nline 29: ünïcödé 😀\nline 30: ünïcödé 😀\n[exit 0, <seconds>s]"
+  },
+  {
+   "role": "user",
+   "content": "[harness] turn 1 | context 1,000 tokens | total in 1,000 (cached 800) out 30 | $0.00 | <minutes> min elapsed"
+  },
+  {
+   "role": "assistant",
+   "content": "Read the long output."
+  },
+  {
+   "role": "user",
+   "content": "[harness] turn 2 | context 1,001 tokens | total in 2,001 (cached 1,600) out 60 | $0.01 | <minutes> min elapsed"
+  }
+ ]
+}

@@ -1,8 +1,11 @@
 import * as Config from "effect/Config"
+import * as ConfigProvider from "effect/ConfigProvider"
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
+import * as PlatformError from "effect/PlatformError"
+import * as Predicate from "effect/Predicate"
 
 export class PyFloat {
   readonly value: number
@@ -37,6 +40,8 @@ export const dict_update = (dict: Dict, other: unknown): void => {
 export const unported = (ticket: number, what: string): never => {
   throw new Error(`not ported yet (ticket ${String(ticket).padStart(2, "0")}): ${what}`)
 }
+
+export const py_error = (name: string, message: string): Error => Object.assign(new Error(message), { name })
 
 export class JSONDecodeError extends Data.TaggedError("JSONDecodeError")<{ readonly message: string }> {}
 
@@ -263,6 +268,16 @@ export const py_head = (text: string, limit: number): string => {
   return text.slice(0, end)
 }
 
+export const py_tail = (text: string, count: number): string => {
+  let start = text.length
+  for (let n = 0; n < count && start > 0; n++) {
+    const low = text.charCodeAt(start - 1)
+    const high = text.charCodeAt(start - 2)
+    start -= low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff ? 2 : 1
+  }
+  return text.slice(start)
+}
+
 export const rstrip = (text: string, chars: string): string => {
   let end = text.length
   while (end > 0 && chars.includes(text[end - 1]!)) end--
@@ -474,3 +489,285 @@ export const user_home: Effect.Effect<string, never, FileSystem.FileSystem> = Ef
   if (entry === null) throw new Error("Could not determine home directory.")
   return entry[5]!
 })
+
+export const environ: Effect.Effect<Record<string, string>> = Effect.gen(function*() {
+  const provider = yield* ConfigProvider.ConfigProvider
+  const out: Record<string, string> = {}
+  const visit = (path: ReadonlyArray<string>): Effect.Effect<void> =>
+    Effect.gen(function*() {
+      const node = yield* Effect.orDie(provider.load(path))
+      if (node === undefined) return
+      if (path.length > 0 && node.value !== undefined) dict_set(out, path.join("_"), node.value)
+      const children = node._tag === "Record"
+        ? [...node.keys]
+        : node._tag === "Array"
+        ? Array.from({ length: node.length }, (_, i) => String(i))
+        : []
+      for (const child of children) yield* visit([...path, child])
+    })
+  yield* visit([])
+  return out
+})
+
+export const which = (cmd: string): Effect.Effect<string | null, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const runnable = (name: string) =>
+      Effect.map(
+        Effect.option(fs.stat(name)),
+        (info) => Option.isSome(info) && info.value.type !== "Directory" && (info.value.mode & 0o111) !== 0
+      )
+    if (cmd.includes("/")) return (yield* runnable(cmd)) ? cmd : null
+    const path = (yield* getenv("PATH")) ?? "/bin:/usr/bin"
+    const seen = new Set<string>()
+    for (const dir of path ? path.split(":") : []) {
+      if (seen.has(dir)) continue
+      seen.add(dir)
+      const name = dir === "" ? cmd : dir.endsWith("/") ? dir + cmd : `${dir}/${cmd}`
+      if (yield* runnable(name)) return name
+    }
+    return null
+  })
+
+const SIGNALS: Record<string, number> = {
+  SIGHUP: 1,
+  SIGINT: 2,
+  SIGQUIT: 3,
+  SIGILL: 4,
+  SIGTRAP: 5,
+  SIGABRT: 6,
+  SIGIOT: 6,
+  SIGKILL: 9,
+  SIGSEGV: 11,
+  SIGPIPE: 13,
+  SIGALRM: 14,
+  SIGTERM: 15,
+  SIGFPE: 8,
+  SIGXCPU: 24,
+  SIGXFSZ: 25,
+  SIGVTALRM: 26,
+  SIGPROF: 27,
+  SIGWINCH: 28,
+  SIGTTIN: 21,
+  SIGTTOU: 22
+}
+const SIGNALS_LINUX: Record<string, number> = {
+  SIGBUS: 7,
+  SIGUSR1: 10,
+  SIGUSR2: 12,
+  SIGSTKFLT: 16,
+  SIGCHLD: 17,
+  SIGCONT: 18,
+  SIGSTOP: 19,
+  SIGTSTP: 20,
+  SIGURG: 23,
+  SIGIO: 29,
+  SIGPOLL: 29,
+  SIGPWR: 30,
+  SIGSYS: 31,
+  SIGUNUSED: 31
+}
+const SIGNALS_DARWIN: Record<string, number> = {
+  SIGEMT: 7,
+  SIGBUS: 10,
+  SIGSYS: 12,
+  SIGURG: 16,
+  SIGSTOP: 17,
+  SIGTSTP: 18,
+  SIGCONT: 19,
+  SIGCHLD: 20,
+  SIGIO: 23,
+  SIGINFO: 29,
+  SIGUSR1: 30,
+  SIGUSR2: 31
+}
+
+export const signal_number = (signal: string): number =>
+  (globalThis.process.platform === "darwin" ? SIGNALS_DARWIN : SIGNALS_LINUX)[signal] ?? SIGNALS[signal] ?? 0
+
+const OS_ERRORS: Record<string, readonly [string, string]> = {
+  ENOENT: ["FileNotFoundError", "No such file or directory"],
+  EEXIST: ["FileExistsError", "File exists"],
+  ENOTDIR: ["NotADirectoryError", "Not a directory"],
+  EISDIR: ["IsADirectoryError", "Is a directory"],
+  EACCES: ["PermissionError", "Permission denied"],
+  EPERM: ["PermissionError", "Operation not permitted"],
+  ENOSPC: ["OSError", "No space left on device"],
+  EROFS: ["OSError", "Read-only file system"],
+  ENAMETOOLONG: ["OSError", "File name too long"],
+  ELOOP: ["OSError", "Too many levels of symbolic links"]
+}
+
+const os_error_text = (error: PlatformError.PlatformError): string => {
+  const reason = error.reason
+  if (reason instanceof PlatformError.BadArgument) {
+    return /NUL character|null bytes/.test(reason.description ?? "")
+      ? "ValueError: embedded null byte"
+      : `ValueError: ${reason.message}`
+  }
+  const cause = reason.cause
+  const code = Predicate.hasProperty(cause, "code") && typeof cause.code === "string" ? cause.code : ""
+  const errno = Predicate.hasProperty(cause, "errno") && typeof cause.errno === "number" ? Math.abs(cause.errno) : 0
+  const path = Predicate.hasProperty(cause, "path") && typeof cause.path === "string"
+    ? cause.path
+    : reason.pathOrDescriptor
+  const known = OS_ERRORS[code]
+  if (known === undefined || errno === 0) return `OSError: ${reason.message}`
+  return `${known[0]}: [Errno ${errno}] ${known[1]}${path === undefined ? "" : `: ${py_repr(path)}`}`
+}
+
+export const exception_text = (error: unknown): string => {
+  if (PlatformError.isPlatformError(error)) return os_error_text(error)
+  if (error instanceof Error) return `${error.name}: ${error.message}`
+  return `Exception: ${py_str(error)}`
+}
+
+class JsonFailure {
+  readonly message: string
+  readonly pos: number
+  constructor(message: string, pos: number) {
+    this.message = message
+    this.pos = pos
+  }
+}
+
+class JsonStop {
+  readonly pos: number
+  constructor(pos: number) {
+    this.pos = pos
+  }
+}
+
+const JSON_SPACE = new Set([" ", "\t", "\n", "\r"])
+const JSON_ESCAPES = new Set(["\"", "\\", "/", "b", "f", "n", "r", "t"])
+const is_digit = (c: string | undefined): boolean => c !== undefined && c.length === 1 && c >= "0" && c <= "9"
+const is_hex = (c: string | undefined): boolean => c !== undefined && /^[0-9a-fA-F]$/.test(c)
+
+const json_scan = (s: ReadonlyArray<string>): JsonFailure | null => {
+  const n = s.length
+  const space = (i: number): number => {
+    while (i < n && JSON_SPACE.has(s[i]!)) i++
+    return i
+  }
+  const word = (idx: number, text: string): boolean =>
+    idx + text.length <= n && s.slice(idx, idx + text.length).join("") === text
+  const hex4 = (from: number, at: number): number => {
+    let code = 0
+    for (let i = from; i < from + 4; i++) {
+      if (!is_hex(s[i])) throw new JsonFailure("Invalid \\uXXXX escape", at)
+      code = code * 16 + Number.parseInt(s[i]!, 16)
+    }
+    return code
+  }
+  const string = (start: number): number => {
+    const begin = start - 1
+    let end = start
+    while (true) {
+      let next = end
+      while (next < n && s[next] !== "\"" && s[next] !== "\\") {
+        if (s[next]!.codePointAt(0)! <= 0x1f) throw new JsonFailure("Invalid control character at", next)
+        next++
+      }
+      if (next >= n) throw new JsonFailure("Unterminated string starting at", begin)
+      if (s[next] === "\"") return next + 1
+      next++
+      if (next === n) throw new JsonFailure("Unterminated string starting at", begin)
+      if (s[next] !== "u") {
+        end = next + 1
+        if (!JSON_ESCAPES.has(s[next]!)) throw new JsonFailure("Invalid \\escape", end - 2)
+        continue
+      }
+      next++
+      end = next + 4
+      if (end > n) throw new JsonFailure("Invalid \\uXXXX escape", next - 1)
+      const code = hex4(next, end - 5)
+      if (code >= 0xd800 && code <= 0xdbff && end + 6 < n && s[end] === "\\" && s[end + 1] === "u") {
+        const low = hex4(end + 2, end + 1)
+        if (low >= 0xdc00 && low <= 0xdfff) end += 6
+      }
+    }
+  }
+  const number = (start: number): number => {
+    let idx = start
+    if (s[idx] === "-") {
+      idx++
+      if (idx >= n) throw new JsonStop(start)
+    }
+    const first = s[idx]
+    if (is_digit(first) && first !== "0") {
+      idx++
+      while (is_digit(s[idx])) idx++
+    } else if (first === "0") {
+      idx++
+    } else {
+      throw new JsonStop(start)
+    }
+    if (idx < n - 1 && s[idx] === "." && is_digit(s[idx + 1])) {
+      idx += 2
+      while (is_digit(s[idx])) idx++
+    }
+    if (idx < n - 1 && (s[idx] === "e" || s[idx] === "E")) {
+      const e_start = idx
+      idx++
+      if (idx < n - 1 && (s[idx] === "-" || s[idx] === "+")) idx++
+      while (is_digit(s[idx])) idx++
+      if (!is_digit(s[idx - 1])) idx = e_start
+    }
+    return idx
+  }
+  const container = (start: number, close: string, kind: string): number => {
+    let idx = space(start)
+    if (idx < n && s[idx] === close) return idx + 1
+    while (true) {
+      if (close === "}") {
+        if (idx >= n || s[idx] !== "\"") {
+          throw new JsonFailure("Expecting property name enclosed in double quotes", idx)
+        }
+        idx = space(string(idx + 1))
+        if (idx >= n || s[idx] !== ":") throw new JsonFailure("Expecting ':' delimiter", idx)
+        idx = space(idx + 1)
+      }
+      idx = space(value(idx))
+      if (idx < n && s[idx] === close) return idx + 1
+      if (idx >= n || s[idx] !== ",") throw new JsonFailure("Expecting ',' delimiter", idx)
+      const comma = idx
+      idx = space(idx + 1)
+      if (idx < n && s[idx] === close) throw new JsonFailure(`Illegal trailing comma before end of ${kind}`, comma)
+    }
+  }
+  const value = (idx: number): number => {
+    if (idx >= n) throw new JsonStop(idx)
+    const c = s[idx]
+    if (c === "\"") return string(idx + 1)
+    if (c === "{") return container(idx + 1, "}", "object")
+    if (c === "[") return container(idx + 1, "]", "array")
+    for (const constant of ["null", "true", "false", "NaN", "Infinity", "-Infinity"]) {
+      if (c === constant[0] && word(idx, constant)) return idx + constant.length
+    }
+    return number(idx)
+  }
+  if (s[0] === "﻿") return new JsonFailure("Unexpected UTF-8 BOM (decode using utf-8-sig)", 0)
+  try {
+    const end = space(value(space(0)))
+    return end === n ? null : new JsonFailure("Extra data", end)
+  } catch (error) {
+    if (error instanceof JsonStop) return new JsonFailure("Expecting value", error.pos)
+    if (error instanceof JsonFailure) return error
+    throw error
+  }
+}
+
+export const json_error = (text: string): string | null => {
+  const chars = Array.from(text)
+  let failure: JsonFailure | null
+  try {
+    failure = json_scan(chars)
+  } catch {
+    return null
+  }
+  if (failure === null) return null
+  const before = chars.slice(0, failure.pos)
+  const line = before.filter((c) => c === "\n").length + 1
+  const column = failure.pos - before.lastIndexOf("\n")
+  return `${failure.message}: line ${line} column ${column} (char ${failure.pos})`
+}
