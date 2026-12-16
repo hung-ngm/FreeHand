@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Cause from "effect/Cause"
@@ -403,5 +403,58 @@ it.effect("test_cancel_cuts_urllib_and_anthropic_during_ttft_before_headers_arri
         expect(saved(h, tmp_path)).toEqual(interrupt_fixture("before_headers"))
         expect(meta(h).status).toBe("idle")
       }).pipe(Effect.provide(agent_layer(h, client)))
+    }))
+  ))
+
+it.effect("test_cancel_cuts_websocket_during_handshake", () =>
+  temporary((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const arrived = yield* Deferred.make<void>()
+      const cut = yield* Deferred.make<void>()
+      const listener = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          Bun.listen({
+            hostname: "127.0.0.1",
+            port: 0,
+            socket: {
+              data: () => {
+                Deferred.doneUnsafe(arrived, Effect.void)
+              },
+              close: () => {
+                Deferred.doneUnsafe(cut, Effect.void)
+              }
+            }
+          })
+        ),
+        (server) => Effect.sync(() => server.stop(true))
+      )
+      const d = join(tmp_path, "ws")
+      mkdirSync(d)
+      writeFileSync(
+        join(d, "config.json"),
+        JSON.stringify({
+          model: "gpt-6-astra",
+          provider: "openai-responses",
+          api_base: `http://127.0.0.1:${listener.port}/v1`,
+          auth: "api_key",
+          workdir: tmp_path,
+          mid_turn_steering: "on"
+        })
+      )
+      writeFileSync(join(d, "prompt.md"), "You are a test agent.\n")
+      yield* Effect.gen(function*() {
+        const agent = yield* Agent.make(d)
+        agent.steerable = true
+        yield* agent.start()
+        const turn = yield* Effect.forkChild(agent.submit("hello ws"))
+        yield* Deferred.await(arrived)
+        const t0 = performance.now()
+        yield* Fiber.interrupt(turn)
+        const exit = yield* Fiber.await(turn)
+        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+        expect(performance.now() - t0).toBeLessThan(2000)
+        expect(agent._ws_off).toBe(false)
+        yield* Deferred.await(cut)
+      }).pipe(Effect.provide(agent_layer(d, new FakeChat([]).client, { OPENAI_API_KEY: "test-key" })))
     }))
   ))

@@ -258,6 +258,23 @@ it.effect("test_explicit_wait_cap_overrides_network_recovery", () =>
     })
   ))
 
+it.effect("test_websocket_exhaustion_switches_transport_once", () =>
+  runner(({ agent, events, sends, script }) =>
+    Effect.gen(function*() {
+      agent.cfg.stream_max_retries = 1
+      const broken = (agent: runtime.Agent) => {
+        agent._last_transport = agent._ws_off ? "http" : "websocket"
+        return new providers.StreamInterrupted({ message: "dropped" })
+      }
+      script([broken, broken, broken, broken])
+      const [exit, waits] = yield* clocked(agent.call_model())
+      failure(exit)
+      expect(agent._ws_off && sends.length === 4).toBe(true)
+      expect(events.filter(([kind]) => kind === "transport_fallback").length).toBe(1)
+      approx(waits, [.2, .2])
+    })
+  ))
+
 it.effect("test_failure_after_http_headers_uses_stream_retries", () =>
   Effect.forEach([network("reset", "stream reset"), network("other", "stream reset")], (error) =>
     runner(({ agent, events, sends, script }) =>

@@ -140,6 +140,18 @@ it("test_minimax_m4_keeps_gateway_routing_and_request_overrides", () => {
   expect(chat.body(direct).reasoning_effort).toBe("low")
 })
 
+it("test_future_model_generations_preserve_capabilities_without_hardcoded_bumps", () => {
+  expect(new providers.Responses().steerable(_dummy_agent("gpt-7-astra", "https://api.openai.com/v1"))).toBe(true)
+  expect(new providers.Responses().steerable(_dummy_agent("gpt-4o", "https://api.openai.com/v1"))).toBe(false)
+  expect(providers.takes_system("claude-opus-6")).toBe(true)
+  expect(providers.takes_system("my-gw-claude-sonnet-6-5")).toBe(true)
+  expect(providers.takes_system("claude-3-5-sonnet")).toBe(false)
+  for (const slug of ["deepseek-v5-pro", "kimi-k4", "glm-6", "qwen5-max", "minimax-m4"]) {
+    const [send_r] = providers._chat_sends_reasoning("auto", "proxy.local", slug, [])
+    expect(send_r, `expected interleaved reasoning for ${slug}`).toBe(true)
+  }
+})
+
 it("test_mistral_normalizes_tool_ids_and_bridges_tool_to_user_turn", () => {
   const items: Array<Dict> = [
     { role: "user", content: "hi" },

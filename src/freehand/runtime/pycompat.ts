@@ -468,15 +468,92 @@ export const sha256_hex = (data: Uint8Array): string => {
   return hash.map((word) => word.toString(16).padStart(8, "0")).join("")
 }
 
-export const urlsplit = (url: string): { readonly netloc: string; readonly path: string } => {
+export const urlsplit = (url: string): {
+  readonly scheme: string
+  readonly netloc: string
+  readonly path: string
+  readonly query: string
+} => {
   let start = 0
   while (start < url.length && url.charCodeAt(start) <= 0x20) start++
   const cleaned = url.slice(start).replace(/[\t\r\n]/g, "")
   const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(cleaned)
   const rest = scheme ? cleaned.slice(scheme[0].length) : cleaned
   const netloc = rest.startsWith("//") ? rest.slice(2).split(/[/?#]/, 1)[0]! : ""
-  const path = (rest.startsWith("//") ? rest.slice(2 + netloc.length) : rest).split(/[?#]/, 1)[0]!
-  return { netloc, path }
+  const after = rest.startsWith("//") ? rest.slice(2 + netloc.length) : rest
+  const path = after.split(/[?#]/, 1)[0]!
+  const tail = after.slice(path.length)
+  const query = tail.startsWith("?") ? tail.slice(1).split("#", 1)[0]! : ""
+  return { scheme: scheme ? scheme[0].slice(0, -1).toLowerCase() : "", netloc, path, query }
+}
+
+const hostinfo = (netloc: string): readonly [string, string | null] => {
+  const info = netloc.slice(netloc.lastIndexOf("@") + 1)
+  const open = info.indexOf("[")
+  let port: string
+  if (open >= 0) {
+    const bracketed = info.slice(open + 1)
+    const close = bracketed.indexOf("]")
+    const after = close >= 0 ? bracketed.slice(close + 1) : ""
+    const colon = after.indexOf(":")
+    port = colon >= 0 ? after.slice(colon + 1) : ""
+    return [close >= 0 ? bracketed.slice(0, close) : bracketed, port || null]
+  }
+  const colon = info.indexOf(":")
+  port = colon >= 0 ? info.slice(colon + 1) : ""
+  return [colon >= 0 ? info.slice(0, colon) : info, port || null]
+}
+
+export const urlparse_port = (url: string): number | null => {
+  const port = hostinfo(urlsplit(url).netloc)[1]
+  if (port === null) return null
+  if (!/^[0-9]+$/.test(port)) {
+    throw py_error("ValueError", `Port could not be cast to integer value as ${py_repr(port)}`)
+  }
+  const number = Number(port)
+  if (number > 65535) throw py_error("ValueError", "Port out of range 0-65535")
+  return number
+}
+
+export const urlparse_userinfo = (url: string): readonly [username: string | null, password: string | null] => {
+  const { netloc } = urlsplit(url)
+  const at = netloc.lastIndexOf("@")
+  if (at < 0) return [null, null]
+  const userinfo = netloc.slice(0, at)
+  const colon = userinfo.indexOf(":")
+  return colon < 0 ? [userinfo, null] : [userinfo.slice(0, colon), userinfo.slice(colon + 1)]
+}
+
+export const unquote = (text: string): string =>
+  text.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) =>
+    utf8_decode(Uint8Array.from(run.slice(1).split("%"), (hex) => Number.parseInt(hex, 16)), "replace"))
+
+export const latin1_decode = (bytes: Uint8Array): string => {
+  let out = ""
+  for (const byte of bytes) out += String.fromCharCode(byte)
+  return out
+}
+
+export const py_split = (text: string): Array<string> => {
+  const stripped = py_strip(text)
+  return stripped === "" ? [] : stripped.split(new RegExp(`[${WHITESPACE}]+`))
+}
+
+const ERRNO: Record<string, readonly [linux: number, darwin: number, text: string]> = {
+  ECONNREFUSED: [111, 61, "Connection refused"],
+  ECONNRESET: [104, 54, "Connection reset by peer"],
+  ENETUNREACH: [101, 51, "Network is unreachable"],
+  EHOSTUNREACH: [113, 65, "No route to host"],
+  ENETDOWN: [100, 50, "Network is down"],
+  EPIPE: [32, 32, "Broken pipe"],
+  ETIMEDOUT: [110, 60, "Connection timed out"]
+}
+
+export const errno_text = (code: string): string | null => {
+  const known = ERRNO[code]
+  if (known === undefined) return null
+  const [linux, darwin, text] = known
+  return `[Errno ${process.platform === "darwin" ? darwin : linux}] ${text}`
 }
 
 export const urlparse_hostname = (url: string): string | null => {

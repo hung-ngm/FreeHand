@@ -14,6 +14,7 @@ import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
+import { FakeResponsesWS } from "./fake_ws.ts"
 import { agent_layer, clocked, FakeResponses, make_session, say, transcript } from "./fakes.ts"
 
 const PING = "event: ping\ndata: {\"type\": \"ping\"}\n\n"
@@ -142,6 +143,28 @@ it.effect("test_a_stream_of_only_keepalives_times_out_and_is_retried", () =>
       ),
     { discard: true }
   ))
+
+it.effect("test_a_websocket_that_only_pings_times_out_and_is_retried", () =>
+  temporary((tmp_path) => {
+    const srv = new FakeResponsesWS([[say("done")]])
+    const scripted = srv.on_message
+    srv.on_message = (peer, msg) => {
+      if (peer !== srv.peers[0]) return scripted(peer, msg)
+      peer.send({ type: "response.created", response: { id: "resp0" } })
+      peer.beats = SERVER_GIVES_UP_S * 1000 / BEAT_MS
+    }
+    const h = make_session(tmp_path, srv.url, { mid_turn_steering: true, stream_idle_timeout_ms: 300 })
+    return Effect.gen(function*() {
+      const agent = yield* runtime.Agent.make(h)
+      yield* agent.start()
+      agent.steerable = true
+      const [exit] = yield* clocked(agent.submit("hi"))
+      expect(exit).toEqual(Exit.succeed(["replied", "done"]))
+      const first = srv.peers[0]!
+      expect(first.client_closed && first.beats > 0).toBe(true)
+      expect(srv.peers.length === 2 && srv.creates.length === 1 && srv.http.length === 0).toBe(true)
+    }).pipe(Effect.provide(agent_layer(h, srv.client, {}, srv.dialer)))
+  }))
 
 it.effect("test_a_slow_reply_between_keepalives_is_not_cut", () =>
   temporary((tmp_path) =>
