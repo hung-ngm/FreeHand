@@ -1,7 +1,9 @@
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
-import { getenv, path_join, pure_path, user_home } from "./pycompat.ts"
+import { field, getenv, isDict, loads, path_join, pure_path, py_or, user_home } from "./pycompat.ts"
+
+export const USAGE_URL = "https://chatgpt.com/settings/usage"
 
 const _PRIVATE_HOMES = new Set<string>()
 
@@ -19,3 +21,16 @@ export const home: Effect.Effect<string, never, FileSystem.FileSystem> = Effect.
   }
   return path
 })
+
+export const error_code = (body: string): unknown => {
+  let data: unknown
+  try {
+    data = loads(body)
+  } catch {
+    return null
+  }
+  if (!isDict(data)) return null
+  const err = field(data, "error")
+  if (isDict(err)) return py_or(field(err, "code"), field(err, "type"))
+  return typeof err === "string" ? err : field(data, "code")
+}

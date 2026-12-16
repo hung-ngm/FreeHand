@@ -1,0 +1,4 @@
+<time> start: model=fake effort=high api=http://<server>
+<time> model call failed (HTTP 429); retrying in 1s (stream retry 1)
+<time> turn 1 | context 1,001 tokens | total in 1,001 (cached 800) out 30 | $0.00 | <minutes> min elapsed | 0 tool calls | 3 items
+<time> finished: done after 1 turns, $0.00

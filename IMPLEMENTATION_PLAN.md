@@ -256,7 +256,7 @@ which ports the backoff; until then no model call waits.
 
 ### 08: Retry and failure policy
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** a failed model call is retried or reported exactly as today for every class of failure, with the same
 waits, the same limits and the same message to the person.
@@ -275,11 +275,11 @@ waits, the same limits and the same message to the person.
 
 **Verify**
 
-- [ ] Translated failure tests pass, each driven by the test clock.
-- [ ] Passes conformance: HTTP 429 with a server delay; HTTP 500 then success; a non-retryable code; a dropped
+- [x] Translated failure tests pass, each driven by the test clock.
+- [x] Passes conformance: HTTP 429 with a server delay; HTTP 500 then success; a non-retryable code; a dropped
       connection then success; an unreadable response twice.
-- [ ] For each, the number of requests and the journal's retry entries match Python's.
-- [ ] Interrupting during a backoff wait ends the turn as interrupted with no further request, and an interrupt
+- [x] For each, the number of requests and the journal's retry entries match Python's.
+- [x] Interrupting during a backoff wait ends the turn as interrupted with no further request, and an interrupt
       wins over a stream failure that arrives with it (`test_retry.py`: `test_cancel_interrupts_the_network_wait`,
       `test_cancellation_takes_precedence_over_a_concurrent_stream_failure`).
 

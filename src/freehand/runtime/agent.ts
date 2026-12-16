@@ -4,21 +4,28 @@ import * as BunHttpClient from "@effect/platform-bun/BunHttpClient"
 import * as BunPath from "@effect/platform-bun/BunPath"
 import * as BunRuntime from "@effect/platform-bun/BunRuntime"
 import * as BunStdio from "@effect/platform-bun/BunStdio"
+import * as Cause from "effect/Cause"
 import * as Clock from "effect/Clock"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Digest from "effect/crypto/Digest"
+import * as Data from "effect/Data"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
 import * as Layer from "effect/Layer"
+import * as Match from "effect/Match"
 import * as Option from "effect/Option"
 import type * as PlatformError from "effect/PlatformError"
 import * as Predicate from "effect/Predicate"
+import * as Pull from "effect/Pull"
+import * as Random from "effect/Random"
+import * as Result from "effect/Result"
 import * as ChildProcess from "effect/process/ChildProcess"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Runtime from "effect/Runtime"
+import * as Schedule from "effect/Schedule"
 import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
 import { version } from "../../../package.json"
@@ -36,12 +43,14 @@ import {
   field,
   float_,
   format_fixed,
+  format_g,
   getenv,
   getpwuid,
   group_thousands,
   is_number,
   isDict,
   json_error,
+  json_prefix,
   loads,
   path_join,
   pure_path,
@@ -62,6 +71,8 @@ import {
   signal_number,
   truthy,
   unported,
+  urlparse_hostname,
+  urlsplit,
   utf8_decode,
   utf8_encode,
   which
@@ -73,6 +84,29 @@ export const StreamInterrupted = _providers.StreamInterrupted
 export const iter_sse = _providers.iter_sse
 
 export const VERSION: string = version
+export const RETRY_DELAY_S = 0.2
+export const CONNECTION_RETRY_DELAY_S = 5.0
+export const NON_RETRYABLE_CODES: ReadonlySet<unknown> = new Set([
+  "subscription_sharing_usage_limit_exceeded",
+  "subscription_sharing_user_not_eligible",
+  "subscription_sharing_unsupported_capability",
+  "subscription_sharing_route_not_supported",
+  "subscription_sharing_invalid_user",
+  "chatpass_v2_scope_not_authorized",
+  "chatpass_v2_invalid_authorization_context",
+  "insufficient_quota",
+  "quota_exceeded",
+  "usage_limit_reached",
+  "billing_hard_limit_reached",
+  "invalid_api_key",
+  "authentication_error",
+  "permission_error",
+  "invalid_request_error",
+  "context_length_exceeded",
+  "model_not_found",
+  "content_policy_violation"
+])
+export const USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 export const H: Effect.Effect<string> = Effect.map(
   getenv("FREEHAND_SESSION"),
   (value) => pure_path(value ?? "/freehand")
@@ -403,6 +437,19 @@ export const plan_signs = (cfg: Dict): Effect.Effect<boolean> =>
   })
 
 export const REQUIRED_ARGS: Record<string, ReadonlyArray<string>> = { bash: ["command"] }
+const CONTEXT_FULL = new RegExp(
+  "context (length|window)|maximum context|prompt is too long|input token count.*exceeds|" +
+    "exceeded the model's context size",
+  "i"
+)
+export const NO_RESULT =
+  "[harness] this tool call has no result: the agent process stopped before it returned"
+export const UNPAIRED = new RegExp(
+  "`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|" +
+    "must be followed by tool messages responding to each|number of function response parts|" +
+    "not the same number of function calls and responses",
+  "i"
+)
 
 export const invalid_arguments = (name: unknown, args: unknown): string | null => {
   if (!isDict(args)) return `${py_str(name)}: arguments must be a JSON object; nothing was run`
@@ -428,6 +475,157 @@ export const truncate_middle = (text: string, limit: number, full_path: string |
   const where = full_path ? `; full output: ${full_path}` : ""
   return py_head(text, head) + `\n…[${removed} chars truncated${where}]…\n` + py_tail(text, tail)
 }
+
+export class ModelError extends Data.TaggedError("ModelError")<{ readonly status: number; readonly body: string }> {
+  readonly code: unknown = _auth.error_code(this.body)
+  retried_s = 0
+
+  override get message(): string {
+    return this.status ? `HTTP ${this.status}: ${py_head(this.body, 2000)}` : py_head(this.body, 2000)
+  }
+
+  rejects_transcript_edit(): boolean {
+    if (this.status === 400) return true
+    if (this.status === 422) {
+      const message = error_detail(this.body)
+      return /\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.content)?(?=\s|:|$)/i.test(message) &&
+        /\b(?:missing field|invalid type|unknown variant|unknown field)\b/i.test(message)
+    }
+    if (this.status !== 200 || !(this.code === "validation_error" || this.code === "invalid_request_error")) {
+      return false
+    }
+    const message = error_detail(this.body)
+    return message.toLowerCase().includes("no tool call found for function call output") || UNPAIRED.test(message)
+  }
+}
+
+export const image_input_error = (body: string): boolean =>
+  new RegExp(
+    "input_image image_url normalization error|\\binvalid_image(?:_[a-z]+)?\\b|" +
+      "\\binvalid image\\b|\\bimage data\\b.*\\b(?:invalid|valid image|decode)\\b",
+    "i"
+  ).test(body)
+
+export const _connection_problem = (
+  exc: _providers.NetworkError | _providers.StreamInterrupted | null
+): string => {
+  if (exc === null) return "no answer"
+  return Match.valueTags(exc, {
+    StreamInterrupted: () => "the connection was cut before the reply was finished",
+    NetworkError: (error) => {
+      switch (error.kind) {
+        case "timeout":
+          return "the service did not answer in time"
+        case "refused":
+          return "the connection was refused (is the service running at that address?)"
+        case "dns":
+          return "the service's address could not be found (DNS); check the network or api_base"
+        case "closed":
+          return `the connection failed (RemoteDisconnected: ${error.text})`
+        case "reset":
+          return `the connection failed (ConnectionResetError: ${error.text})`
+        default:
+          return `could not reach the service: ${error.text}`
+      }
+    }
+  })
+}
+
+export const LOCAL_REFUSED_TRIES = 3
+
+export const refused_here = (exc: _providers.NetworkError, api_base: unknown): boolean => {
+  const refused = exc.kind === "refused" || /connection refused|errno 61|errno 111/.test(exc.text.toLowerCase())
+  const host = (urlparse_hostname(py_str(py_or(api_base, ""))) ?? "").toLowerCase()
+  return refused && (["localhost", "::1", "0.0.0.0"].includes(host) || host.startsWith("127."))
+}
+
+export const error_detail = (body: string): string => {
+  const text = py_strip(body || "")
+  let data: unknown
+  try {
+    data = loads(text)
+  } catch {
+    data = null
+  }
+  if (Array.isArray(data) && data.length > 0) data = data[0]
+  if (isDict(data)) {
+    const inner = field(data, "error", data)
+    if (typeof inner === "string") return _innermost(inner)
+    if (isDict(inner)) {
+      for (const key of ["message", "detail", "error_description"]) {
+        const value = field(inner, key)
+        if (typeof value === "string" && py_strip(value)) return _innermost(value)
+      }
+    }
+    const detail = field(data, "detail")
+    if (typeof detail === "string") return _innermost(detail)
+  }
+  const title = /<title>(.*?)<\/title>/is.exec(text)
+  if (title) return py_head(py_strip(title[1]!), 200)
+  return py_head(py_strip(text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ")), 400) || "no details"
+}
+
+const _innermost = (message: string): string => {
+  const start = message.indexOf("{")
+  if (start >= 0) {
+    let inner: unknown
+    try {
+      inner = json_prefix(message.slice(start))
+    } catch {
+      inner = null
+    }
+    if (isDict(inner) || Array.isArray(inner)) {
+      const deeper = error_detail(dumps(inner))
+      if (deeper !== "no details" && !deeper.startsWith("{")) return deeper
+    }
+  }
+  return py_head(py_strip(message.replace(/\s+/g, " ")), 400)
+}
+
+export const retry_delay = (attempt: number): Effect.Effect<number> =>
+  Effect.map(Random.nextBetween(0.9, 1.1), (jitter) => RETRY_DELAY_S * 2 ** Math.min(attempt, 32) * jitter)
+
+export const connection_failure = (exc: _providers.NetworkError): boolean =>
+  ["refused", "dns", "unreachable", "closed", "reset"].includes(exc.kind)
+
+interface Retry {
+  readonly attempt: number
+  readonly wait: number
+}
+
+const counted = <In>(
+  wait: (attempt: number, input: In) => Effect.Effect<number>,
+  limit: number | null = null
+): Schedule.Schedule<Retry, In> =>
+  Schedule.fromStepWithMetadata(Effect.succeed(
+    (meta: Schedule.InputMetadata<In>): Pull.Pull<[Retry, Duration.Duration], never, Retry> => {
+      const attempt = meta.attempt - 1
+      if (limit !== null && attempt >= limit) return Cause.done({ attempt, wait: 0 })
+      return Effect.map(wait(attempt, meta.input), (seconds) => [{ attempt, wait: seconds }, Duration.zero])
+    }
+  ))
+
+const retry_budget = (limit: number): Schedule.Schedule<Retry, number | null> =>
+  counted((attempt, advice) => advice !== null ? Effect.succeed(advice) : retry_delay(attempt), limit)
+
+const connection_backoff: Schedule.Schedule<Retry, unknown> = counted((attempt) =>
+  Effect.succeed(Math.min(CONNECTION_RETRY_DELAY_S * 2 ** Math.min(attempt, 4), 60.0))
+)
+
+const one_unreadable_reply: Schedule.Schedule<number> = Schedule.recurs(1)
+
+const next_retry = <Out, In>(
+  step: (input: In) => Pull.Pull<Schedule.Metadata<Out, In>, never, Out>,
+  input: In
+): Effect.Effect<Out | null> =>
+  step(input).pipe(Effect.map((meta) => meta.output), Pull.catchDone(() => Effect.succeed(null)))
+
+const interrupts_first = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+  Effect.catchCauseIf(
+    effect,
+    (cause) => Cause.hasInterrupts(cause) && Cause.hasFails(cause),
+    (cause) => Effect.failCause(Cause.fromReasons(cause.reasons.filter(Cause.isInterruptReason)))
+  )
 
 const exit_code = (status: ChildProcessSpawner.ExitStatus): number =>
   status._tag === "Exited" ? status.code : -signal_number(status.signal)
@@ -478,6 +676,9 @@ const descriptor = (file: FileSystem.File): Effect.Effect<number> =>
 
 export type ToolServices = FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 
+type Gave = ModelError | _providers.NetworkError | _providers.StreamInterrupted | null
+type CallError = _providers.SendError | ModelError
+
 type Listener = (kind: string, data: Dict) => void
 
 export class Agent implements _providers.SendAgent, _compaction.CompactionAgent {
@@ -512,6 +713,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   _no_stream_options = false
   _response_started = false
   _retry_waited = 0
+  login_hint = "`freehand login`"
 
   constructor(root: string, t0: number, session_id: string, user: string) {
     this.h = root
@@ -853,23 +1055,263 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     })
   }
 
+  _retry_limit(key: string): number {
+    const value = field(this.cfg, key)
+    return Math.min(100, Math.max(0, py_int(value === null ? DEFAULT_CONFIG[key] : value)))
+  }
+
+  _backoff(
+    wait: number,
+    reason: string,
+    attempt: number,
+    status: number | null = null,
+    detail = "",
+    { layer = "stream", max_retries = null }: { readonly layer?: string; readonly max_retries?: number | null } = {}
+  ): Effect.Effect<boolean, never, FileSystem.FileSystem | Stdio.Stdio> {
+    return Effect.gen({ self: this }, function*() {
+      const budget = field(this.cfg, "retry_budget_s")
+      if (budget !== null && this._retry_waited + wait > py_float(budget)) return false
+      yield* this.log(`model call failed (${reason}); retrying in ${format_g(wait)}s (${layer} retry ${attempt + 1})`)
+      this.observe("retry", {
+        reason,
+        status,
+        wait_s: float_(wait),
+        attempt: attempt + 1,
+        detail: py_head(detail, 2000),
+        layer,
+        max_retries,
+        retry_at: float_((yield* now) + wait),
+        waiting_for_network: layer === "connection"
+      })
+      yield* Effect.sleep(Duration.seconds(wait))
+      this._retry_waited += wait
+      if (status === 429 || (status !== null && status >= 500)) {
+        this.meta.throttle_waits = (this.meta.throttle_waits as number) + 1
+        this.meta.throttle_wait_s = float_(py_float(this.meta.throttle_wait_s) + wait)
+      }
+      return true
+    })
+  }
+
+  _request_policy(): Schedule.Schedule<
+    void,
+    _providers.SendError,
+    ModelError | _providers.StreamInterrupted,
+    FileSystem.FileSystem | Stdio.Stdio
+  > {
+    return Schedule.fromStepWithMetadata(Effect.gen({ self: this }, function*() {
+      const limit = this._retry_limit("request_max_retries")
+      const budget = yield* Schedule.toStepWithMetadata(retry_budget(limit))
+      const again = Effect.succeed<[void, Duration.Duration]>([undefined, Duration.zero])
+      return (meta: Schedule.InputMetadata<_providers.SendError>) =>
+        Match.valueTags(meta.input, {
+          HTTPStatusError: (exc) =>
+            Effect.gen({ self: this }, function*() {
+              const err = new ModelError({ status: exc.status, body: exc.body })
+              if (exc.status < 500 || NON_RETRYABLE_CODES.has(err.code) || _compaction.overflow(err)) {
+                return yield* Cause.done()
+              }
+              const retry = yield* next_retry(budget, exc.retry_after)
+              if (retry === null) return yield* Cause.done()
+              const reason = `HTTP ${exc.status}`
+              const detail = error_detail(exc.body)
+              const options = { layer: "request", max_retries: limit }
+              if (!(yield* this._backoff(retry.wait, reason, retry.attempt, exc.status, detail, options))) {
+                return yield* Effect.flatMap(this._gave_up(err), Effect.fail)
+              }
+              return yield* again
+            }),
+          NetworkError: (exc) =>
+            Effect.gen({ self: this }, function*() {
+              const problem = _connection_problem(exc)
+              if (exc.kind === "certificate") return yield* new ModelError({ status: 0, body: problem })
+              if (this._response_started) return yield* new _providers.StreamInterrupted({ message: problem })
+              const local = refused_here(exc, field(this.cfg, "api_base"))
+              if (local && meta.attempt - 1 >= LOCAL_REFUSED_TRIES - 1) {
+                return yield* Effect.flatMap(this._gave_up(exc, true), Effect.fail)
+              }
+              const retry = yield* next_retry(budget, null)
+              if (retry === null) return yield* Cause.done()
+              const options = { layer: "request", max_retries: local ? Math.min(limit, 2) : limit }
+              if (!(yield* this._backoff(retry.wait, problem, retry.attempt, null, "", options))) {
+                return yield* Effect.flatMap(this._gave_up(exc), Effect.fail)
+              }
+              return yield* again
+            }),
+          StreamFailure: () => Cause.done(),
+          StreamInterrupted: () => Cause.done(),
+          JSONDecodeError: () => Cause.done()
+        })
+    }))
+  }
+
   _send_request(
     token: string | null,
     kind: string
-  ): Effect.Effect<Dict, never, FileSystem.FileSystem | HttpClient.HttpClient> {
-    return this._send_once(token, kind).pipe(
-      Effect.catch((exc) =>
-        Effect.sync(() => unported(8, `retrying or reporting a failed model call (${exc.message})`))
-      )
-    )
+  ): Effect.Effect<
+    Dict,
+    _providers.SendError | ModelError,
+    FileSystem.FileSystem | HttpClient.HttpClient | Stdio.Stdio
+  > {
+    return Effect.retry(interrupts_first(this._send_once(token, kind)), this._request_policy())
   }
 
-  call_model(): Effect.Effect<Dict, never, FileSystem.FileSystem | HttpClient.HttpClient> {
+  _gave_up(last: Gave, local = false): Effect.Effect<ModelError, never, FileSystem.FileSystem | Stdio.Stdio> {
+    return Effect.gen({ self: this }, function*() {
+      const waited = `after retrying for ${format_fixed(this._retry_waited, 0)}s`
+      let err: ModelError
+      if (Predicate.isTagged(last, "ModelError")) {
+        err = new ModelError({ status: last.status, body: last.body })
+      } else if (local) {
+        const where = urlsplit(py_str(py_or(field(this.cfg, "api_base"), "")))
+        err = new ModelError({
+          status: 0,
+          body: `nothing is listening at ${where.netloc || where.path} (the connection was refused). ` +
+            "That address is on this machine: start the server there (a gateway such as LiteLLM, " +
+            "or Ollama), or point api_base at the right port. Not retried for longer, because " +
+            "waiting does not start a server"
+        })
+      } else {
+        err = new ModelError({ status: 0, body: _connection_problem(last) })
+      }
+      err.retried_s = this._retry_waited
+      yield* this.log(`model call failed ${waited}: ${err.message}`)
+      return err
+    })
+  }
+
+  failure_text(exc: ModelError): string {
+    const host = urlparse_hostname(py_str(py_or(field(this.cfg, "api_base"), ""))) ?? "the service"
+    let detail = exc.status ? error_detail(exc.body) : exc.body
+    if (!(/[.!?]$/.test(detail) || /https?:\/\/\S+$/.test(detail))) detail += "."
+    const chatgpt = field(this.meta, "auth") === "chatgpt"
+    const env = _providers.key_env(this.cfg, this.provider)
+    const retried = exc.retried_s ? `, still after retrying for ${format_fixed(exc.retried_s, 0)}s` : ""
+    const status = exc.status
+    if (status === 0) return `No answer from ${host}${retried}: ${detail}`
+    if (status === 401 && this.provider.name === _providers.COPILOT) {
+      return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
+    }
+    if (status === 401) {
+      if (!chatgpt && !env) {
+        return `${host} asked for an API key and none was sent (HTTP 401): ${detail} Name the variable that ` +
+          "holds the key for this address with --api-key-env (or \"api_key_env\" in config.json)."
+      }
+      const fix = chatgpt
+        ? `Run ${this.login_hint} to sign in again.`
+        : `Check the key in $${env}, or save a new one with ${this.login_hint}.`
+      return `${host} did not accept the ${chatgpt ? "ChatGPT sign-in" : "API key"} (HTTP 401): ${detail} ${fix}`
+    }
+    if (status === 402 || exc.code === "insufficient_quota") {
+      return `${host} says the account has no credit or quota left (HTTP ${status}): ${detail}`
+    }
+    if (status === 403) return `${host} refused the request (HTTP 403): ${detail}`
+    if (status === 404) {
+      return `${host} does not know the model ${py_str(field(this.cfg, "model"))} or the address (HTTP 404): ` +
+        `${detail} Pick another model with /model, or check api_base.`
+    }
+    if (status === 413) return `The request is too large for ${host} (HTTP 413): ${detail}`
+    if (status === 429) return `${host} is limiting requests from this account (HTTP 429)${retried}: ${detail}`
+    if (status >= 500) return `${host} is failing (HTTP ${status})${retried}: ${detail}`
+    if (status === 200) return `${host} sent a reply that could not be read${retried}: ${detail}`
+    return `${host} answered HTTP ${status}: ${detail}`
+  }
+
+  _call_policy(): Schedule.Schedule<Gave, CallError, ModelError, FileSystem.FileSystem | Stdio.Stdio> {
+    return Schedule.fromStepWithMetadata(Effect.gen({ self: this }, function*() {
+      const limit = this._retry_limit("stream_max_retries")
+      const stream = yield* Schedule.toStepWithMetadata(retry_budget(limit))
+      const connection = yield* Schedule.toStepWithMetadata(connection_backoff)
+      const unreadable = yield* Schedule.toStepWithMetadata(one_unreadable_reply)
+      let last: Gave = null
+      const again = (): Pull.Pull<[Gave, Duration.Duration], never, Gave> => Effect.succeed([last, Duration.zero])
+      const retry = (advice: number | null, reason: string, status: number | null, detail: string) =>
+        Effect.gen({ self: this }, function*() {
+          const next = yield* next_retry(stream, advice)
+          if (next === null) return yield* Cause.done(last)
+          if (!(yield* this._backoff(next.wait, reason, next.attempt, status, detail, { max_retries: limit }))) {
+            return yield* Cause.done(last)
+          }
+          return yield* again()
+        })
+      return (meta: Schedule.InputMetadata<CallError>) =>
+        Match.valueTags(meta.input, {
+          ModelError: (exc) => Effect.fail(exc),
+          JSONDecodeError: (exc) =>
+            Effect.gen({ self: this }, function*() {
+              const err = new ModelError({
+                status: 200,
+                body: `the API returned a response that could not be parsed (${exc.message})`
+              })
+              last = err
+              if ((yield* next_retry(unreadable, exc)) === null) return yield* err
+              return yield* retry(null, "the response could not be read", 200, "")
+            }),
+          HTTPStatusError: (exc) =>
+            Effect.gen({ self: this }, function*() {
+              const err = new ModelError({ status: exc.status, body: exc.body })
+              last = err
+              if (NON_RETRYABLE_CODES.has(err.code)) return yield* err
+              const rate_limit = err.code === "rate_limit_exceeded" || err.code === "rate_limit_error"
+              const advised = (exc.status === 429 || exc.status >= 500) && exc.retry_after !== null
+              if (!(exc.status === 408 || exc.status === 409 || (exc.status === 429 && rate_limit) || advised)) {
+                return yield* Effect.flatMap(this._gave_up(err), Effect.fail)
+              }
+              return yield* retry(exc.retry_after, `HTTP ${exc.status}`, exc.status, error_detail(exc.body))
+            }),
+          StreamFailure: (exc) =>
+            Effect.gen({ self: this }, function*() {
+              const err = new ModelError({ status: exc.code === USAGE_LIMIT_CODE ? 429 : 200, body: exc.body })
+              last = err
+              if (
+                NON_RETRYABLE_CODES.has(exc.code) || image_input_error(exc.body) || _compaction.overflow(err) ||
+                (this.edited_pending && err.rejects_transcript_edit())
+              ) {
+                return yield* err
+              }
+              const overloaded = exc.code === "server_overloaded" || exc.code === "policy_capacity_unavailable"
+              if (overloaded && exc.retry_after === null) return yield* err
+              const reason = `the stream failed (${py_str(exc.code)})`
+              return yield* retry(exc.retry_after, reason, err.status, error_detail(exc.body))
+            }),
+          StreamInterrupted: (exc) => {
+            last = exc
+            return retry(null, _connection_problem(exc), null, exc.message)
+          },
+          NetworkError: (exc) =>
+            Effect.gen({ self: this }, function*() {
+              last = exc
+              const reason = _connection_problem(exc)
+              if (refused_here(exc, field(this.cfg, "api_base"))) {
+                return yield* Effect.flatMap(this._gave_up(exc, true), Effect.fail)
+              }
+              if (!(connection_failure(exc) && truthy(field(this.cfg, "unbounded_connection_retries", true)))) {
+                return yield* retry(null, reason, null, "")
+              }
+              const next = yield* next_retry(connection, exc)
+              const options = { layer: "connection" }
+              if (next === null || !(yield* this._backoff(next.wait, reason, next.attempt, null, reason, options))) {
+                return yield* Cause.done(last)
+              }
+              return yield* again()
+            })
+        })
+    }))
+  }
+
+  call_model(): Effect.Effect<Dict, ModelError, FileSystem.FileSystem | HttpClient.HttpClient | Stdio.Stdio> {
     return Effect.gen({ self: this }, function*() {
       this._retry_waited = 0
-      const [token, kind] = yield* this.credentials(false)
-      this.meta.auth = kind
-      return yield* this._send_request(token, kind)
+      const attempt = Effect.gen({ self: this }, function*() {
+        const [token, kind] = yield* this.credentials(false)
+        this.meta.auth = kind
+        return yield* this._send_request(token, kind)
+      })
+      return yield* Effect.retryOrElse(
+        attempt,
+        this._call_policy(),
+        (_, last) => Effect.flatMap(this._gave_up(last), Effect.fail)
+      )
     })
   }
 
@@ -1066,9 +1508,59 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     })
   }
 
+  model_failed(exc: ModelError): Effect.Effect<readonly [string, string], never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      if (exc.status === 400 && /\beffort\b|\breasoning_effort\b/i.test(exc.body)) {
+        return ["error", this.failure_text(exc)] as const
+      }
+      if (_compaction.overflow(exc)) return unported(18, "compacting the context after it overflowed the window")
+      const fs = yield* FileSystem.FileSystem
+      const last_good = path_join(this.state_dir, "transcript.last_good.json")
+      if (
+        this.edited_pending && exc.rejects_transcript_edit() &&
+        (yield* fs.exists(last_good).pipe(Effect.orElseSucceed(() => false)))
+      ) {
+        return unported(14, "restoring the last accepted transcript after the API rejected an edit")
+      }
+      if (exc.status === 400 && UNPAIRED.test(exc.body) && this.provider.pair_calls(this.items, NO_RESULT)) {
+        return unported(14, "repairing tool calls left without a result")
+      }
+      const image_rejected = (
+        (exc.status === 400 || exc.status === 422) &&
+        (/\b(?:image|vision|multimodal)\b/i.test(exc.body) || image_input_error(exc.body))
+      ) || (exc.status === 200 && image_input_error(exc.body))
+      if (image_rejected && this.provider.strip_images(this.items)) {
+        return unported(17, "removing images the API rejected")
+      }
+      if (
+        exc.status === 400 && /reasoning|encrypted|thinking|signature|thought/i.test(exc.body) &&
+        this.provider.strip_reasoning(this.items)
+      ) {
+        return unported(10, "removing reasoning items the API rejected")
+      }
+      if (exc.code === USAGE_LIMIT_CODE) {
+        return [
+          "stopped_usage_limit",
+          `Usage limit reached on your ChatGPT plan (or on Freehand's share of it). Manage usage: ${_auth.USAGE_URL}`
+        ] as const
+      }
+      if (exc.code === "context_length_exceeded" || CONTEXT_FULL.test(exc.body)) {
+        const context_window = field(this.cfg, "context_window")
+        const window = truthy(context_window) ? ` of ${group_thousands(py_int(context_window))}` : ""
+        return [
+          "context_full",
+          `the context no longer fits the model's window${window} tokens ` +
+          `(last request: ${group_thousands(this.meta.last_context_tokens as number)} tokens before this turn)`
+        ] as const
+      }
+      return ["error", this.failure_text(exc)] as const
+    })
+  }
+
   run_turn(interactive = false): Effect.Effect<readonly [string, string], never, AgentServices> {
     return Effect.gen({ self: this }, function*() {
       const start_turn = this.meta.turn as number
+      let empty_replies = 0
       if (field(this.cfg, "progress_updates") === true) return unported(19, "progress reminders")
       while (true) {
         const m = this.meta
@@ -1094,7 +1586,9 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         }
         this.observe("model_call", { turn: m.turn })
         const checkpoint = truthy(_compaction.settings(this.cfg).enabled) ? _compaction.usage_checkpoint(this) : null
-        const resp = yield* this.call_model()
+        const called = yield* Effect.result(this.call_model())
+        if (Result.isFailure(called)) return yield* this.model_failed(called.failure)
+        const resp = called.success
         this.edited_pending = false
         if (truthy(field(resp, "_steered"))) return unported(11, "messages steered into a running call")
         yield* this.account(resp)
@@ -1103,8 +1597,33 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         const keep_reasoning = truthy(field(this.cfg, "keep_reasoning_items", true))
         const [new_items, calls, reply] = this.provider.digest(resp, keep_reasoning)
         if (calls.length === 0 && !py_strip(reply) && field(resp, "status") !== "incomplete") {
-          return unported(8, "retrying after a reply with no text and no tool calls")
+          empty_replies += 1
+          this.items.push(...new_items.filter((item) => field(item, "role") === "user"))
+          yield* this.save_transcript()
+          yield* this.save_meta()
+          if (empty_replies >= 3) {
+            return [
+              "error",
+              "the model returned no assistant text or tool calls in 3 consecutive responses; " +
+              "no final answer was received"
+            ] as const
+          }
+          yield* this.log(
+            `model returned no assistant text or tool calls; retrying in ${format_g(RETRY_DELAY_S)}s ` +
+              `(${empty_replies}/2)`
+          )
+          this.observe("retry", {
+            reason: "the model sent an empty reply",
+            status: null,
+            wait_s: float_(RETRY_DELAY_S),
+            attempt: empty_replies,
+            max_retries: 2,
+            layer: "empty"
+          })
+          yield* Effect.sleep(Duration.seconds(RETRY_DELAY_S))
+          continue
         }
+        empty_replies = 0
         this.items.push(...new_items)
         if (field(resp, "status") === "incomplete") {
           this.notes.push(`[harness] the model response was cut off: ${dumps(field(resp, "incomplete_details"))}`)

@@ -8,9 +8,11 @@ import * as BunPath from "@effect/platform-bun/BunPath"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Digest from "effect/crypto/Digest"
 import * as Effect from "effect/Effect"
+import type * as Exit from "effect/Exit"
 import * as HttpClient from "effect/http/HttpClient"
 import * as Layer from "effect/Layer"
 import * as Stdio from "effect/Stdio"
+import * as TestClock from "effect/testing/TestClock"
 import { Agent } from "../src/freehand/runtime/agent.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 
@@ -110,6 +112,28 @@ export const until = (ready: () => boolean): Effect.Effect<void> =>
   Effect.gen(function*() {
     while (!ready()) yield* Effect.yieldNow
   })
+
+export const clocked = <A, E, R>(
+  effect: Effect.Effect<A, E, R>
+): Effect.Effect<readonly [Exit.Exit<A, E>, Array<number>], never, R> =>
+  TestClock.testClockWith((clock) =>
+    Effect.gen(function*() {
+      const fiber = yield* Effect.forkChild(effect)
+      const waits: Array<number> = []
+      while (true) {
+        const exit = fiber.pollUnsafe()
+        if (exit !== undefined) return [exit, waits] as const
+        const { sleeps, timestamp } = clock.stateUnsafe()
+        if (sleeps.length === 0) {
+          yield* Effect.yieldNow
+          continue
+        }
+        const deadline = sleeps[0]![0]
+        waits.push((deadline - timestamp) / 1000)
+        yield* clock.setTime(deadline)
+      }
+    })
+  )
 
 const TIMES = /("(?:ts|t0)":\s*)-?\d[\d.eE+-]*/g
 const DURATIONS = /("(?:elapsed_s|latency_s|duration_s|model_latency_s)":\s*)-?\d[\d.eE+-]*/g

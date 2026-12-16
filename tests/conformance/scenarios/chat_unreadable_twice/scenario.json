@@ -1,0 +1,8 @@
+{
+ "provider": "chat",
+ "script": [
+  ["raw", 200, "application/json", "<html>not json</html>"],
+  ["raw", 200, "application/json", "<html>not json</html>"],
+  {"content": "Never sent."}
+ ]
+}

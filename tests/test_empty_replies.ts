@@ -1,0 +1,106 @@
+import { expect, it } from "@effect/vitest"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as runtime from "../src/freehand/runtime/agent.ts"
+import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
+import { FakeChat } from "./fake_providers.ts"
+import { agent_layer, clocked, make_session, meta, transcript } from "./fakes.ts"
+
+const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => mkdtempSync(join(tmpdir(), "freehand-empty-"))),
+    use,
+    (tmp_path) => Effect.sync(() => rmSync(tmp_path, { recursive: true, force: true }))
+  )
+
+const UPSTREAMS = [
+  ["chat-null", {}],
+  ["chat-space", { content: " \n\t" }],
+  ["chat-thinking", { reasoning: "Still thinking." }],
+  ["chat-json", ["json", {}]]
+] as const
+const FINAL = { content: "Finished." }
+const TOOL = { tool_calls: [["bash", { command: "echo checked" }]] } as const
+const CONFIG = { provider: "openai-chat", model: "gw-gemini-4-carbon" }
+
+const ran = <A, E>(exit: Exit.Exit<A, E>): A => {
+  if (!Exit.isSuccess(exit)) throw new Error("the agent failed")
+  return exit.value
+}
+
+const agent_for = (tmp_path: string, srv: FakeChat, config: Dict) => {
+  const h = make_session(tmp_path, srv.url, { auth: "none", ...config })
+  return [h, agent_layer(h, srv.client)] as const
+}
+
+const context = (request: Dict) => JSON.parse(dumps(request.messages)) as unknown
+
+const journal = (h: string) =>
+  readFileSync(join(h, "log", "journal.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Dict)
+
+it.effect("test_empty_reply_after_a_tool_retries_the_same_context_and_keeps_usage", () =>
+  Effect.forEach(UPSTREAMS, ([, empty]) =>
+    temporary((tmp_path) => {
+      const srv = new FakeChat([TOOL, empty, FINAL])
+      const [h, layer] = agent_for(tmp_path, srv, CONFIG)
+      return Effect.gen(function*() {
+        const [exit] = yield* clocked(Effect.flatMap(runtime.Agent.make(h), (agent) => agent.run()))
+        expect(ran(exit)).toBe(0)
+        expect(srv.requests.length).toBe(3)
+        expect(context(srv.requests[1]!)).toEqual(context(srv.requests[2]!))
+        const saved = meta(h)
+        expect(saved.status).toBe("done")
+        expect(saved.finish_summary).toBe("Finished.")
+        expect(saved.bash_calls).toBe(1)
+        expect(saved.model_calls).toBe(3)
+        const records = journal(h)
+        const calls = records.filter((e) => e.kind === "model_call")
+        expect(saved.output_tokens).toBe(calls.reduce((total, e) => total + (e.output_tokens as number), 0))
+        expect(records.filter((e) => e.kind === "assistant").map((e) => e.text)).toEqual(["Finished."])
+      }).pipe(Effect.provide(layer))
+    }), { discard: true }))
+
+it.effect("test_three_empty_replies_fail_instead_of_reporting_success", () =>
+  Effect.forEach(UPSTREAMS.flatMap(([, empty]) => [[empty, false], [empty, true]] as const), ([empty, interactive]) =>
+    temporary((tmp_path) => {
+      const srv = new FakeChat([TOOL, empty, empty, empty, FINAL])
+      const [h, layer] = agent_for(tmp_path, srv, CONFIG)
+      return Effect.gen(function*() {
+        const agent = yield* runtime.Agent.make(h)
+        if (interactive) {
+          yield* agent.start()
+          const [exit] = yield* clocked(agent.submit("check this"))
+          const [status, summary] = ran(exit)
+          expect(status).toBe("error")
+          expect(summary).toContain("no final answer")
+        } else {
+          const [exit] = yield* clocked(agent.run())
+          expect(ran(exit)).toBe(1)
+        }
+        expect(srv.requests.length).toBe(4)
+        expect(context(srv.requests[1]!)).toEqual(context(srv.requests[2]!))
+        expect(context(srv.requests[2]!)).toEqual(context(srv.requests[3]!))
+        const saved = meta(h)
+        expect(saved.status).toBe("error")
+        expect(saved.finish_summary).toContain("3 consecutive responses")
+        expect(saved.bash_calls).toBe(1)
+        expect(saved.model_calls).toBe(4)
+        expect(JSON.stringify(transcript(h))).not.toContain("Finished.")
+      }).pipe(Effect.provide(layer))
+    }), { discard: true }))
+
+it.effect("test_another_tool_resets_the_empty_reply_count", () =>
+  temporary((tmp_path) => {
+    const srv = new FakeChat([{}, {}, TOOL, {}, {}, FINAL])
+    const [h, layer] = agent_for(tmp_path, srv, { provider: "openai-chat" })
+    return Effect.gen(function*() {
+      const [exit] = yield* clocked(Effect.flatMap(runtime.Agent.make(h), (agent) => agent.run()))
+      expect(ran(exit)).toBe(0)
+      expect(srv.requests.length).toBe(6)
+      expect(meta(h).bash_calls).toBe(1)
+      expect(meta(h).finish_summary).toBe("Finished.")
+    }).pipe(Effect.provide(layer))
+  }))

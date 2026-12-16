@@ -1,0 +1,2 @@
+<time> start: model=fake effort=high api=http://<server>
+<time> finished: error after 1 turns, $0.00

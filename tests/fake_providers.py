@@ -117,7 +117,9 @@ class FakeAnthropic(_Server):
 
 class FakeChat(_Server):
     """Each script entry is a dict {"content": str, "tool_calls": [(name, args[, extra])], "reasoning": str,
-    "reasoning_details": list}, ("error", status, payload), ("json", entry), or a callable taking the request body."""
+    "reasoning_details": list}, ("error", status, payload[, headers]), ("json", entry), ("raw", status, content_type,
+    text) for a body sent as it is, ("drop",) to close the connection without an answer, or a callable taking the
+    request body."""
 
     def __init__(self, script, usage=None):
         self.script = list(script)
@@ -127,7 +129,18 @@ class FakeChat(_Server):
             if callable(entry):
                 entry = entry(body)
             if isinstance(entry, tuple) and entry and entry[0] == "error":
-                send_json(handler, entry[1], entry[2])
+                send_json(handler, entry[1], entry[2], entry[3] if len(entry) > 3 else None)
+                return
+            if isinstance(entry, tuple) and entry and entry[0] == "drop":
+                handler.close_connection = True
+                return
+            if isinstance(entry, tuple) and entry and entry[0] == "raw":
+                data = entry[3].encode()
+                handler.send_response(entry[1])
+                handler.send_header("Content-Type", entry[2])
+                handler.send_header("Content-Length", str(len(data)))
+                handler.end_headers()
+                handler.wfile.write(data)
                 return
             u = dict(usage) if usage is not None else {
                 "prompt_tokens": 1000 + k, "completion_tokens": 30,

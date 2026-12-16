@@ -30,6 +30,8 @@ CLOCK = re.compile(r"^\d\d:\d\d:\d\d ", re.M)
 USER_AGENT = re.compile(r"^(user-agent: freehand/)\S+$", re.M)
 META_VERSION = re.compile(r'("version":\s*")[^"]*"')
 FETCH_ACCEPT = re.compile(r"^accept: \*/\*\n", re.M)
+JITTERED_WAIT = re.compile(r"(retrying in )\d+\.\d\d+s")
+JITTERED_TOTAL = re.compile(r'("throttle_wait_s":\s*)\d+\.\d\d+')
 
 
 def names() -> list[str]:
@@ -122,6 +124,8 @@ def normalise(entry: str, text: str, literals: dict[str, str]) -> str:
     text = SOURCE_HASH.sub(r'\1<src_hash>"', text)
     text = MINUTES.sub("<minutes> min elapsed", text)
     text = TOOL_SECONDS.sub(r"\1<seconds>s]", text)
+    text = JITTERED_WAIT.sub(r"\1<jittered>s", text)
+    text = JITTERED_TOTAL.sub(r"\1<jittered>", text)
     if entry.startswith("requests/"):
         text = FETCH_ACCEPT.sub("", USER_AGENT.sub(r"\1<version>", text))
     if entry == "session/.state/meta.json":
