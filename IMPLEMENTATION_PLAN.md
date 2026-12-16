@@ -511,6 +511,7 @@ are accounted as today; progress events are emitted as today.
 - [ ] Translated call-trace tests pass.
 - [ ] Passes conformance: the trace files of a multi-call turn match Python's after normalisation.
 - [ ] Cost and token counters in the state file match Python's for the same scripted usage.
+- [ ] The resume scenarios pass without `fresh_trace`: request numbers continue across runs, as in Python.
 
 ### 20: Container delivery and the Harbor adapter
 
