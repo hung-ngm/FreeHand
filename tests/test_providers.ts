@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Cause from "effect/Cause"
@@ -7,13 +7,17 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Stream from "effect/Stream"
 import { Agent } from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
-import type { Dict } from "../src/freehand/runtime/pycompat.ts"
-import { FakeChat } from "./fake_providers.ts"
+import { type Dict, dumps, isDict } from "../src/freehand/runtime/pycompat.ts"
+import { type AnthropicEntry, FakeAnthropic, FakeChat, text, thinking, tool_use } from "./fake_providers.ts"
 import {
   agent_layer,
+  clocked,
+  expected_prompt,
   fetch_client,
   interrupt_fixture,
   make_session,
@@ -30,6 +34,477 @@ const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
     use,
     (tmp_path) => Effect.sync(() => rmSync(tmp_path, { recursive: true, force: true }))
   )
+
+const ANTHROPIC_KEY = { FH_ANTHROPIC_KEY: "sk-ant-test" }
+
+const anthropic_session = (tmp_path: string, url: string, cfg: Dict = {}) =>
+  make_session(tmp_path, url, {
+    provider: "anthropic",
+    api_key_env: "FH_ANTHROPIC_KEY",
+    pricing_per_token: null,
+    model: "claude-opus-5-5",
+    ...cfg
+  })
+
+const run_anthropic = (h: string, srv: FakeAnthropic) => run_agent(h, srv.client, ANTHROPIC_KEY)
+
+const run_clocked = (h: string, srv: FakeAnthropic) =>
+  Effect.gen(function*() {
+    const [exit] = yield* clocked(Effect.flatMap(Agent.make(h), (agent) => agent.run()))
+    if (Exit.isFailure(exit)) throw new Error(`the run failed: ${String(exit.cause)}`)
+    return exit.value
+  }).pipe(Effect.provide(agent_layer(h, srv.client, ANTHROPIC_KEY)))
+
+const blocks_of = (items: ReadonlyArray<Dict>, role: string) =>
+  items.filter((i) => i.role === role && Array.isArray(i.content)).flatMap((i) => i.content as Array<Dict>)
+
+it.effect("test_anthropic_loop_sends_the_documented_request_and_keeps_thinking_verbatim", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeAnthropic([
+        [thinking("Check the file first.", "sig-abc"), tool_use("bash", 1, { command: "echo hi" })],
+        [text("printed hi")]
+      ])
+      const h = anthropic_session(tmp_path, srv.url)
+      expect(yield* run_anthropic(h, srv)).toBe(0)
+      expect(srv.paths[0]!.startsWith("/v1/messages")).toBe(true)
+      const hdr = srv.headers[0]!
+      expect(hdr["x-api-key"]).toBe("sk-ant-test")
+      expect(Object.hasOwn(hdr, "anthropic-beta")).toBe(false)
+      const body = srv.requests[0]!
+      expect([body.model, body.max_tokens, body.stream]).toEqual(["claude-opus-5-5", 128000, true])
+      expect(body.system).toBe(expected_prompt(h, "an image block"))
+      expect(body.system).toContain("To view an image, add it as an image block to ")
+      expect(body.thinking).toEqual({ type: "adaptive" })
+      expect(Object.hasOwn(body, "fallbacks") || Object.hasOwn(body, "tool_choice")).toBe(false)
+      expect(body.output_config).toEqual({ effort: "high" })
+      expect(body.cache_control).toEqual({ type: "ephemeral" })
+      const tools = body.tools as Array<Dict>
+      expect(tools.map((t) => t.name)).toEqual(["bash"])
+      expect(tools[0]!.eager_input_streaming).toBe(true)
+      expect(Object.hasOwn((tools[0]!.input_schema as Dict).properties as Dict, "command")).toBe(true)
+
+      const second = srv.requests[1]!.messages as Array<Dict>
+      const assistant = second[1]!
+      expect(assistant.role).toBe("assistant")
+      const content = assistant.content as Array<Dict>
+      expect(content[0]).toEqual({ type: "thinking", thinking: "Check the file first.", signature: "sig-abc" })
+      expect(content[1]!.type).toBe("tool_use")
+      expect(content[1]!.input).toEqual({ command: "echo hi" })
+      const result = (second[2]!.content as Array<Dict>)[0]!
+      expect([result.type, result.tool_use_id]).toEqual(["tool_result", "toolu_bash_1"])
+      expect(result.content).toContain("hi")
+      expect(second[3]!.role).toBe("system")
+      expect((second[3]!.content as string).startsWith("[harness] turn 1")).toBe(true)
+      expect((second[0]!.content as Array<Dict>).at(-1)!.cache_control).toEqual({ type: "ephemeral" })
+      expect(JSON.stringify(transcript(h))).not.toContain("cache_control")
+      const m = meta(h)
+      expect([m.status, m.finish_summary]).toEqual(["done", "printed hi"])
+      expect([m.input_tokens, m.cached_tokens, m.cache_write_tokens]).toEqual([2 * 1000, 2 * 850, 2 * 50])
+      const expected = 2 * (100 * 4 + 850 * 0.20 + 50 * 5 + 40 * 20) / 1e6
+      expect(Math.abs((m.cost_usd as number) / expected - 1)).toBeLessThan(1e-6)
+    })
+  ))
+
+it.effect("test_rejected_effort_preserves_the_selection_and_earlier_thinking", () =>
+  Effect.forEach([
+    "output_config.effort: unsupported value xhigh for adaptive thinking",
+    "reasoning_effort does not support xhigh with this model"
+  ], (message) =>
+    temporary((tmp_path) =>
+      Effect.gen(function*() {
+        const srv = new FakeAnthropic([
+          [thinking("Keep this reasoning.", "valid-sig"), tool_use("bash", 1, { command: "true" })],
+          ["error", 400, { error: { type: "invalid_request_error", message } }]
+        ])
+        const h = anthropic_session(tmp_path, srv.url, { reasoning_effort: "xhigh" })
+        expect(yield* run_anthropic(h, srv)).not.toBe(0)
+        expect(srv.requests.length).toBe(2)
+        expect(srv.requests.every((body) => (body.output_config as Dict).effort === "xhigh")).toBe(true)
+        expect(JSON.parse(readFileSync(join(h, "config.json"), "utf8")).reasoning_effort).toBe("xhigh")
+        expect(blocks_of(transcript(h), "assistant")).toContainEqual(thinking("Keep this reasoning.", "valid-sig"))
+        expect(meta(h).finish_summary).toContain(message)
+      })
+    ), { discard: true }))
+
+it.effect("test_a_rejected_thinking_signature_is_stripped_and_the_turn_retried", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const reject_thinking = (body: Dict): AnthropicEntry =>
+        blocks_of(body.messages as Array<Dict>, "assistant").some((b) => b.type === "thinking")
+          ? ["error", 400, {
+            type: "error",
+            error: {
+              type: "invalid_request_error",
+              message: "messages.1.content.0: Invalid `signature` in `thinking` block."
+            }
+          }]
+          : [text("recovered")]
+      const srv = new FakeAnthropic([
+        [thinking("t", "bad"), tool_use("bash", 1, { command: "true" })],
+        reject_thinking,
+        reject_thinking
+      ])
+      const h = anthropic_session(tmp_path, srv.url)
+      expect(yield* run_clocked(h, srv)).toBe(0)
+      expect(srv.requests.length).toBe(3)
+      expect(meta(h).status).toBe("done")
+      expect(transcript(h).flatMap((i) => Array.isArray(i.content) ? i.content as Array<Dict> : [])
+        .some((b) => b.type === "thinking")).toBe(false)
+    })
+  ))
+
+it.effect("test_overloaded_and_rate_limited_calls_are_retried", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeAnthropic([
+        ["error", 529, { type: "error", error: { type: "overloaded_error", message: "Overloaded" } }],
+        ["error", 429, { type: "error", error: { type: "rate_limit_error", message: "slow down" } }],
+        [text("ok")]
+      ])
+      const h = anthropic_session(tmp_path, srv.url)
+      expect(yield* run_clocked(h, srv)).toBe(0)
+      expect(srv.requests.length).toBe(3)
+      expect(meta(h).throttle_waits).toBe(2)
+    })
+  ))
+
+it.effect("test_a_tool_call_cut_off_by_max_tokens_is_not_run", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeAnthropic([
+        [[tool_use("bash", 1, { command: "touch should-not-exist" })], "max_tokens"],
+        [text("ok")]
+      ])
+      const h = anthropic_session(tmp_path, srv.url)
+      expect(yield* run_anthropic(h, srv)).toBe(0)
+      expect(existsSync(join(tmp_path, "work", "should-not-exist"))).toBe(false)
+      const result = ((srv.requests[1]!.messages as Array<Dict>)[2]!.content as Array<Dict>)[0]!
+      expect(result.content).toContain("cut off")
+      expect(result.content).toContain("not run")
+    })
+  ))
+
+it("test_anthropic_transcript_helpers", () => {
+  const p = new providers.Anthropic()
+  const msg = p.user([
+    { type: "input_text", text: "look" },
+    { type: "input_image", image_url: "data:image/png;base64,QUJD" }
+  ])
+  expect(msg).toEqual({
+    role: "user",
+    content: [
+      { type: "text", text: "look" },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "QUJD" } }
+    ]
+  })
+  const items: Array<Dict> = [
+    msg,
+    {
+      role: "assistant",
+      content: [thinking("x", "s"), tool_use("bash", 1, { command: "a" }), tool_use("bash", 2, { command: "b" })]
+    },
+    p.tool_result("toolu_bash_1", "ok"),
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: [(msg.content as Array<Dict>)[1]] }] }
+  ]
+  expect(p.open_calls(items)).toEqual(["toolu_bash_2"])
+  expect(p.strip_images(items)).toBe(2)
+  expect(dumps(items)).not.toContain("\"type\": \"image\"")
+  expect(p.strip_reasoning(items)).toBe(1)
+  expect((items[1]!.content as Array<Dict>).every((b) => b.type !== "thinking")).toBe(true)
+  const agent = (model: string, items: Array<Dict> = []) => ({
+    cfg: { model, reasoning_effort: "high" } as Dict,
+    prompt: "p",
+    items: [...items],
+    tools: [] as Array<Dict>
+  })
+  const haiku = new providers.Anthropic().params(agent("claude-haiku-4-5"))
+  expect(["thinking", "output_config", "betas"].some((key) => Object.hasOwn(haiku, key))).toBe(false)
+  expect(haiku.max_tokens).toBe(64000)
+  const a = agent("claude-opus-5-5", [{ role: "user", content: "hi" }])
+  p.add_note(a, "one")
+  p.add_note(a, "two")
+  expect(a.items.slice(1)).toEqual([{ role: "system", content: "one\ntwo" }])
+  const s5 = agent("claude-sonnet-5", [{ role: "user", content: "hi" }, { role: "system", content: "old" }])
+  p.add_note(s5, "three")
+  expect(s5.items.at(-1)).toEqual({ role: "user", content: [{ type: "text", text: "three" }] })
+  expect((new providers.Anthropic().params(s5).messages as Array<Dict>)[1]).toEqual({ role: "user", content: "old" })
+  const o = agent("claude-opus-5-5", [
+    { role: "user", content: "hi" },
+    { role: "system", content: "status" },
+    { role: "user", content: "next" },
+    { role: "system", content: "last" }
+  ])
+  const sent = new providers.Anthropic().params(o).messages as Array<Dict>
+  expect(sent.map((m) => m.role)).toEqual(["user", "user", "user", "system"])
+  expect(o.items[1]!.role).toBe("system")
+  o.items.push({ role: "assistant", content: [{ type: "text", text: "ok" }] })
+  expect((new providers.Anthropic().params(o).messages as Array<Dict>)[3]!.role).toBe("system")
+  const calls: Array<Dict> = [
+    { role: "user", content: "go" },
+    { role: "assistant", content: [tool_use("bash", 1, { command: "a" })] },
+    { role: "system", content: "status" }
+  ]
+  expect(p.pair_calls(calls, "none")).toBe(1)
+  expect(p.pair_calls(calls, "none")).toBe(0)
+  expect(calls[2]).toEqual({
+    role: "user",
+    content: [{ type: "tool_result", tool_use_id: "toolu_bash_1", content: "none", is_error: true }]
+  })
+  const msgs: Array<Dict> = [
+    { role: "user", content: [{ type: "text", text: "a" }] },
+    { role: "assistant", content: [thinking("t", "s")] },
+    { role: "user", content: [{ type: "text", text: "b" }] },
+    { role: "user", content: [{ type: "text", text: "c" }] }
+  ]
+  expect(providers.Anthropic.cache_points([2, 3, 4], msgs)).toEqual([0, 2])
+})
+
+const strict_pairing = (reply: AnthropicEntry) => (body: Dict): AnthropicEntry => {
+  const msgs = body.messages as Array<Dict>
+  for (const [i, m] of msgs.entries()) {
+    const calls = m.role === "assistant" && Array.isArray(m.content)
+      ? (m.content as Array<Dict>).filter((b) => b.type === "tool_use").map((b) => b.id)
+      : []
+    const next = msgs[i + 1]
+    const after = next !== undefined && next.role === "user" ? next.content as Array<unknown> : []
+    const answered = new Set(
+      after.filter((b): b is Dict => isDict(b) && b.type === "tool_result").map((b) => b.tool_use_id)
+    )
+    const missing = calls.filter((c) => !answered.has(c))
+    if (missing.length > 0) {
+      return ["error", 400, {
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          message: `messages.${i + 1}: \`tool_use\` ids were found without \`tool_result\` blocks ` +
+            `immediately after: ${missing.join(", ")}. Each \`tool_use\` block must have a ` +
+            "corresponding `tool_result` block in the next message."
+        }
+      }]
+    }
+  }
+  return reply
+}
+
+const result_ids = (message: Dict) =>
+  (message.content as Array<Dict>).filter((b) => b.type === "tool_result").map((b) => b.tool_use_id)
+
+it.effect("test_anthropic_parallel_tool_results_go_out_in_one_message", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeAnthropic([
+        [tool_use("bash", 1, { command: "echo one" }), tool_use("bash", 2, { command: "echo two" })],
+        strict_pairing([text("both ran")])
+      ])
+      const h = anthropic_session(tmp_path, srv.url, { model: "deepseek-v4-pro", status_line: false })
+      expect(yield* run_anthropic(h, srv)).toBe(0)
+      expect(srv.requests.length).toBe(2)
+      expect(meta(h).finish_summary).toBe("both ran")
+      const sent = srv.requests[1]!.messages as Array<Dict>
+      const at = sent.findIndex((m) => m.role === "assistant")
+      expect(result_ids(sent[at + 1]!)).toEqual(["toolu_bash_1", "toolu_bash_2"])
+      expect(transcript(h).filter((m) => m.role === "user" && result_ids(m).length > 0).map(result_ids)).toEqual([
+        ["toolu_bash_1"],
+        ["toolu_bash_2"]
+      ])
+    })
+  ))
+
+it("test_anthropic_joins_only_messages_made_of_tool_results", () => {
+  const result = (n: number) => ({ type: "tool_result", tool_use_id: `toolu_bash_${n}`, content: String(n) })
+  const items: Array<Dict> = [
+    { role: "user", content: [text("task")] },
+    { role: "user", content: [text("more")] },
+    { role: "assistant", content: [1, 2, 3].map((n) => tool_use("bash", n, { command: "x" })) },
+    { role: "user", content: [result(1)] },
+    { role: "user", content: [result(2)] },
+    { role: "user", content: [result(3), text("a note the model wrote next to its result")] },
+    { role: "user", content: [text("status")] }
+  ]
+  const before = dumps(items)
+  const agent = { items, cfg: { model: "claude-opus-5-5", workdir: "/tmp" }, prompt: "p", tools: [] }
+  const sent = new providers.Anthropic().params(agent).messages as Array<Dict>
+  expect(sent.map((m) => (m.content as Array<Dict>).length)).toEqual([1, 1, 3, 2, 2, 1])
+  expect(sent[3]!.content).toEqual([result(1), result(2)])
+  expect(sent[4]).toEqual(items[5])
+  expect(dumps(items)).toBe(before)
+})
+
+const send_agent = (cfg: Dict): providers.SendAgent => ({
+  cfg: { model: "claude-opus-5-5", ...cfg },
+  prompt: "p",
+  items: [{ role: "user", content: [text("hi")] }],
+  tools: [],
+  meta: {},
+  user_agent: "freehand/test",
+  _no_stream_options: false,
+  _response_started: false,
+  _last_transport: null,
+  _steer: null,
+  request_ends: [],
+  sending: () => {},
+  fallback_http: () => Effect.void,
+  account: () => Effect.void,
+  _on_stream: () => {}
+})
+
+const replying = (status: number, body: string, headers: Record<string, string> = {}) =>
+  HttpClient.make((request) =>
+    Effect.succeed(HttpClientResponse.fromWeb(request, new Response(body, { status, headers })))
+  )
+
+const send_failure = (client: HttpClient.HttpClient, token: string | null = "sk-ant-test", cfg: Dict = {}) =>
+  Effect.flip(new providers.Anthropic().send(send_agent(cfg), token, "")).pipe(
+    Effect.provideService(HttpClient.HttpClient, client)
+  )
+
+it.effect("an Anthropic request without a key is refused before it is sent, naming the variable to set", () =>
+  Effect.gen(function*() {
+    const srv = new FakeAnthropic([])
+    const named = yield* send_failure(srv.client, null, { api_key_env: "FH_ANTHROPIC_KEY" })
+    const unnamed = yield* send_failure(srv.client, null, { api_base: "https://gateway.invalid" })
+    const need = "name the variable that holds the key for this address (\"api_key_env\")"
+    expect([named, unnamed].map((e) => e._tag === "HTTPStatusError" && [e.status, e.body])).toEqual([
+      [401, dumps({ error: { type: "authentication_error", message: "set FH_ANTHROPIC_KEY" } })],
+      [401, dumps({ error: { type: "authentication_error", message: need } })]
+    ])
+    expect(srv.requests).toEqual([])
+  }))
+
+it.effect("an Anthropic error reply becomes the status and body the SDK reported", () =>
+  Effect.gen(function*() {
+    const json = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"
+    const cases = [
+      [replying(529, ` ${json}\n`, { "retry-after": "7" }), 529, dumps(JSON.parse(json)), 7],
+      [replying(502, "bad gateway\n"), 502, "bad gateway", null],
+      [replying(500, ""), 500, "Error code: 500", null],
+      [replying(400, "\"\""), 400, "Error code: 400 - ", null],
+      [replying(503, "17"), 503, "17", null]
+    ] as const
+    for (const [client, status, body, retry_after] of cases) {
+      const error = yield* send_failure(client)
+      expect(error._tag === "HTTPStatusError" && [error.status, error.body, error.retry_after]).toEqual([
+        status,
+        body,
+        retry_after
+      ])
+    }
+    const start = dumps({
+      type: "message_start",
+      message: { id: "m", type: "message", role: "assistant", model: "x", content: [], usage: {} }
+    })
+    const streamed = yield* send_failure(replying(
+      200,
+      `event: message_start\ndata: ${start}\n\nevent: error\ndata: ${json}\n\n`,
+      { "content-type": "text/event-stream" }
+    ))
+    expect(streamed._tag === "HTTPStatusError" && [streamed.status, streamed.body]).toEqual([
+      200,
+      dumps(JSON.parse(json))
+    ])
+    const cut = yield* send_failure(replying(200, `event: message_start\ndata: ${start}\n\n`))
+    expect(cut).toEqual(new providers.StreamInterrupted({
+      message: "the stream ended before message_stop (no stop_reason)"
+    }))
+  }))
+
+it.effect("Claude on Vertex AI is reached with a bearer token, the model in the path and the version in the body", () =>
+  Effect.gen(function*() {
+    const srv = new FakeAnthropic([[text("vertex ok")]])
+    const base = "https://aiplatform.googleapis.com/v1/projects/p-1/locations/global"
+    const resp = yield* new providers.Anthropic().send(send_agent({ auth: "google", api_base: base }), "ya29.x", "")
+      .pipe(Effect.provideService(HttpClient.HttpClient, srv.client))
+    expect(resp.output).toEqual([{ text: "vertex ok", type: "text" }])
+    expect(srv.paths).toEqual([
+      "/v1/projects/p-1/locations/global/publishers/anthropic/models/claude-opus-5-5:streamRawPredict"
+    ])
+    const headers = srv.headers[0]!
+    expect(headers.authorization).toBe("Bearer ya29.x")
+    expect(["x-api-key", "anthropic-version"].some((name) => Object.hasOwn(headers, name))).toBe(false)
+    const raw = new TextDecoder().decode(srv.raw_bodies[0]!)
+    expect(Object.hasOwn(srv.requests[0]!, "model")).toBe(false)
+    expect(raw.endsWith(",\"stream\":true,\"anthropic_version\":\"vertex-2023-10-16\"}")).toBe(true)
+    const elsewhere = yield* Effect.exit(
+      new providers.Anthropic().send(send_agent({ auth: "google", api_base: "https://example.com/v1" }), "t", "")
+        .pipe(Effect.provideService(HttpClient.HttpClient, srv.client))
+    )
+    expect(Exit.isFailure(elsewhere) && Cause.pretty(elsewhere.cause)).toContain(
+      "https://example.com/v1 is not a Vertex AI address like"
+    )
+  }))
+
+it.effect("headers named in ANTHROPIC_CUSTOM_HEADERS go out with every Anthropic request", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeAnthropic([[text("ok")]])
+      const h = anthropic_session(tmp_path, srv.url)
+      const custom = " X-Gateway-Team : team-a \nanthropic-version: 2099-01-01\nnot a header\n"
+      expect(yield* run_agent(h, srv.client, { ...ANTHROPIC_KEY, ANTHROPIC_CUSTOM_HEADERS: custom })).toBe(0)
+      const headers = srv.headers[0]!
+      expect([headers["x-gateway-team"], headers["anthropic-version"]]).toEqual(["team-a", "2099-01-01"])
+      expect(Object.keys(headers).some((name) => name.startsWith("not a header"))).toBe(false)
+    })
+  ))
+
+it.effect("the Anthropic event stream is read as the SDK reads it, however the bytes are split", () =>
+  Effect.gen(function*() {
+    const raw = new TextEncoder().encode(
+      "event: a\rdata: 1\r\revent: b\r\ndata: 2\r\n\r\n: c\nevent: only\n\ndata: lonely\n\n" +
+        "event: m\ndata: x\ndata:y\n\nevent: tail\ndata: 3"
+    )
+    const expected = [["a", "1"], ["b", "2"], ["only", ""], [null, "lonely"], ["m", "x\ny"]]
+    for (const size of [1, 2, 3, 7, raw.length]) {
+      const chunks: Array<Uint8Array> = []
+      for (let at = 0; at < raw.length; at += size) chunks.push(raw.slice(at, at + size))
+      const events = yield* Stream.runCollect(providers.sdk_sse(Stream.fromIterable(chunks)))
+      expect(Array.from(events)).toEqual(expected)
+    }
+  }))
+
+it("a tool input streamed in pieces is read as the SDK's partial JSON parser reads it", () => {
+  const partial = [
+    ["{", {}],
+    ["{\"a", {}],
+    ["{\"a\": ", {}],
+    ["{\"a\": \"x", {}],
+    ["{\"a\": \"x\"", { a: "x" }],
+    ["{\"a\": \"x\",", { a: "x" }],
+    ["{\"a\": 12.", {}],
+    ["{\"a\": 1", { a: 1 }],
+    ["{\"a\": nul", {}],
+    ["{\"a\": [1, \"x", { a: [1] }],
+    ["{\"a\": {\"b\": \"c", { a: {} }],
+    ["{\"a\": [1 2], \"b\": 3}", { a: [1] }],
+    ["{\"a\": 1.5x}", { a: 1.5 }],
+    ["{\"a\": 1}x", { a: 1 }],
+    ["[1,", [1]]
+  ] as const
+  for (const [input, value] of partial) expect(JSON.parse(dumps(providers.partial_json(input)))).toEqual(value)
+  const trailing = [
+    ["{\"a\": \"x", { a: "x" }],
+    ["{\"a\": {\"b\": \"c", { a: { b: "c" } }],
+    ["{\"a\": \"x\\", { a: "x" }],
+    ["{\"a\": \"\\u12", { a: "" }],
+    ["[\"a\\u00e9b", ["a\u00e9b"]],
+    ["\"\\ud83d", ""],
+    ["{\"a", {}]
+  ] as const
+  for (const [input, value] of trailing) expect(providers.partial_json(input, true)).toEqual(value)
+  const errors = [
+    ["", "EOF while parsing a value at line 1 column 0"],
+    ["{\"a\": 1,}", "trailing comma at line 1 column 9"],
+    ["x", "expected value at line 1 column 1"],
+    ["{\"a\" 1}", "expected `:` at line 1 column 6"],
+    ["{1}", "key must be a string at line 1 column 2"],
+    ["{\"a\": tx}", "expected ident at line 1 column 8"],
+    ["{\"a\": 01}", "invalid number at line 1 column 8"],
+    ["{\n\"a\": x}", "expected value at line 2 column 6"],
+    ["{\"a\": \"\\q\"}", "invalid escape at line 1 column 9"],
+    ["\"abc", "EOF while parsing a string at line 1 column 4"]
+  ] as const
+  for (const [input, message] of errors) expect(() => providers.partial_json(input)).toThrow(message)
+})
 
 it("test_responses_and_chat_repair_tool_calls_without_a_result", () => {
   const r = new providers.Responses()
@@ -378,32 +853,43 @@ it.effect("iter_sse yields what the Python reader yields, however the bytes are 
     }
   }))
 
+const cut_before_headers = (
+  tmp_path: string,
+  session: (url: string) => string,
+  env: Record<string, string>,
+  saved_as: string | null
+) =>
+  Effect.scoped(Effect.gen(function*() {
+    const arrived = yield* Deferred.make<void>()
+    const cut = yield* Deferred.make<void>()
+    const server = yield* serve(async (request) => {
+      await request.arrayBuffer()
+      request.signal.addEventListener("abort", () => Deferred.doneUnsafe(cut, Effect.void))
+      Deferred.doneUnsafe(arrived, Effect.void)
+      return new Promise<Response>(() => {})
+    })
+    const h = session(`http://127.0.0.1:${server.port}`)
+    const client = yield* fetch_client
+    yield* Effect.gen(function*() {
+      const agent = yield* Agent.make(h)
+      yield* agent.start()
+      const turn = yield* Effect.forkChild(agent.submit("think for a long time"))
+      yield* Deferred.await(arrived)
+      yield* Fiber.interrupt(turn)
+      const exit = yield* Fiber.await(turn)
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      yield* Deferred.await(cut)
+      if (saved_as !== null) expect(saved(h, tmp_path)).toEqual(interrupt_fixture(saved_as))
+      expect(meta(h).status).toBe("idle")
+    }).pipe(Effect.provide(agent_layer(h, client, env)))
+  }))
+
 it.effect("test_cancel_cuts_urllib_and_anthropic_during_ttft_before_headers_arrive", () =>
-  temporary((tmp_path) =>
-    Effect.scoped(Effect.gen(function*() {
-      const arrived = yield* Deferred.make<void>()
-      const cut = yield* Deferred.make<void>()
-      const server = yield* serve(async (request) => {
-        await request.arrayBuffer()
-        request.signal.addEventListener("abort", () => Deferred.doneUnsafe(cut, Effect.void))
-        Deferred.doneUnsafe(arrived, Effect.void)
-        return new Promise<Response>(() => {})
-      })
-      const h = chat_session(tmp_path, `http://127.0.0.1:${server.port}`)
-      const client = yield* fetch_client
-      yield* Effect.gen(function*() {
-        const agent = yield* Agent.make(h)
-        yield* agent.start()
-        const turn = yield* Effect.forkChild(agent.submit("think for a long time"))
-        yield* Deferred.await(arrived)
-        yield* Fiber.interrupt(turn)
-        const exit = yield* Fiber.await(turn)
-        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
-        yield* Deferred.await(cut)
-        expect(saved(h, tmp_path)).toEqual(interrupt_fixture("before_headers"))
-        expect(meta(h).status).toBe("idle")
-      }).pipe(Effect.provide(agent_layer(h, client)))
-    }))
+  Effect.andThen(
+    temporary((tmp_path) => cut_before_headers(tmp_path, (url) => chat_session(tmp_path, url), {}, "before_headers")),
+    temporary((tmp_path) =>
+      cut_before_headers(tmp_path, (url) => anthropic_session(tmp_path, url), ANTHROPIC_KEY, null)
+    )
   ))
 
 it.effect("test_cancel_cuts_websocket_during_handshake", () =>

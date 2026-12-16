@@ -110,3 +110,125 @@ export class FakeChat {
     return _sse([...chunks, "[DONE]"])
   }
 }
+
+export const thinking = (text: string, signature: string): Dict => ({ type: "thinking", thinking: text, signature })
+
+export const text = (t: string): Dict => ({ type: "text", text: t })
+
+export const tool_use = (name: string, n: number, input: Dict): Dict => ({
+  type: "tool_use",
+  id: `toolu_${name}_${n}`,
+  name,
+  input
+})
+
+type Blocks = ReadonlyArray<Dict>
+export type AnthropicEntry =
+  | Blocks
+  | readonly [Blocks, string | null, Dict?]
+  | readonly ["error", number, unknown]
+  | readonly ["cut", Blocks]
+  | ((body: Dict) => AnthropicEntry)
+
+type AnthropicEvent = readonly [name: string, payload: Dict]
+
+const anthropic_sse = (events: ReadonlyArray<AnthropicEvent>) =>
+  new Response(events.map(([name, payload]) => `event: ${name}\ndata: ${dumps(payload)}\n\n`).join(""), {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream" }
+  })
+
+export class FakeAnthropic {
+  readonly url = "http://127.0.0.1:9"
+  readonly requests: Array<Dict> = []
+  readonly raw_bodies: Array<Uint8Array> = []
+  readonly headers: Array<Record<string, string>> = []
+  readonly paths: Array<string> = []
+  readonly script: ReadonlyArray<AnthropicEntry>
+  readonly usage: Dict
+  readonly client: HttpClient.HttpClient
+
+  constructor(script: ReadonlyArray<AnthropicEntry>, usage: Dict | null = null) {
+    this.script = script
+    this.usage = usage ?? { input_tokens: 100, cache_creation_input_tokens: 50, cache_read_input_tokens: 850 }
+    this.client = HttpClient.make((request, url) =>
+      Effect.sync(() => HttpClientResponse.fromWeb(request, this.respond(request, url)))
+    )
+  }
+
+  respond(request: HttpClientRequest.HttpClientRequest, url: URL): Response {
+    const raw = request.body._tag === "Uint8Array" ? request.body.body : new Uint8Array()
+    this.raw_bodies.push(raw)
+    const body = JSON.parse(new TextDecoder().decode(raw)) as Dict
+    this.requests.push(body)
+    this.headers.push({ ...request.headers })
+    this.paths.push(url.pathname + url.search)
+    const k = this.requests.length - 1
+    let entry: AnthropicEntry = k < this.script.length ? this.script[k]! : [text("script exhausted")]
+    while (typeof entry === "function") entry = entry(body)
+    const model = body.model ?? null
+    if (entry[0] === "error") return send_json(entry[1] as number, entry[2])
+    if (entry[0] === "cut") {
+      return anthropic_sse(
+        this.events(entry[1] as Blocks, "end_turn", model).filter(([name, payload]) =>
+          name !== "message_delta" && name !== "message_stop" &&
+          (payload.delta as Dict | undefined)?.type !== "signature_delta"
+        )
+      )
+    }
+    const [blocks, stop, details] = Array.isArray(entry[0])
+      ? entry as readonly [Blocks, string | null, Dict?]
+      : [entry as Blocks, null, undefined]
+    const reason = stop ?? (blocks.some((b) => b.type === "tool_use") ? "tool_use" : "end_turn")
+    return anthropic_sse(this.events(blocks, reason, model, details))
+  }
+
+  events(blocks: Blocks, stop: string, model: unknown, details?: Dict): Array<AnthropicEvent> {
+    const events: Array<AnthropicEvent> = [["message_start", {
+      type: "message_start",
+      message: {
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { ...this.usage, output_tokens: 1 }
+      }
+    }]]
+    const delta = (index: number, change: Dict): AnthropicEvent => [
+      "content_block_delta",
+      { type: "content_block_delta", index, delta: change }
+    ]
+    const start = (index: number, block: Dict): AnthropicEvent => [
+      "content_block_start",
+      { type: "content_block_start", index, content_block: block }
+    ]
+    blocks.forEach((b, i) => {
+      if (b.type === "text") {
+        events.push(start(i, { type: "text", text: "" }), delta(i, { type: "text_delta", text: b.text }))
+      } else if (b.type === "thinking") {
+        events.push(
+          start(i, { type: "thinking", thinking: "", signature: "" }),
+          delta(i, { type: "thinking_delta", thinking: b.thinking }),
+          delta(i, { type: "signature_delta", signature: b.signature })
+        )
+      } else if (b.type === "tool_use") {
+        events.push(start(i, { type: "tool_use", id: b.id, name: b.name, input: {} }))
+        const raw = dumps(b.input)
+        const half = Math.floor(raw.length / 2)
+        for (const piece of [raw.slice(0, half), raw.slice(half)]) {
+          events.push(delta(i, { type: "input_json_delta", partial_json: piece }))
+        }
+      }
+      events.push(["content_block_stop", { type: "content_block_stop", index: i }])
+    })
+    events.push(["message_delta", {
+      type: "message_delta",
+      delta: { stop_reason: stop, stop_sequence: null, ...(details ? { stop_details: details } : {}) },
+      usage: { output_tokens: 40 }
+    }], ["message_stop", { type: "message_stop" }])
+    return events
+  }
+}

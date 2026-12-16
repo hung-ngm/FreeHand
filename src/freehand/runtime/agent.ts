@@ -527,6 +527,8 @@ export const _connection_problem = (
           return `the connection failed (RemoteDisconnected: ${error.text})`
         case "reset":
           return `the connection failed (ConnectionResetError: ${error.text})`
+        case "connection":
+          return `the connection failed (ConnectionError: ${error.text})`
         default:
           return `could not reach the service: ${error.text}`
       }
@@ -589,7 +591,7 @@ export const retry_delay = (attempt: number): Effect.Effect<number> =>
   Effect.map(Random.nextBetween(0.9, 1.1), (jitter) => RETRY_DELAY_S * 2 ** Math.min(attempt, 32) * jitter)
 
 export const connection_failure = (exc: _providers.NetworkError): boolean =>
-  ["refused", "dns", "unreachable", "closed", "reset"].includes(exc.kind)
+  ["refused", "dns", "unreachable", "closed", "reset", "connection"].includes(exc.kind)
 
 interface Retry {
   readonly attempt: number

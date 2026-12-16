@@ -16,6 +16,17 @@ export const trace_dir = (root: string): string => {
   return path_join(parent, `.${name_of(path)}.trace`)
 }
 
+export const mark_cache_points = (items: Array<Dict>, points: ReadonlyArray<number> | null): Array<Dict> => {
+  if (!points || points.length === 0) return items
+  const out = [...items]
+  for (const i of points) {
+    const content = [...(out[i]!.content as ReadonlyArray<Dict>)]
+    content[content.length - 1] = { ...content.at(-1)!, cache_control: { type: "ephemeral" } }
+    out[i] = { ...out[i]!, content }
+  }
+  return out
+}
+
 export class Trace {
   readonly dir: string
   n = 0

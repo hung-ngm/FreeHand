@@ -10,7 +10,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from fake_providers import FakeChat
+from fake_providers import FakeAnthropic, FakeChat
 from fakes import FakeResponses
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,7 +19,12 @@ RUNTIME = ROOT / "src" / "freehand" / "runtime"
 PROMPT = ROOT / "src" / "freehand" / "prompt.md"
 BINARY = ROOT / "build" / "freehand-runtime"
 USER = "conformance"
-FAKES = {"chat": FakeChat, "responses": FakeResponses}
+FAKES = {"anthropic": FakeAnthropic, "chat": FakeChat, "responses": FakeResponses}
+CLIENT_HEADERS = frozenset({"accept-encoding", "user-agent", "x-stainless-arch", "x-stainless-async",
+                            "x-stainless-helper-method", "x-stainless-lang", "x-stainless-os",
+                            "x-stainless-package-version", "x-stainless-read-timeout", "x-stainless-retry-count",
+                            "x-stainless-runtime", "x-stainless-runtime-version", "x-stainless-stream-helper",
+                            "x-stainless-timeout"})
 
 TIMES = re.compile(r'("(?:ts|t0)":\s*)-?\d[\d.eE+-]*')
 DURATIONS = re.compile(r'("(?:elapsed_s|latency_s|duration_s|model_latency_s)":\s*)-?\d[\d.eE+-]*')
@@ -45,7 +50,7 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
     server = FAKES[spec["provider"]]([tuple(entry) if isinstance(entry, list) else entry for entry in spec["script"]])
     try:
         session = prepare(scenario / "session", tmp, server.url)
-        code = start(impl, session, tmp)
+        code = start(impl, session, tmp, spec.get("env", {}))
     finally:
         server.close()
     files = {path.relative_to(session).as_posix() + ("/" if path.is_dir() else ""): path
@@ -58,8 +63,9 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
     if "transcript.json" in files:
         literals[hashlib.sha256(files["transcript.json"].read_bytes()).hexdigest()] = "<sha256 of transcript.json>"
     observed = {"exit_code": f"{code}\n", "files": "".join(f"{entry}\n" for entry in sorted(files))}
+    dropped = CLIENT_HEADERS if spec["provider"] == "anthropic" else frozenset()
     for n, (path, headers, raw) in enumerate(zip(server.paths, server.headers, server.raw_bodies), 1):
-        observed[f"requests/{n:03d}"] = request(path, headers, raw)
+        observed[f"requests/{n:03d}"] = request(path, headers, raw, dropped)
     for entry, path in files.items():
         if path.is_file():
             observed[f"session/{entry}"] = path.read_bytes().decode("utf-8", "backslashreplace")
@@ -77,11 +83,11 @@ def prepare(source: Path, tmp: Path, api_base: str) -> Path:
     return session
 
 
-def start(impl: str, session: Path, tmp: Path) -> int:
+def start(impl: str, session: Path, tmp: Path, extra: dict[str, str]) -> int:
     home = tmp / "home"
     home.mkdir()
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "FREEHAND_HOME": str(home / ".freehand"),
-           "FREEHAND_SESSION": str(session), "LOGNAME": USER, "USER": USER}
+           "FREEHAND_SESSION": str(session), "LOGNAME": USER, "USER": USER, **extra}
     if impl == "python":
         shutil.copytree(RUNTIME, session / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         return subprocess.run(["bash", str(session / "src" / "run.sh")], env=env, capture_output=True,
@@ -93,9 +99,9 @@ def start(impl: str, session: Path, tmp: Path) -> int:
                               timeout=120).returncode
 
 
-def request(path: str, headers: dict[str, str], raw: bytes) -> str:
+def request(path: str, headers: dict[str, str], raw: bytes, dropped: frozenset[str]) -> str:
     lines = [f"POST {path}"]
-    for key, value in sorted((key.lower(), value) for key, value in headers.items()):
+    for key, value in sorted((key.lower(), value) for key, value in headers.items() if key.lower() not in dropped):
         lines.append(f"{key}: {'<body length>' if key == 'content-length' and value == str(len(raw)) else value}")
     return "\n".join(lines) + "\n\n" + split_json(raw.decode("utf-8", "backslashreplace")) + "\n"
 

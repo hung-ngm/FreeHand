@@ -1,0 +1,14 @@
+{
+ "provider": "anthropic",
+ "env": {"FH_ANTHROPIC_KEY": "sk-ant-conformance"},
+ "script": [
+  [[{"type": "thinking", "thinking": "Write the file, then list the folder.", "signature": "sig-1"},
+    {"type": "text", "text": "Writing the file."},
+    {"type": "tool_use", "id": "toolu_bash_1", "name": "bash",
+     "input": {"command": "printf 'héllo ☃\\n' > hello.txt && cat hello.txt"}},
+    {"type": "tool_use", "id": "toolu_bash_2", "name": "bash",
+     "input": {"command": "ls; basename \"$PWD\"", "timeout_s": "5"}}],
+   "tool_use"],
+  [[{"type": "text", "text": "hello.txt holds héllo."}], "end_turn"]
+ ]
+}

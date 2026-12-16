@@ -177,11 +177,38 @@ it("test_mistral_normalizes_tool_ids_and_bridges_tool_to_user_turn", () => {
   expect(msgs[5]!.role).toBe("user")
 })
 
+it("test_anthropic_sendable_drops_unsigned_thinking_and_fixes_system_placement", () => {
+  const items: Array<Dict> = [
+    { role: "user", content: [{ type: "text", text: "hello" }] },
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "cut off mid-thought" },
+        { type: "text", text: "" }
+      ]
+    },
+    { role: "system", content: "[harness] status" },
+    { role: "user", content: [{ type: "text", text: "next" }] }
+  ]
+  const agent = _dummy_agent("claude-opus-5-5", "https://api.anthropic.com", items)
+  const params = new providers.Anthropic().params(agent)
+  expect((params.messages as Array<Dict>).map((m) => m.role)).toEqual(["user", "user", "user"])
+})
+
 it("test_responses_preserves_the_selected_effort", () => {
   for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
     for (const model of ["gpt-5.6-sol", "gpt-6-astra", "gw-gpt-6-astra"]) {
       const body = new providers.Responses().body(_dummy_agent(model, undefined, null, effort), false)
       expect((body.reasoning as Dict).effort).toBe(effort)
+    }
+  }
+})
+
+it("test_anthropic_preserves_the_selected_effort", () => {
+  for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
+    for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "gw-claude-opus-5-5"]) {
+      const params = new providers.Anthropic().params(_dummy_agent(model, undefined, null, effort))
+      expect((params.output_config as Dict).effort).toBe(effort)
     }
   }
 })

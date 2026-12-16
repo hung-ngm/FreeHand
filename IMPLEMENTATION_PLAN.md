@@ -344,7 +344,7 @@ today; a service-reported failure during the stall is kept as that failure.
 
 ### 12: Anthropic provider on plain HTTP
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** sessions using Anthropic models work without the vendor SDK: same request body, cache points, system
 prompt placement, streamed events and usage.
@@ -362,9 +362,9 @@ prompt placement, streamed events and usage.
 
 **Verify**
 
-- [ ] Passes conformance: a turn with tool calls on the Anthropic provider, in comparison mode; body identical,
+- [x] Passes conformance: a turn with tool calls on the Anthropic provider, in comparison mode; body identical,
       and headers identical apart from an explicit, reviewed list of SDK-identifying headers.
-- [ ] Translated Anthropic, Bedrock and Azure tests pass, including the Anthropic half of
+- [x] Translated Anthropic, Bedrock and Azure tests pass, including the Anthropic half of
       `test_cancel_cuts_urllib_and_anthropic_during_ttft_before_headers_arrive` (ticket 07 ported its Chat half).
 
 ### 13: Sign-in and credentials
