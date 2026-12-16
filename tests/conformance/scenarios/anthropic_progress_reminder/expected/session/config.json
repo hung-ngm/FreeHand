@@ -1,0 +1,9 @@
+{
+ "api_base": "http://<server>",
+ "provider": "anthropic",
+ "model": "claude-opus-5-5",
+ "api_key_env": "FH_ANTHROPIC_KEY",
+ "workdir": "<tmp>/work",
+ "bash_timeout_s": 20,
+ "progress_updates": true
+}

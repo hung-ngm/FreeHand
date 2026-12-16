@@ -34,6 +34,7 @@ import { version } from "../../../package.json"
 import * as _auth from "./auth.ts"
 import * as _trace from "./calltrace.ts"
 import * as _compaction from "./compaction.ts"
+import * as _progress from "./progress.ts"
 import * as _providers from "./providers.ts"
 import {
   b64decode,
@@ -79,7 +80,6 @@ import {
   signal_number,
   truthy,
   type_name,
-  unported,
   urlparse_hostname,
   urlsplit,
   utf8_decode,
@@ -693,6 +693,45 @@ export const _connection_problem = (
   })
 }
 
+const NETWORK_ERROR_TYPES: Record<_providers.NetworkError["kind"], string> = {
+  refused: "URLError",
+  dns: "URLError",
+  unreachable: "URLError",
+  certificate: "URLError",
+  other: "URLError",
+  timeout: "TimeoutError",
+  stalled: "StreamStalled",
+  closed: "RemoteDisconnected",
+  reset: "ConnectionResetError",
+  connection: "ConnectionError"
+}
+
+const outcome = (error_type: string, error: string, status: number | null = null, code: string | null = null) => ({
+  error_type,
+  status,
+  code,
+  error
+})
+
+const failed = (cause: Cause.Cause<_providers.SendError>): Dict => {
+  const error = Cause.findErrorOption(cause)
+  if (Option.isSome(error)) {
+    return Match.valueTags(error.value, {
+      HTTPStatusError: (exc) => outcome(exc._tag, exc.body || exc.message, exc.status),
+      StreamFailure: (exc) => outcome(exc._tag, exc.body || exc.message, null, exc.code),
+      StreamInterrupted: (exc) => outcome(exc._tag, exc.message),
+      JSONDecodeError: (exc) => outcome(exc._tag, exc.message),
+      NetworkError: (exc) => {
+        const type = NETWORK_ERROR_TYPES[exc.kind]
+        return outcome(type, type === "URLError" ? `<urlopen error ${exc.text}>` : exc.text)
+      }
+    })
+  }
+  const defect = Cause.findDefect(cause)
+  if (Result.isFailure(defect)) return outcome("Cancelled", "")
+  return outcome(defect.success instanceof Error ? defect.success.name : "Exception", exception_str(defect.success))
+}
+
 export const LOCAL_REFUSED_TRIES = 3
 
 export const refused_here = (exc: _providers.NetworkError, api_base: unknown): boolean => {
@@ -908,7 +947,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   _last_transport: string | null = null
   login_hint = "`freehand login`"
 
-  constructor(root: string, t0: number, session_id: string, user: string) {
+  constructor(root: string, t0: number, session_id: string, user: string, trace: _trace.Trace) {
     this.h = root
     this.log_dir = path_join(root, "log")
     this.state_dir = path_join(root, ".state")
@@ -945,7 +984,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       session_id,
       auth: null
     }
-    this.trace = new _trace.Trace(_trace.trace_dir(root))
+    this.trace = trace
     this.user = user
   }
 
@@ -1025,7 +1064,8 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         yield* fs.makeDirectory(d, { recursive: true }).pipe(Effect.orDie)
       }
       const user = yield* getuser
-      return new Agent(h, yield* now, crypto.randomUUID().replaceAll("-", ""), user)
+      const trace = yield* _trace.Trace.open(_trace.trace_dir(h))
+      return new Agent(h, yield* now, crypto.randomUUID().replaceAll("-", ""), user, trace)
     })
   }
 
@@ -1101,7 +1141,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     if (kind === "response.reasoning_summary_text.delta") {
       this._summary += py_str(py_or(field(data, "delta"), ""))
     } else if (kind === "response.reasoning_summary_part.done" && this._summary) {
-      this.trace.note(this._req, "summary", { text: this._summary })
+      this.trace.queue_note(this._req, "summary", { text: this._summary })
       this._pending_summaries.push(py_head(this._summary, 20000))
       this._summary = ""
     }
@@ -1156,7 +1196,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       this.prompt = utf8_decode(raw)
         .replaceAll("{transcript_path}", () => transcript)
         .replaceAll("{image_part}", () => this.provider.image_part)
-      if (field(this.cfg, "progress_updates") === true) unported(19, "progress updates")
+      if (field(this.cfg, "progress_updates") === true) this.prompt += _progress.PROMPT
     })
   }
 
@@ -1252,7 +1292,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       const category = isDict(details) ? field(details, "category") : null
       const discarded_blocks = py_iter(py_or(output, [])).length
       yield* this.journal("refusal", { details, discarded_blocks })
-      this.trace.note(this._req, "refusal", { category, discarded_blocks })
+      yield* this.trace.note(this._req, "refusal", { category, discarded_blocks })
       yield* this.log(
         `classifier refusal [${py_str(py_or(category, "unknown"))}] on ${py_str(field(this.cfg, "model"))}: stopped`
       )
@@ -1303,7 +1343,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       }
       const before = this.saved_len
       const old = this.items.slice(0, before)
-      this.trace.edit(this.meta.turn as number, when, old, items)
+      yield* this.trace.edit(this.meta.turn as number, when, old, items)
       this.items = [...items, ...tail]
       this.transcript_sha = digest
       this.edited_pending = true
@@ -1431,13 +1471,17 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       this._pending_summaries = []
       this._response_started = false
       this._last_transport = "http"
-      const out = yield* this.provider.send(this._summary_request ?? this, token, kind)
+      const out = yield* this.provider.send(this._summary_request ?? this, token, kind).pipe(
+        Effect.onError((cause) =>
+          Effect.flatMap(now, (t2) => this._outcome(false, { latency_s: float_(round_(t2 - t1, 3)), ...failed(cause) }))
+        )
+      )
       out._latency_s = (yield* now) - t1
       const extra: Dict = {}
       for (const k of ["incomplete_details", "refusal", "stop_reason"]) {
         if (truthy(field(out, k))) extra[k] = out[k]
       }
-      this._outcome(true, {
+      yield* this._outcome(true, {
         latency_s: float_(round_(out._latency_s as number, 3)),
         status: field(out, "status"),
         output: field(out, "output"),
@@ -1736,12 +1780,18 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     })
   }
 
-  sending(body: Dict, key: string, cache_points: ReadonlyArray<number> | null = null): void {
-    this._req = this.trace.request(body, key, this.meta.turn as number, cache_points)
+  sending(
+    body: Dict,
+    key: string,
+    cache_points: ReadonlyArray<number> | null = null
+  ): Effect.Effect<void, never, FileSystem.FileSystem | Digest.Digest> {
+    return Effect.map(this.trace.request(body, key, this.meta.turn as number, cache_points), (n) => {
+      this._req = n
+    })
   }
 
-  _outcome(ok: boolean, fields: Dict): void {
-    if (this._req !== null) this.trace.response(this._req, ok, fields)
+  _outcome(ok: boolean, fields: Dict): Effect.Effect<void, never, FileSystem.FileSystem | Digest.Digest> {
+    return Effect.suspend(() => this._req === null ? Effect.void : this.trace.response(this._req, ok, fields))
   }
 
   account(resp: Dict): Effect.Effect<void, never, FileSystem.FileSystem> {
@@ -1912,7 +1962,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       const id = crypto.randomUUID().replaceAll("-", "").slice(0, 8)
       const archive = path_join(this.out_dir, `compaction-${String(turn).padStart(4, "0")}-${id}.json`)
       yield* write_json(archive, { items: original })
-      this.trace.edit(turn, "compaction", original, replacement)
+      yield* this.trace.edit(turn, "compaction", original, replacement)
       this.items = replacement
       this.request_ends = []
       delete this.meta.compaction_usage
@@ -2138,7 +2188,10 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     return Effect.gen({ self: this }, function*() {
       const start_turn = this.meta.turn as number
       let empty_replies = 0
-      if (field(this.cfg, "progress_updates") === true) return unported(19, "progress reminders")
+      const clock = yield* Clock.Clock
+      const progress = field(this.cfg, "progress_updates") === true
+        ? new _progress.Reminder(() => Number(clock.monotonicTimeNanosUnsafe()) / 1e9)
+        : null
       let overflow_compacted = false
       while (true) {
         const m = this.meta
@@ -2161,6 +2214,14 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         if (!overflow_compacted) yield* this.compact_context()
         if (truthy(max_cost) && py_float(m.cost_usd) >= py_float(max_cost)) {
           return ["stopped_max_cost", `max_cost_usd=${py_str(max_cost)} reached`] as const
+        }
+        if (progress !== null) {
+          const note = progress.note()
+          if (note) {
+            this.append_note(note)
+            yield* this.journal("progress_reminder", { count: progress.sent })
+            yield* this.save_transcript()
+          }
         }
         this.observe("model_call", { turn: m.turn })
         const checkpoint = truthy(_compaction.settings(this.cfg).enabled) ? _compaction.usage_checkpoint(this) : null
@@ -2214,6 +2275,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
           continue
         }
         empty_replies = 0
+        if (progress !== null) progress.observe(reply)
         this.items.push(...new_items)
         if (field(resp, "status") === "incomplete") {
           this.notes.push(`[harness] the model response was cut off: ${dumps(field(resp, "incomplete_details"))}`)

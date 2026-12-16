@@ -1,0 +1,8 @@
+<time> start: model=claude-opus-5-5 effort=high api=http://<server>
+<time> turn 1 | context 1,000 tokens | total in 1,000 (cached 850) out 40 | $0.00 | <minutes> min elapsed | 1 tool calls | 4 items
+<time> turn 2 | context 1,000 tokens | total in 2,000 (cached 1,700) out 80 | $0.00 | <minutes> min elapsed | 1 tool calls | 7 items
+<time> turn 3 | context 1,000 tokens | total in 3,000 (cached 2,550) out 120 | $0.00 | <minutes> min elapsed | 1 tool calls | 10 items
+<time> turn 4 | context 1,000 tokens | total in 4,000 (cached 3,400) out 160 | $0.01 | <minutes> min elapsed | 1 tool calls | 13 items
+<time> turn 5 | context 1,000 tokens | total in 5,000 (cached 4,250) out 200 | $0.01 | <minutes> min elapsed | 1 tool calls | 16 items
+<time> turn 6 | context 1,000 tokens | total in 6,000 (cached 5,100) out 240 | $0.01 | <minutes> min elapsed | 0 tool calls | 18 items
+<time> finished: done after 6 turns, $0.01

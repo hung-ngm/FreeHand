@@ -1,6 +1,5 @@
 {
  "provider": "responses",
- "fresh_trace": true,
  "runs": ["python", "impl"],
  "script": [
   [{"type": "function_call", "id": "fc_bash_1", "call_id": "call_bash_1", "name": "bash",

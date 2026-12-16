@@ -1,0 +1,4 @@
+{"n":1,"kind":"request","ts":<time>,"turn":1,"frame":"<blob 3>","key":"messages","keep":0,"add":["<blob 1>","<blob 2>"],"items":2,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":1,"kind":"response","ts":<time>,"ok":false,"latency_s":<duration>,"error_type":"JSONDecodeError","status":null,"code":null,"error":"Expecting value: line 1 column 1 (char 0)"}
+{"n":2,"kind":"request","ts":<time>,"turn":1,"frame":"<blob 3>","key":"messages","keep":2,"add":[],"items":2,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":2,"kind":"response","ts":<time>,"ok":false,"latency_s":<duration>,"error_type":"JSONDecodeError","status":null,"code":null,"error":"Expecting value: line 1 column 1 (char 0)"}

@@ -1,0 +1,2 @@
+{"n":1,"kind":"request","ts":<time>,"turn":1,"frame":"<blob 3>","key":"messages","keep":0,"add":["<blob 1>","<blob 2>"],"items":2,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":1,"kind":"response","ts":<time>,"ok":false,"latency_s":<duration>,"error_type":"HTTPStatusError","status":429,"code":null,"error":"{\"error\": {\"message\": \"You exceeded your current quota.\", \"code\": \"insufficient_quota\"}}"}

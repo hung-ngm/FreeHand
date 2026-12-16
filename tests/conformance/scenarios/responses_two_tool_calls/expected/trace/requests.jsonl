@@ -1,0 +1,4 @@
+{"n":1,"kind":"request","ts":<time>,"turn":1,"frame":"<blob 2>","key":"input","keep":0,"add":["<blob 1>"],"items":1,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":1,"kind":"response","ts":<time>,"ok":true,"latency_s":<duration>,"status":"completed","output":["<blob 3>","<blob 4>","<blob 5>","<blob 6>"],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":900},"output_tokens":50,"output_tokens_details":{"reasoning_tokens":20}}}
+{"n":2,"kind":"request","ts":<time>,"turn":2,"frame":"<blob 2>","key":"input","keep":1,"add":["<blob 7>","<blob 8>","<blob 9>","<blob 10>","<blob 11>","<blob 12>","<blob 13>"],"items":8,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":2,"kind":"response","ts":<time>,"ok":true,"latency_s":<duration>,"status":"completed","output":["<blob 14>","<blob 15>"],"usage":{"input_tokens":1001,"input_tokens_details":{"cached_tokens":900},"output_tokens":50,"output_tokens_details":{"reasoning_tokens":20}}}

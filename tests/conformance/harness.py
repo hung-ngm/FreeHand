@@ -14,6 +14,7 @@ from pathlib import Path
 
 from fake_providers import FakeAnthropic, FakeChat
 from fakes import FakeAuth, FakeResponses, signed_in_store
+from freehand.runtime import calltrace
 
 ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = Path(__file__).resolve().parent / "scenarios"
@@ -43,6 +44,8 @@ JITTERED_TOTAL = re.compile(r'("throttle_wait_s":\s*)\d+\.\d\d+')
 TRACEBACK = re.compile(r"^Traceback \(most recent call last\):\n(?:[ \t].*\n)*", re.M)
 ARCHIVE_ID = re.compile(r"(compaction-\d{4}-)[0-9a-f]{8}(?=\.json)")
 COMPACTION_ESTIMATES = re.compile(r'("kind": "compaction", "tokens_before": )\d+(, "estimated_tokens_after": )\d+')
+BLOB_HASH = re.compile(r"[0-9a-f]{64}")
+SENT = re.compile(r'"sha":"[0-9a-f]{64}","bytes":\d+')
 
 
 def names() -> list[str]:
@@ -65,8 +68,6 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
         session = prepare(scenario / "session", tmp, server.url)
         codes = []
         for each in runs:
-            if spec.get("fresh_trace"):
-                shutil.rmtree(session.parent / f".{session.name}.trace", ignore_errors=True)
             with held_elsewhere(session, each) if spec.get("locked") else contextlib.nullcontext():
                 codes.append(start(each, session, tmp, env))
     finally:
@@ -94,7 +95,35 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
     for entry, path in files.items():
         if path.is_file():
             observed[f"session/{entry}"] = path.read_bytes().decode("utf-8", "backslashreplace")
+    observed.update(traced(calltrace.trace_dir(session)))
     return {ARCHIVE_ID.sub(r"\1xxxxxxxx", entry): normalise(entry, text, literals) for entry, text in observed.items()}
+
+
+def traced(directory: Path) -> dict[str, str]:
+    if not directory.is_dir():
+        return {}
+    reader = calltrace.Reader(directory)
+    blobs = directory / "blobs.jsonl"
+    labels: dict[str, str] = {}
+    for line in blobs.read_text(encoding="utf-8").splitlines() if blobs.exists() else []:
+        labels.setdefault(line[6:70], f"<blob {len(labels) + 1}>")
+    out = {}
+    for path in sorted(directory.iterdir()):
+        text = path.read_bytes().decode("utf-8", "backslashreplace")
+        if path.name == "requests.jsonl":
+            text = "".join(rebuilt(line, reader) for line in text.splitlines(keepends=True))
+        out[f"trace/{path.name}"] = BLOB_HASH.sub(lambda found: labels.get(found[0], found[0]), text)
+    return out
+
+
+def rebuilt(line: str, reader: calltrace.Reader) -> str:
+    rec = json.loads(line)
+    if rec.get("kind") != "request":
+        return line
+    raw = json.dumps(reader.body(rec["n"])).encode("utf-8")
+    if (hashlib.sha256(raw).hexdigest(), len(raw)) != (rec["sha"], rec["bytes"]):
+        return line
+    return SENT.sub('"sha":"<sha256 of the request>","bytes":"<its length>"', line)
 
 
 def prepare(source: Path, tmp: Path, api_base: str) -> Path:
