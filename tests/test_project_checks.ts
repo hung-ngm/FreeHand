@@ -226,9 +226,6 @@ const python_strings = (): Array<string> => {
 }
 
 const NOT_YET_PORTED: Record<string, number> = {
-  ["[harness] the person switched the model from {} to {}. {} was converted to the {} API format; " +
-    "earlier reasoning could not be carried over."]: 16,
-  "[harness] an image that was not inline data was left out when the transcript changed format": 16,
   ["[harness] the API rejected an attached image (HTTP {}), so every image attached so far was removed from " +
     "your transcript. Inspect such files with bash before viewing them. Error: {}"]: 17,
   "[harness]": 18,

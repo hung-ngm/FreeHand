@@ -437,7 +437,7 @@ recorded with the error status. A session written by either implementation resum
 
 ### 16: Switching provider mid-session
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** a session can change provider and the transcript is converted between formats as today.
 
@@ -450,8 +450,8 @@ recorded with the error status. A session written by either implementation resum
 
 **Verify**
 
-- [ ] Translated conversion tests pass.
-- [ ] A property test converts generated transcripts there and back and compares with Python's output captured for
+- [x] Translated conversion tests pass.
+- [x] A property test converts generated transcripts there and back and compares with Python's output captured for
       the same inputs.
 
 ### 17: Images in the runtime

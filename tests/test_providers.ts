@@ -10,20 +10,23 @@ import * as Fiber from "effect/Fiber"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Stream from "effect/Stream"
-import { Agent } from "../src/freehand/runtime/agent.ts"
+import { Agent, SwitchRefused } from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps, isDict } from "../src/freehand/runtime/pycompat.ts"
 import { type AnthropicEntry, FakeAnthropic, FakeChat, text, thinking, tool_use } from "./fake_providers.ts"
 import {
   agent_layer,
+  call,
   clocked,
   expected_prompt,
+  FakeResponses,
   fetch_client,
   interrupt_fixture,
   make_session,
   meta,
   run_agent,
   saved,
+  say,
   serve,
   transcript
 } from "./fakes.ts"
@@ -627,6 +630,174 @@ it("test_responses_and_chat_repair_tool_calls_without_a_result", () => {
   expect(msgs[1]).toEqual({ role: "tool", tool_call_id: "b", content: "none" })
   expect(c.open_calls(msgs)).toEqual([])
 })
+
+it("test_transcripts_convert_between_responses_and_messages", () => {
+  const img = "data:image/png;base64,QUJD"
+  const responses: Array<Dict> = [
+    {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: "look" }, { type: "input_image", image_url: img }]
+    },
+    { type: "reasoning", id: "rs_1", encrypted_content: "enc", summary: [] },
+    { type: "message", role: "assistant", id: "msg_1", content: [{ type: "output_text", text: "Checking." }] },
+    { type: "function_call", id: "fc_1", call_id: "call_1", name: "bash", arguments: "{\"command\": \"ls\"}" },
+    { type: "function_call_output", call_id: "call_1", output: "a.txt\n[exit 0, 0.0s]" },
+    { type: "message", role: "developer", content: [{ type: "input_text", text: "[harness] turn 1" }] }
+  ]
+  const claude = providers.convert(responses, providers.RESPONSES, providers.ANTHROPIC)!
+  expect(claude).toEqual([
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "look" },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: "QUJD" } }
+      ]
+    },
+    {
+      role: "assistant",
+      content: [
+        { type: "text", text: "Checking." },
+        { type: "tool_use", id: "call_1", name: "bash", input: { command: "ls" } }
+      ]
+    },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "a.txt\n[exit 0, 0.0s]" }] },
+    { role: "system", content: "[harness] turn 1" }
+  ])
+  ;(claude[1]!.content as Array<Dict>).unshift(thinking("hmm", "sig"))
+  const back = providers.convert(claude, providers.ANTHROPIC, providers.RESPONSES)!
+  expect(back).toEqual([
+    {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: "look" }, { type: "input_image", image_url: img }]
+    },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "Checking." }] },
+    { type: "function_call", call_id: "call_1", name: "bash", arguments: "{\"command\": \"ls\"}" },
+    { type: "function_call_output", call_id: "call_1", output: "a.txt\n[exit 0, 0.0s]" },
+    { type: "message", role: "developer", content: [{ type: "input_text", text: "[harness] turn 1" }] }
+  ])
+  const chat = providers.convert(back, providers.RESPONSES, providers.CHAT)!
+  expect(chat).toEqual([
+    { role: "user", content: [{ type: "text", text: "look" }, { type: "image_url", image_url: { url: img } }] },
+    {
+      role: "assistant",
+      content: "Checking.",
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "bash", arguments: "{\"command\": \"ls\"}" } }]
+    },
+    { role: "tool", tool_call_id: "call_1", content: "a.txt\n[exit 0, 0.0s]" },
+    { role: "user", content: "[harness] turn 1" }
+  ])
+  expect(providers.convert(chat, providers.CHAT, providers.ANTHROPIC)).toEqual([
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "look" },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: "QUJD" } }
+      ]
+    },
+    {
+      role: "assistant",
+      content: [
+        { type: "text", text: "Checking." },
+        { type: "tool_use", id: "call_1", name: "bash", input: { command: "ls" } }
+      ]
+    },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_1", content: "a.txt\n[exit 0, 0.0s]" }] },
+    { role: "user", content: [{ type: "text", text: "[harness] turn 1" }] }
+  ])
+  expect(providers.convert(back, providers.RESPONSES, "unknown")).toBeNull()
+})
+
+it("test_to_anthropic_sanitizes_tool_call_ids_that_violate_messages_api_pattern", () => {
+  const bad_id = "call_abc|item_xyz_" + "0".repeat(80)
+  const items: Array<Dict> = [
+    { type: "function_call", call_id: bad_id, name: "bash", arguments: "{\"command\": \"pwd\"}" },
+    { type: "function_call_output", call_id: bad_id, output: "/tmp" }
+  ]
+  const claude = providers.convert(items, providers.RESPONSES, providers.ANTHROPIC)!
+  const tid = (claude[0]!.content as Array<Dict>)[0]!.id as string
+  expect(tid.length).toBeLessThanOrEqual(64)
+  expect(tid).not.toContain("|")
+  expect((claude[1]!.content as Array<Dict>)[0]!.tool_use_id).toBe(tid)
+})
+
+const journal = (h: string): Array<Dict> =>
+  readFileSync(join(h, "log", "journal.jsonl"), "utf8").split("\n").filter(Boolean).map((line) =>
+    JSON.parse(line) as Dict
+  )
+
+it.effect("a live session switches from GPT to Claude and back, its transcript converted each way", () =>
+  temporary((tmp_path) => {
+    const gpt = new FakeResponses([[call("bash", 1, { command: "echo hi" })], [say("GPT here.")], [say("GPT again.")]])
+    const claude = new FakeAnthropic([[text("Claude here.")]])
+    const client = HttpClient.make((request, url) =>
+      Effect.sync(() =>
+        HttpClientResponse.fromWeb(request, (url.pathname.endsWith("/messages") ? claude : gpt).respond(request, url))
+      )
+    )
+    const gateway = { api_key_env: "GW_KEY", auth: "api_key", accounts: null }
+    const h = make_session(tmp_path, gpt.url + "/v1", { model: "gpt-6-astra", ...gateway })
+    return Effect.gen(function*() {
+      const agent = yield* Agent.make(h)
+      yield* agent.start()
+      expect(yield* agent.submit("run something")).toEqual(["replied", "GPT here."])
+      const edit = { type: "message", role: "user", content: [{ type: "input_text", text: "edited between turns" }] }
+      writeFileSync(join(h, "transcript.json"), JSON.stringify({ items: [...transcript(h), edit] }))
+      yield* agent.switch_api("claude-opus-5-5", providers.ANTHROPIC, { ...gateway, api_base: claude.url })
+      expect(transcript(h).some((i) => i.type === "reasoning" || i.type === "function_call")).toBe(false)
+      expect(yield* agent.submit("your turn, Claude")).toEqual(["replied", "Claude here."])
+      yield* agent.switch_api("gpt-6-astra", providers.RESPONSES, { api_base: gpt.url + "/v1", ...gateway })
+      expect(yield* agent.submit("and GPT again")).toEqual(["replied", "GPT again."])
+      expect(agent.cfg.provider).toBe("openai-responses")
+      expect(journal(h).filter((r) => r.kind === "api_switch").map((r) => [r.model, r.before, r.after])).toEqual([
+        ["claude-opus-5-5", "openai-responses", "anthropic"],
+        ["gpt-6-astra", "anthropic", "openai-responses"]
+      ])
+      const body = claude.requests[0]!
+      expect(body.model).toBe("claude-opus-5-5")
+      expect(body.system).toContain("add it as an image block to")
+      const msgs = body.messages as Array<Dict>
+      const tool_uses = blocks_of(msgs, "assistant").filter((b) => b.type === "tool_use")
+      expect(tool_uses.map((b) => b.id)).toEqual(["call_bash_1"])
+      const sent = dumps(msgs)
+      expect(sent).toContain("\"tool_result\"")
+      expect(sent).toContain("edited between turns")
+      const note = `[harness] the person switched the model from gpt-6-astra to claude-opus-5-5. ` +
+        `${join(h, "transcript.json")} was converted to the Anthropic Messages API format; ` +
+        "earlier reasoning could not be carried over."
+      expect(sent).toContain(dumps(note).slice(1, -1))
+      expect(sent).not.toContain("encrypted_content")
+      const back = gpt.requests.at(-1)!
+      expect(back.instructions).toContain("add it as an input_image part to")
+      const input = back.input as Array<Dict>
+      expect(input.some((i) => i.type === "function_call" && i.call_id === "call_bash_1")).toBe(true)
+      expect(dumps(input)).toContain("Claude here.")
+      expect(dumps(input)).toContain("converted to the OpenAI Responses API format")
+    }).pipe(Effect.provide(agent_layer(h, client, { GW_KEY: "k" })))
+  }))
+
+it.effect("an empty session moves to another API without a note and one without a transcript format is refused", () =>
+  temporary((tmp_path) => {
+    const h = make_session(tmp_path, "http://127.0.0.1:9/v1")
+    return Effect.gen(function*() {
+      const agent = yield* Agent.make(h)
+      yield* agent.start()
+      yield* agent.switch_api("claude-opus-5-5", providers.ANTHROPIC, { api_base: "http://127.0.0.1:9" })
+      expect([agent.provider.name, agent.cfg.model, agent.cfg.api_base]).toEqual([
+        "anthropic",
+        "claude-opus-5-5",
+        "http://127.0.0.1:9"
+      ])
+      expect(agent.prompt).toContain("add it as an image block to")
+      expect(agent.notes).toEqual([])
+      expect(existsSync(join(h, "transcript.json"))).toBe(false)
+      const refused = yield* Effect.flip(agent.switch_api("other-model", "unknown"))
+      expect(refused).toBeInstanceOf(SwitchRefused)
+      expect(refused.message).toBe("a session cannot move from anthropic to unknown; start a new one with /new")
+      expect([agent.provider.name, agent.cfg.model]).toEqual(["anthropic", "claude-opus-5-5"])
+    }).pipe(Effect.provide(agent_layer(h, HttpClient.make(() => Effect.die("no request expected")))))
+  }))
 
 const chat_session = (tmp_path: string, url: string, cfg: Dict = {}) =>
   make_session(tmp_path, url + "/v1", { provider: "openai-chat", model: "some/model", pricing_per_token: null, ...cfg })
