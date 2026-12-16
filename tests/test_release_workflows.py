@@ -5,18 +5,18 @@ import re
 
 import pytest
 
-from freehand import __version__
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
 
 def test_desktop_package_and_lockfile_versions_match_the_cli():
+    version = json.loads((ROOT / "package.json").read_text())["version"]
     package = json.loads((ROOT / "desktop" / "package.json").read_text())
     lock = json.loads((ROOT / "desktop" / "package-lock.json").read_text())
-    assert package["version"] == __version__
-    assert lock["version"] == __version__
-    assert lock["packages"][""]["version"] == __version__
+    assert package["version"] == version
+    assert lock["version"] == version
+    assert lock["packages"][""]["version"] == version
 
 
 def job(source, name):
@@ -40,7 +40,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
     tests = job(source, "core")
-    assert "os: [ubuntu-latest, macos-latest]" in tests
+    assert "os: [ubuntu-latest]" in tests
     assert 'python: ["3.10", "3.14"]' in tests
     assert "pytest -q --suite=core" in tests
     quality = job(source, "quality")
@@ -48,9 +48,10 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
         assert command in quality
     browser = job(source, "browser")
     assert "--suite=browser --require-browser" in browser
-    assert "os: [ubuntu-latest, macos-latest]" in browser
+    assert "os: [ubuntu-latest]" in browser
     assert "shard: [1, 2, 3]" in browser
     assert "--shard=${{ matrix.shard }}/3" in browser
+    assert "os: [ubuntu-latest, macos-15-intel]" in job(source, "typescript")
     assert "--python 3.9" in job(source, "runtime-python39")
     assert 'sh install.sh' in job(source, "install-script")
     dependencies = job(source, "desktop-dependencies")

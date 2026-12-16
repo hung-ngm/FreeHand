@@ -79,9 +79,9 @@ locally and in CI, with the same commands every later ticket uses.
 
 **Verify**
 
-- [ ] All six standard commands run and pass on a clean checkout after `bun install`.
-- [ ] `bun run build:runtime` produces one executable, and running it prints `0.2.0`.
-- [ ] Adding a forbidden import to a file under the runtime makes `bun run check:deps` fail; removing it passes.
+- [x] All six standard commands run and pass on a clean checkout after `bun install`.
+- [x] `bun run build:runtime` produces one executable, and running it prints `0.2.0`.
+- [x] Adding a forbidden import to a file under the runtime makes `bun run check:deps` fail; removing it passes.
 - [ ] The existing Python core suite still passes:
       `uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core`.
 - [ ] CI is green on the pushed branch.
