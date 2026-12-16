@@ -105,7 +105,11 @@ service received and what was left in the session directory. It passes against t
 3. Add an `--impl` option with values `python` (run the Python runtime as the container does) and `binary` (run the
    executable from `build:runtime`). Skip `binary` with a clear message when the executable is missing.
 4. Add a normaliser for values that legitimately differ between runs: timestamps, durations, random identifiers,
-   temporary paths, and the runtime source hash. Everything else is compared exactly.
+   temporary paths, the runtime source hash, and the FreeHand version (the user agent `freehand/<version>` and the
+   `"version"` in `.state/meta.json`), which differs between the implementations until ticket 34: the Python
+   runtime reports 0.1.5 and the binary 0.2.0. A request header `accept: */*` is dropped before comparing: Bun's
+   `fetch`, under Effect's HTTP client, adds it to every request and cannot leave it out, and the Python runtime
+   never sends one. Everything else is compared exactly.
 5. Add a comparison mode that runs a scenario against both implementations and diffs requests and files.
 6. Write the first scenario: one turn, text reply, no tool calls, Chat Completions provider.
 
@@ -169,7 +173,7 @@ on all six targets?", which decides how ticket 31 is built. This is a throwaway 
 
 ### 05: Tracer bullet: one text-only turn through the compiled runtime
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** the compiled runtime binary, started on a session directory, loads the configuration, prompt and task,
 sends one Chat Completions request, reads the streamed reply, writes the transcript, journal, state and result, and
@@ -190,10 +194,10 @@ exits 0. Its request is byte-identical to the Python runtime's.
 
 **Verify**
 
-- [ ] Passes conformance: the text-only Chat Completions scenario, with `--impl=binary` and in comparison mode.
-- [ ] The first request body and headers are byte-identical between the two implementations.
-- [ ] The transcript written by the binary is byte-identical to Python's after normalisation.
-- [ ] The JSON helper's test passes against captured Python output containing non-ASCII text and nested objects.
+- [x] Passes conformance: the text-only Chat Completions scenario, with `--impl=binary` and in comparison mode.
+- [x] The first request body and headers are byte-identical between the two implementations.
+- [x] The transcript written by the binary is byte-identical to Python's after normalisation.
+- [x] The JSON helper's test passes against captured Python output containing non-ASCII text and nested objects.
 
 ### 06: The bash tool and the tool loop
 

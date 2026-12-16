@@ -26,6 +26,9 @@ SOURCE_HASH = re.compile(r'("src_hash":\s*")[^"]*"')
 SESSION_ID = re.compile(r'"session_id":\s*"([0-9a-f]{32})"')
 MINUTES = re.compile(r"\d+\.\d min elapsed")
 CLOCK = re.compile(r"^\d\d:\d\d:\d\d ", re.M)
+USER_AGENT = re.compile(r"^(user-agent: freehand/)\S+$", re.M)
+META_VERSION = re.compile(r'("version":\s*")[^"]*"')
+FETCH_ACCEPT = re.compile(r"^accept: \*/\*\n", re.M)
 
 
 def names() -> list[str]:
@@ -117,6 +120,10 @@ def normalise(entry: str, text: str, literals: dict[str, str]) -> str:
     text = DURATIONS.sub(r"\1<duration>", text)
     text = SOURCE_HASH.sub(r'\1<src_hash>"', text)
     text = MINUTES.sub("<minutes> min elapsed", text)
+    if entry.startswith("requests/"):
+        text = FETCH_ACCEPT.sub("", USER_AGENT.sub(r"\1<version>", text))
+    if entry == "session/.state/meta.json":
+        text = META_VERSION.sub(r'\1<version>"', text)
     return CLOCK.sub("<time> ", text) if entry.endswith(".log") else text
 
 

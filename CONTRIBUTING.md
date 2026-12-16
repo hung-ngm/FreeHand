@@ -44,6 +44,7 @@ The TypeScript port is checked with Bun:
 bun install --frozen-lockfile
 bun run lint && bun run typecheck && bun run test && bun run check:deps && bun run check:tests
 bun run build:runtime && bun run build
+uv run pytest -q tests/conformance --impl=binary && uv run pytest -q tests/conformance --impl=compare
 ```
 
 Both suites must pass before merging code changes. In addition:
