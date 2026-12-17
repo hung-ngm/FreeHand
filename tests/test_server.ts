@@ -231,17 +231,26 @@ it.live("test_interrupt_does_not_wait_for_slow_snapshot_and_emits_stopping", () 
       const at = `/api/sessions/${sid}`
       const arrived = Deferred.makeUnsafe<void>()
       c.agent.call_model = () => Effect.andThen(Deferred.succeed(arrived, undefined), Effect.never)
+      const snap_started = Deferred.makeUnsafe<void>()
+      const release_snap = Deferred.makeUnsafe<void>()
+      const real = c.snaps.checkpoint.bind(c.snaps)
+      c.snaps.checkpoint = (label) =>
+        Effect.andThen(Effect.andThen(Deferred.succeed(snap_started, undefined), Deferred.await(release_snap)),
+          real(label))
       const seen = watch(c)
       yield* post(s, at + "/message", { text: "stop me fast" })
       yield* Deferred.await(arrived)
+      yield* Deferred.await(snap_started)
       const t0 = Date.now()
       const stopped = yield* post(s, at + "/interrupt")
       expect([stopped.status, stopped.data]).toEqual([200, { ok: true }])
       yield* wait_until(() => count(seen, "idle") > 0)
       expect(Date.now() - t0).toBeLessThan(2000)
+      expect(Deferred.isDoneUnsafe(release_snap)).toBe(false)
       expect(count(seen, "stopping")).toBeGreaterThan(0)
       expect(seen.find((e) => e.type === "turn_end")!.status).toBe("interrupted")
       expect(seen.find((e) => e.type === "idle")!.state).toMatchObject({ busy: false, stopping: false })
+      yield* Deferred.succeed(release_snap, undefined)
     })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
   }))
 
@@ -263,7 +272,7 @@ it.effect("test_a_stopped_turn_read_back_ends_when_it_was_stopped", () =>
 
 it.live("test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_turn_ends", () =>
   in_tmp((tmp_path) => {
-    const gpt = new FakeResponses([[tool_call("bash", 1, { command: "sleep 2; echo step1" })], [say("GPT done.")]])
+    const gpt = new FakeResponses([[tool_call("bash", 1, { command: "sleep 1; echo step1" })], [say("GPT done.")]])
     const claude = new FakeAnthropic([[anthropic_text("Claude here.")]])
     const claude_base = "http://127.0.0.1:10"
     const client = HttpClient.make((request, url) =>
@@ -575,5 +584,246 @@ it.live("a turn another process runs on the session is followed and taken up onc
       expect((done.state as Dict).elsewhere).toBe(false)
       expect(JSON.stringify(done.history)).toContain("answered in the terminal")
       expect(c.agent.items.length).toBe(other.items.length)
+    })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+const user_text = (c: Controller, text: string) =>
+  Effect.gen(function*() {
+    c.agent.items.push(c.agent.provider.user([{ type: "input_text", text }]))
+    yield* c.agent.journal("user", { text })
+    yield* c.agent.save_transcript()
+  })
+
+it.live("test_a_new_session_is_listed_at_once_even_while_its_first_snapshot_is_slow", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([[say("ok")]])
+    return Effect.scoped(Effect.gen(function*() {
+      yield* session.save_setting("api_base", fake.url)
+      yield* session.set_trust(tmp_path, true)
+      const s = yield* start(tmp_path)
+      const made = yield* post(s, "/api/sessions", { cwd: tmp_path })
+      const sid = String(made.data.id)
+      const c = yield* s.hub.controller(sid)
+      const real = c.snaps.checkpoint.bind(c.snaps)
+      c.snaps.checkpoint = (label) => Effect.andThen(Effect.sleep("1000 millis"), real(label))
+      yield* post(s, `/api/sessions/${sid}/message`, { text: "a big folder" })
+      const projects = (yield* call(s, "/api/state")).data.projects as Array<Dict>
+      expect(projects[0]!.path).toBe(tmp_path)
+      expect((projects[0]!.sessions as Array<Dict>).map((r) => r.id)).toEqual([sid])
+      const since = (yield* state(s, `/api/sessions/${sid}`)).since as number
+      expect(since).toBeTruthy()
+      expect(Math.abs(since - Date.now() / 1000)).toBeLessThan(10)
+      yield* wait_until(() => !c.busy, 10)
+    })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+it.live("test_a_reply_branches_into_a_new_chat_that_holds_the_conversation_up_to_it", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([[say("One.")], [say("Two.")], [say("Three.")], [say("Branch answer.")]])
+    return Effect.scoped(Effect.gen(function*() {
+      const s = yield* project(tmp_path, fake.url)
+      const [sid, c] = yield* created(s)
+      const at = `/api/sessions/${sid}`
+      const seen = watch(c)
+      for (const [k, text] of ["first", "second", "third"].entries()) {
+        yield* post(s, at + "/message", { text })
+        yield* wait_until(() => count(seen, "idle") === k + 1)
+      }
+      yield* session.set_title(join(yield* session.sessions_dir, sid), "Plans")
+      const transcript = join(yield* session.sessions_dir, sid, "transcript.json")
+      const before = readFileSync(transcript, "utf8")
+
+      expect((yield* post(s, at + "/branch", { n: 7 })).status).toBe(409)
+      const made = yield* post(s, at + "/branch", { n: 0 })
+      expect(made.status).toBe(200)
+      expect(made.data.id).not.toBe(sid)
+      const opened = (yield* call(s, `/api/sessions/${made.data.id}`)).data
+      const shown = (opened.history as Array<Dict>).filter((e) => e.type === "user" || e.type === "assistant")
+        .map((e) => [e.type, e.text])
+      expect(shown).toEqual([["user", "first"], ["assistant", "One."]])
+      expect((opened.state as Dict).title).toBe("Plans (branch)")
+      expect((opened.state as Dict).cwd).toBe(s.hub.cwd)
+      expect(readFileSync(transcript, "utf8")).toBe(before)
+
+      const branch = yield* s.hub.controller(String(made.data.id))
+      const branch_seen = watch(branch)
+      yield* post(s, `/api/sessions/${made.data.id}/message`, { text: "another way" })
+      yield* wait_until(() => fake.requests.length === 4 && count(branch_seen, "idle") === 1)
+      const sent = JSON.stringify(fake.requests[3]!.input)
+      for (const word of ["first", "One.", "another way"]) expect(sent).toContain(word)
+      for (const word of ["second", "Two.", "Three."]) expect(sent).not.toContain(word)
+
+      const whole = yield* post(s, at + "/branch", { n: 2 })
+      expect(whole.status).toBe(200)
+      const history = (yield* call(s, `/api/sessions/${whole.data.id}`)).data.history as Array<Dict>
+      expect(history.filter((e) => e.type === "assistant").map((e) => e.text)).toEqual(["One.", "Two.", "Three."])
+    })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+it.live("test_a_session_is_created_run_and_read_back_through_the_api", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([
+      [tool_call("bash", 1, { command: "echo hi > made.txt && cat made.txt" })],
+      [say("Made **made.txt**.")],
+      [say("Second answer.")]
+    ])
+    return Effect.scoped(Effect.gen(function*() {
+      yield* session.save_setting("api_base", fake.url)
+      yield* session.set_trust(tmp_path, true)
+      const s = yield* start(tmp_path)
+      const first_state = (yield* call(s, "/api/state"))
+      expect(first_state.status).toBe(200)
+      expect(first_state.data.cwd).toBe(tmp_path)
+      expect(first_state.data.sessions).toEqual([])
+      expect(first_state.data.model).toBe(session.DEFAULT_MODEL)
+      expect(first_state.data.efforts).toContain(first_state.data.reasoning_effort)
+
+      const [sid, c] = yield* created(s)
+      const seen: Array<Dict> = [{ type: "hello" }]
+      c.listeners.push((event) => seen.push(event))
+      const sent = yield* post(s, `/api/sessions/${sid}/message`, { text: "make a file" })
+      expect([sent.status, sent.data]).toEqual([200, { result: "started" }])
+      yield* wait_until(() => count(seen, "idle") > 0, 10)
+
+      const kinds = seen.map((e) => e.type)
+      expect(kinds.slice(0, 2)).toEqual(["hello", "user"])
+      expect(kinds).toContain("tool_start")
+      expect(kinds.slice(-2)).toEqual(["turn_end", "idle"])
+      const tool = seen.find((e) => e.type === "tool_end")!
+      expect([tool.output, tool.ok]).toEqual(["hi", true])
+      expect(seen.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("Made **made.txt**.")
+      expect(seen.at(-2)!.status).toBe("replied")
+      expect((seen.at(-1)!.state as Dict).busy).toBe(false)
+      const seqs = seen.slice(1).map((e) => e.seq as number)
+      expect(seqs).toEqual([...seqs].sort((a, b) => a - b))
+      expect(readFileSync(join(tmp_path, "made.txt"), "utf8")).toBe("hi\n")
+      const first = (((fake.requests[0]!.input as Array<Dict>)[0]!.content as Array<Dict>)[0]!.text) as string
+      expect(first.startsWith("<context>\n<environment>")).toBe(true)
+      expect(first.endsWith("make a file")).toBe(true)
+
+      const data = (yield* call(s, `/api/sessions/${sid}`)).data
+      const history = data.history as Array<Dict>
+      expect(history.map((e) => e.type)).toEqual(["user", "tool", "assistant", "changes"])
+      expect((history[3]!.files as Array<Dict>).map((f) => f.path)).toContain("made.txt")
+      expect(history[1]!.output).toBe("hi")
+      expect(history[2]!.text).toBe("Made **made.txt**.")
+      const times = history.slice(0, 3).map((e) => e.at as number)
+      expect(times).toEqual([...times].sort((a, b) => a - b))
+      expect(times[0]).toBeGreaterThan(1e9)
+      const st = data.state as Dict
+      expect(st.model).toBe(first_state.data.model)
+      expect([st.title, st.model_calls]).toEqual(["make a file", 2])
+      expect(((yield* call(s, "/api/state")).data.sessions as Array<Dict>).map((r) => r.id)).toEqual([sid])
+      const records = JSON.parse(readFileSync(join(yield* session.sessions_dir, sid, "messages.json"), "utf8"))
+      expect([records[0].text, records[0].items]).toEqual(["make a file", 0])
+    })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+it.live("test_rewind_explains_other_busy_conversation_but_allows_conversation_only", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const s = yield* project(tmp_path)
+      const [sid, c] = yield* created(s)
+      const text = "Take this message back"
+      yield* user_text(c, text)
+      const [, other] = yield* created(s)
+      other.busy = true
+      for (const what of ["code", "both"]) {
+        const got = yield* post(s, `/api/sessions/${sid}/rewind`, { n: 0, what })
+        expect(got.status).toBe(409)
+        expect(got.data.code).toBe("folder_busy")
+        expect(String(got.data.error)).toContain("Another conversation")
+        expect(String(got.data.error)).toContain("conversation only")
+        expect(c.agent.items.length).toBeGreaterThan(0)
+      }
+      const got = yield* post(s, `/api/sessions/${sid}/rewind`, { n: 0, what: "conversation" })
+      expect([got.status, got.data.text]).toEqual([200, text])
+      expect(c.agent.items).toEqual([])
+      other.busy = false
+    })).pipe(Effect.provide(cli_layer(tmp_path, new FakeResponses([]).client, env)))
+  ))
+
+it.live("test_stopped_receipt_is_already_idle_and_can_rewind", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([])
+    return Effect.scoped(Effect.gen(function*() {
+      const s = yield* project(tmp_path, fake.url)
+      const [sid, c] = yield* created(s)
+      const started = Deferred.makeUnsafe<void>()
+      const observed: Array<readonly [boolean, boolean, unknown]> = []
+      c.agent.submit = (text, _images, on_cancel) =>
+        Effect.gen(function*() {
+          yield* user_text(c, text)
+          yield* Deferred.await(c._last_snap!)
+          yield* Deferred.succeed(started, undefined)
+          return yield* Effect.never
+        }).pipe(Effect.onInterrupt(() => on_cancel ?? Effect.void))
+      c.listeners.push((event) => {
+        if (event.status === "interrupted") observed.push([c.busy, c.stopping, event.state])
+      })
+      yield* c.send("A message to take back")
+      yield* Deferred.await(started)
+      yield* c.interrupt()
+      yield* wait_until(() => observed.length > 0 && !c.busy)
+      expect(observed[0]!.slice(0, 2)).toEqual([false, false])
+      expect((observed[0]![2] as Dict).busy).toBe(false)
+      const got = yield* post(s, `/api/sessions/${sid}/rewind`, { n: 0, what: "both" })
+      expect(got.status).toBe(200)
+      expect(c.agent.items).toEqual([])
+    })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+it.live("test_what_a_turn_changed_is_shown_undone_and_rewound", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([
+      [tool_call("bash", 1, { command: "echo one > a.txt; echo started; sleep 0.6; echo finished" })],
+      [say("First.")],
+      [tool_call("bash", 2, { command: "echo two > b.txt" })],
+      [say("Second.")]
+    ])
+    return Effect.scoped(Effect.gen(function*() {
+      const s = yield* project(tmp_path, fake.url)
+      const cwd = s.hub.cwd
+      const [sid, c] = yield* created(s)
+      const at = `/api/sessions/${sid}`
+      const seen = watch(c)
+      yield* post(s, at + "/message", { text: "first" })
+      yield* wait_until(() => count(seen, "idle") > 0, 10)
+      const live = seen.filter((e) => e.type === "tool_output").map((e) => e.delta).join("")
+      expect(live.startsWith("started")).toBe(true)
+      expect(live).not.toContain("$ echo one")
+      const made = seen.find((e) => e.type === "changes")!
+      expect((made.files as Array<Dict>).map((f) => [f.status, f.path, f.added])).toEqual([["A", "a.txt", 1]])
+      const diff = yield* call(s, `${at}/changes?commit=${made.commit}&to=${made.to}`)
+      expect(diff.status).toBe(200)
+      expect(String(diff.data.patch)).toContain("+one")
+      expect(diff.data.files).toEqual(made.files)
+      expect((yield* call(s, at + "/changes?commit=HEAD;rm")).status).toBe(400)
+
+      const ran = yield* post(s, at + "/shell", { command: "echo mine" })
+      expect([ran.status, ran.data.rc, ran.data.output, ran.data.shared]).toEqual([200, 0, "mine", true])
+      yield* post(s, at + "/message", { text: "second" })
+      yield* wait_until(() => count(seen, "idle") === 2, 10)
+      const told = JSON.stringify(fake.requests[2]!.input).replaceAll("\\n", "\n")
+      expect(told).toContain("I ran this command myself:\n$ echo mine\nmine")
+      expect(seen.filter((e) => e.type === "user").map((e) => [e.text, e.n])).toEqual([["first", 0], ["second", 1]])
+
+      const since = (yield* call(s, at + "/changes")).data
+      expect(since.label).toBe("second")
+      expect((since.files as Array<Dict>).map((f) => f.path)).toEqual(["b.txt"])
+      const undone = yield* post(s, at + "/undo")
+      expect(undone.status).toBe(200)
+      expect(undone.data.files).toEqual([{ status: "A", path: "b.txt" }])
+      expect(existsSync(join(cwd, "b.txt"))).toBe(false)
+      expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("one\n")
+
+      expect((yield* post(s, at + "/rewind", { n: 5, what: "both" })).status).toBe(409)
+      let back = yield* post(s, at + "/rewind", { n: 1, what: "conversation" })
+      expect([back.status, back.data.text, back.data.conversation]).toEqual([200, "second", true])
+      expect((back.data.history as Array<Dict>).filter((e) => e.type === "user").map((e) => e.text))
+        .toEqual(["first"])
+      back = yield* post(s, at + "/rewind", { n: 0, what: "code" })
+      expect([back.status, back.data.files, back.data.text]).toEqual([200, 1, ""])
+      expect(existsSync(join(cwd, "a.txt"))).toBe(false)
     })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
   }))

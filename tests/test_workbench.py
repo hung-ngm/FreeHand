@@ -32,6 +32,16 @@ def create(client, no_project=False):
     return data["id"]
 
 
+def model_calls(client, sid):
+    if isinstance(client, BinaryClient):
+        try:
+            meta = json.loads((session.sessions_dir() / sid / ".state" / "meta.json").read_text())
+        except FileNotFoundError:
+            return 0
+        return meta.get("model_calls", 0)
+    return client.hub.controller(sid).agent.meta["model_calls"]
+
+
 def get(client, action, sid=None, **data):
     args = {**({"session": sid} if sid else {}), **data}
     query = "&".join(f"{key}={quote(str(value))}" for key, value in args.items())

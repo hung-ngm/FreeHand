@@ -15,6 +15,7 @@ import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as attachments from "./attachments.ts"
 import { ControlError, Controller, history, IMAGES_MAX } from "./control.ts"
+import * as gitflow from "./gitflow.ts"
 import * as mcp from "./mcp.ts"
 import * as modelicons from "./modelicons.ts"
 import { type AgentServices, plan_signs, VERSION } from "./runtime/agent.ts"
@@ -30,6 +31,7 @@ import {
   isDict,
   loads,
   path_join,
+  py_int,
   py_or,
   py_split,
   py_str,
@@ -526,7 +528,10 @@ export class Hub {
     })
   }
 
-  create(cwd: string | null, worktree: unknown = null): Effect.Effect<Controller, ApiError, ServerServices> {
+  create(
+    cwd: string | null,
+    worktree: unknown = null
+  ): Effect.Effect<Controller, ApiError | session.SettingsError | WorkbenchError, ServerServices> {
     return Effect.gen({ self: this }, function*() {
       if (Option.isSome(yield* Effect.option(Effect.flip(session.read_settings)))) {
         return yield* Effect.fail(
@@ -538,14 +543,45 @@ export class Hub {
           project: yield* session.project_key(cwd)
         }))
       }
-      if (truthy(worktree) && cwd !== null) return unported(26, "a session in a worktree of its own")
-      const d = yield* session.create(cwd, { interactive: true, web: true })
+      let d: string
+      if (truthy(worktree) && cwd !== null) {
+        if (!isDict(worktree)) return yield* Effect.fail(api_error(400, "Invalid worktree."))
+        const base = py_str(py_or(field(worktree, "base"), ""))
+        const target = yield* gitflow.new_worktree(cwd, field(worktree, "branch"), base)
+        d = yield* session.create(target, {
+          interactive: true,
+          worktree: { project: cwd, branch: worktree.branch, base },
+          web: true
+        })
+      } else {
+        d = yield* session.create(cwd, { interactive: true, web: true })
+      }
       const raw = field(yield* session.load_settings, "web_projects")
       const hidden = isDict(raw) && Array.isArray(raw.hidden) ? raw.hidden : []
-      if (hidden.includes(py_str(cwd))) unported(28, "listing a hidden project again")
+      if (hidden.includes(py_str(cwd))) yield* this.list_project(cwd, true)
       const c = yield* Controller.make(d, py_str(field(yield* session.info(d), "cwd")))
       this.controllers.set(base_name(d), c)
       return c
+    })
+  }
+
+  list_project(raw: unknown, listed: boolean): Effect.Effect<string, ApiError | session.SettingsError, session.Services> {
+    return Effect.gen({ self: this }, function*() {
+      const path = listed ? yield* this.folder(raw) : py_str(py_or(raw, ""))
+      if (!path) return yield* Effect.fail(api_error(400, "Which folder?"))
+      const found = field(yield* session.load_settings, "web_projects")
+      const saved = isDict(found) && truthy(found) ? found : {}
+      const list = (name: string) => {
+        const items = py_or(field(saved, name), [])
+        return (Array.isArray(items) ? items : []).filter((p) => p !== path)
+      }
+      const added = list("added")
+      const hidden = list("hidden")
+      yield* session.save_setting("web_projects", {
+        added: listed ? [...added, path] : added,
+        hidden: listed ? hidden : [...hidden, path]
+      })
+      return path
     })
   }
 
@@ -715,7 +751,6 @@ const LATER_SESSION_GET: Record<string, number> = {
   "file-info": 28,
   "file-preview": 28,
   "download": 28,
-  "rewind-preview": 26,
   "context": 28,
   "export": 27
 }
@@ -810,8 +845,15 @@ const get = (
           return yield* Effect.fail(api_error(400, "That is not a checkpoint."))
         }
       }
-      if (query.commit || query.to) return unported(26, "the changes between checkpoints")
-      return json(yield* c.changes())
+      return json(yield* c.changes(query.commit ?? null, query.to ?? null))
+    }
+    if (session_route && parts[3] === "rewind-preview") {
+      const c = yield* hub.controller(parts[2]!)
+      const preview = yield* c.rewind_preview(py_int(query.n ?? -1))
+      const busy = yield* Effect.isFailure(hub.workbench.idle_folder(yield* c.workdir()))
+      return json(busy
+        ? { files: [], off: "Another conversation is working in this folder. Only the conversation will be undone." }
+        : preview)
     }
     if (session_route && parts[3] === "models") {
       const c = yield* hub.controller(parts[2]!)
@@ -869,7 +911,11 @@ const post = (hub: Hub, parts: Array<string>, data: Dict): Effect.Effect<unknown
       return { icons: modelicons.icons_for(names) }
     }
     if (parts.length === 3 && parts[0] === "api" && parts[1] === "workbench") {
-      return yield* hub.workbench.post(parts[2]!, data)
+      return yield* hub.workbench.post(parts[2]!, data).pipe(Effect.catchDefect((defect) =>
+        defect instanceof Error && Object.getPrototypeOf(defect) === Error.prototype
+          ? Effect.fail(new WorkbenchError({ message: defect.message, status: 400, code: "workbench" }))
+          : Effect.die(defect)
+      ))
     }
     if (at("api", "shutdown")) return unported(29, "the background server")
     if (at("api", "trust")) {
@@ -932,9 +978,38 @@ const post = (hub: Hub, parts: Array<string>, data: Dict): Effect.Effect<unknown
         c.emit({ type: "title", title: py_or(field(yield* c.state(), "title"), "") })
         return { state: yield* c.state() }
       }
-      if (["revert-files", "put-back", "undo", "rewind", "branch"].includes(action)) {
+      if (action === "revert-files") {
+        const paths = data.paths
+        if (!(Array.isArray(paths) && paths.length && paths.every((p) => typeof p === "string"))) {
+          return yield* Effect.fail(api_error(400, "Choose the files to put back."))
+        }
+        return yield* c.revert_files(paths)
+      }
+      if (action === "put-back") {
+        yield* hub.workbench.idle_folder(yield* c.workdir())
+        return { ...(yield* c.put_back()), state: yield* c.state() }
+      }
+      if (action === "undo") {
+        yield* hub.workbench.idle_folder(yield* c.workdir())
+        return { ...(yield* c.undo()), state: yield* c.state() }
+      }
+      if (action === "rewind") {
         yield* c.idle()
-        return unported(26, `the session action ${action}`)
+        if (data.what === "code" || data.what === "both") {
+          if (yield* Effect.isFailure(hub.workbench.idle_folder(yield* c.workdir()))) {
+            return yield* Effect.fail(api_error(409, "Another conversation is working in this folder. " +
+              "Uncheck \u2018Revert file changes\u2019 to undo the conversation only, " +
+              "or stop that conversation first.", "folder_busy"))
+          }
+        }
+        const n = py_int(field(data, "n", -1))
+        const asked = (yield* history(c.dir)).filter((e) => e.type === "user" && e.n === n)
+        const done = yield* c.rewind(n, py_str(field(data, "what")), field(data, "force") === true)
+        const pictures = asked.length && done.conversation ? field(asked[0]!, "pictures", []) : []
+        return { ...done, pictures, state: yield* c.state(), history: yield* history(c.dir) }
+      }
+      if (action === "branch") {
+        return { id: base_name(yield* c.branch(py_int(field(data, "n", -1)))) }
       }
       if (["file-action", "flag", "delete"].includes(action)) return unported(28, `the session action ${action}`)
     }

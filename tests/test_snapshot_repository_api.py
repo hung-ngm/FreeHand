@@ -1,8 +1,7 @@
 """Restore failures keep files, checkpoints and conversation intact through the real HTTP API."""
 import pytest
 
-from test_rewind_preview import conversation, message
-from test_server import project as project_fixture
+from test_rewind_preview import conversation, message, project as project_fixture
 from test_snapshot_repositories import advance, contents, repository
 
 project = project_fixture

@@ -51,7 +51,7 @@ def test_workbench_panels_file_csv_git_and_safe_review(client, chrome_page):
                      "document.querySelector('#dialog form').requestSubmit()")
     chrome_page.wait_for("input.value.includes('Please keep the original header')")
     assert "data.csv:2" in chrome_page.eval("input.value")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -99,7 +99,7 @@ def test_terminal_does_not_send_model_messages_and_appearance_survives_reload(cl
     chrome_page.eval("freehandStorage.flush()")
     chrome_page.navigate(server.address(client.httpd, client.hub))
     chrome_page.wait_for("document.documentElement.lang === 'zh-CN'")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -142,7 +142,7 @@ def test_remapped_shortcut_replaces_default_and_handles_document_events(client, 
 def test_sidebar_refresh_keeps_keyboard_focus(client, chrome_page):
     from test_no_project import record
     sid = create(client)
-    record(client.hub.controller(sid).dir, "Keyboard navigation", 1)
+    record(session.sessions_dir() / sid, "Keyboard navigation", 1)
     start(chrome_page, client, sid)
     chrome_page.eval("document.querySelector('#sessions .row').focus(); drawSessions()")
     assert chrome_page.eval("document.activeElement.matches('#sessions .row')")
@@ -197,7 +197,7 @@ def test_overview_commits_shows_the_branch_and_settings_is_one_window(client, ch
     assert "Advanced" not in tabs                     # each connection has its own Advanced settings instead
     chrome_page.eval("void confirmDialog('Sure?', 'Nothing happens.', 'Yes')")
     chrome_page.wait_for("Boolean(document.querySelector('dialog.stacked[open]')) && $('dialog').open")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -225,7 +225,7 @@ def test_context_settings_are_opt_in_and_save_current_or_new_defaults(client, ch
     wait_until(lambda: session.read_settings().get("compaction", {}).get("enabled") is False,
                what="compaction defaults saved")
     assert client.hub.controller(sid).agent.cfg["compaction"]["enabled"]
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -288,7 +288,7 @@ def test_files_shows_its_folder_as_steps_and_keeps_it_when_a_file_is_opened_and_
     chrome_page.wait_for(f"view.drawer === 'workbench' && {crumbs}.endsWith('/src')")
     chrome_page.eval("document.querySelector('#drawer .crumb').click()")
     chrome_page.wait_for("document.querySelectorAll('#drawer .crumb').length === 1")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 

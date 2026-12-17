@@ -4,7 +4,7 @@ import json
 import pytest
 
 from browser_ui import click, review_screenshots
-from test_server import project as project_fixture
+from test_rewind_preview import project as project_fixture
 from test_snapshot_repositories import contents
 from test_snapshot_repository_api import nested_turn
 from test_web_workbench import start

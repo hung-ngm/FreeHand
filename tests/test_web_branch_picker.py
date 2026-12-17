@@ -95,7 +95,7 @@ def test_all_branches_can_be_searched_and_main_selected(client, chrome_page, exi
         click(page, ".branch-before button")  # The Local action remains available after choosing a worktree.
         assert page.eval("freehandNewSession()") == {}
     assert page.eval("input.value") == "Keep this draft"
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not page.exceptions
 
 

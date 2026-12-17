@@ -741,3 +741,16 @@ export const run_headless = (
     options.console(`${status_text(agent)} · ${status} · session ${session_dir}\n`)
     return [rc, summary ?? ""] as const
   })
+
+export const user_item_text = (item: unknown): string => {
+  if (item === null || typeof item !== "object" || Array.isArray(item)) return ""
+  const dict = item as Record<string, unknown>
+  if (dict.role !== "user") return ""
+  const content = dict.content
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  return content
+    .filter((b): b is Record<string, unknown> => b !== null && typeof b === "object" && !Array.isArray(b))
+    .map((b) => py_str("text" in b ? b.text : ""))
+    .join(" ")
+}
