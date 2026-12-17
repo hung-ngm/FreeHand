@@ -259,3 +259,10 @@ it.live("test_the_browser_is_offered_and_may_set_only_the_efforts_of_the_model",
       })
     })).pipe(Effect.provide(cli_layer(tmp_path, client, { MOONSHOT_API_KEY: "sk-moonshot" })))
   }))
+
+it("test_names_said_for_the_levels", () => {
+  expect(ui.effort_label("none", ["none", "high"])).toBe("off")
+  expect(ui.effort_label("high", ["none", "high"])).toBe("on")
+  expect(ui.effort_label("high", ["none", "high", "max"])).toBe("high")
+  expect(ui.efforts_text(["low", "high", "max"])).toBe("low, high or max")
+})

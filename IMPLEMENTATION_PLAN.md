@@ -932,7 +932,7 @@ Split into 32c and 32c2 because the commands do not fit one context window: 32c 
 signing in, the trust question and the commands that read or change settings; 32c2 has the commands that move
 between sessions and back through one.
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** the pickers and questions (`select`, `confirm`, `ask`, `secret`, `wait`), the first-start sign-in and
 the trust question, `/help`, `/model`, `/effort`, `/thinking`, `/theme` (its picker), `/vim`, `/mouse`, `/login`,
@@ -952,8 +952,8 @@ the trust question, `/help`, `/model`, `/effort`, `/thinking`, `/theme` (its pic
 
 **Verify**
 
-- [ ] Translated tests of this part pass, and no ticket-32c exemption is left.
-- [ ] Pseudo-terminal checks of the first-start sign-in, the model picker and the trust question pass against
+- [x] Translated tests of this part pass, and no ticket-32c exemption is left.
+- [x] Pseudo-terminal checks of the first-start sign-in, the model picker and the trust question pass against
   `build/freehand` and against Python.
 
 ### 32c2: Terminal interface: sessions, undo and rewind

@@ -57,6 +57,20 @@ const attributes = (look: style.Look): number =>
   (look.bold ? BOLD : 0) | (look.dim ? DIM : 0) | (look.italic ? ITALIC : 0) | (look.underline ? UNDERLINE : 0) |
   (look.reverse ? INVERSE : 0) | (look.strike ? STRIKE : 0)
 
+const span = (h: any, [name, text]: tui.Span, palette: style.Palette): unknown => {
+  const look = style.look(name, palette)
+  const props: Dict = {}
+  if (look.fg) props.fg = look.fg
+  if (look.bg) props.bg = look.bg
+  const attrs = attributes(look)
+  if (attrs) props.attributes = attrs
+  return h.span.style(props).children(text)
+}
+
+const row = (h: any, key: string, line: tui.Line, palette: style.Palette): unknown =>
+  h.text.key(key).style({ wrapMode: "none", height: 1 })
+    .children(line.length ? line.map((s) => span(h, s, palette)) : [h.span.children(" ")])
+
 class Screen {
   readonly app: ui.Interactive
   readonly log: tui.ScreenLog
@@ -90,19 +104,8 @@ class Screen {
     return Msg.Tick()
   }
 
-  span(h: any, [name, text]: tui.Span): unknown {
-    const look = style.look(name, this.app.palette)
-    const props: Dict = {}
-    if (look.fg) props.fg = look.fg
-    if (look.bg) props.bg = look.bg
-    const attrs = attributes(look)
-    if (attrs) props.attributes = attrs
-    return h.span.style(props).children(text)
-  }
-
   row(h: any, key: string, line: tui.Line): unknown {
-    return h.text.key(key).style({ wrapMode: "none", height: 1 })
-      .children(line.length ? line.map((s) => this.span(h, s)) : [h.span.children(" ")])
+    return row(h, key, line, this.app.palette)
   }
 
   view(h: any, model: typeof Model.Type): unknown {
@@ -110,6 +113,18 @@ class Screen {
     const width = model.width
     const app = this.app
     const area = this.area
+    const question = area.question
+    if (question) {
+      const body = question.lines(width, Math.max(model.height - 2, 4)).slice(-Math.max(model.height - 1, 1))
+      const shown = this.log.tail(Math.max(model.height - 1 - body.length, 0))
+      return h.box.style({ flexDirection: "column", width: "100%", height: "100%" }).children(
+        h.box.key("log").style({ flexDirection: "column", flexGrow: 1, overflow: "hidden" }).children(
+          shown.map((line, i) => this.row(h, `l${i}`, line))
+        ),
+        this.row(h, "gap", []),
+        ...body.map((line, i) => this.row(h, `q${i}`, line))
+      )
+    }
     const working = app.busy || app.running
     const activity = app.running ? app.shell_lines() : app.busy ? app.activity() : []
     const input = area.input_lines(width)
@@ -156,10 +171,93 @@ const component = (screen: Screen, inbox: Queue.Queue<Msg>) =>
     view: (h, model) => screen.view(h, model) as never
   })
 
+const open_renderer = Effect.gen(function*() {
+  const done = yield* Deferred.make<void>()
+  const renderer = yield* Effect.acquireRelease(
+    Effect.promise(() =>
+      createCliRenderer({
+        exitOnCtrlC: false,
+        useMouse: false,
+        targetFps: 30,
+        onDestroy: () => Deferred.doneUnsafe(done, Exit.void)
+      })
+    ),
+    (r) =>
+      Effect.promise(async () => {
+        if (!r.isDestroyed) r.destroy()
+        await r.closed
+      })
+  )
+  return [renderer, done] as const
+})
+
+const alone_component = (question: tui.Question, palette: style.Palette, inbox: Queue.Queue<Msg>) =>
+  OpenTui.component({ name: "FreehandQuestion", model: Model, message: Msg }).make({
+    init: () => ({ frame: 0, width: process.stdout.columns || 80, height: process.stdout.rows || 24 }),
+    update: {
+      Tick: ($) => $.evolve({ frame: $.model.frame + 1 }),
+      Resize: ($, { height, width }) => $.evolve({ width, height }),
+      Quit: ($) => $.run(OpenTuiCommand.quit())
+    },
+    subscriptions: () => [
+      Subscription.make("inbox", Stream.fromQueue(inbox)),
+      OpenTuiSubscription.onResize(({ height, width }) => Msg.Resize({ width, height })),
+      OpenTuiSubscription.onKeyPress((payload) => {
+        question.press({
+          name: payload.key,
+          ctrl: payload.ctrl,
+          meta: payload.meta || payload.option,
+          shift: payload.shift,
+          sequence: payload.sequence
+        })
+        return Msg.Tick()
+      }, { preventDefault: "always" }),
+      OpenTuiSubscription.onPaste(({ text }) => {
+        question.paste(text)
+        return Msg.Tick()
+      }, { preventDefault: "always" })
+    ],
+    view: (h: any, model) =>
+      h.box.style({ flexDirection: "column", width: "100%", height: "100%" }).children(
+        ...question.lines(model.width, model.height).map((line, i) => row(h, `q${i}`, line, palette))
+      ) as never
+  })
+
+export const alone = <A>(
+  palette: style.Palette,
+  make: (done: (answer: A) => void) => tui.Question
+): Effect.Effect<A> =>
+  Effect.scoped(Effect.gen(function*() {
+    const answer = yield* Deferred.make<A>()
+    const question = make((value) => Deferred.doneUnsafe(answer, Exit.succeed(value)))
+    const inbox = yield* Queue.unbounded<Msg>()
+    const [renderer, done] = yield* open_renderer
+    yield* Renderer.mount(alone_component(question, palette, inbox), {}, renderer.root).pipe(
+      Effect.provide(OpenTuiHost.layerFromRenderer(renderer))
+    )
+    yield* Effect.forkChild(Effect.forever(Effect.gen(function*() {
+      yield* Effect.sleep("80 millis")
+      Queue.offerUnsafe(inbox, Msg.Tick())
+    })))
+    const value = yield* Deferred.await(answer)
+    Queue.offerUnsafe(inbox, Msg.Quit())
+    yield* Deferred.await(done)
+    process.stdout.write("\x1b[?1049l\x1b[?7h\x1b[?25h")
+    return value
+  }))
+
+export const select = (
+  palette: style.Palette,
+  title: string,
+  rows: ReadonlyArray<readonly [string, string]>,
+  options: tui.SelectOptions = {}
+): Effect.Effect<tui.Picked> => alone(palette, (done) => new tui.Select(title, rows, options, done))
+
 export interface TerminalOptions {
   readonly first?: string | null
   readonly overrides?: Dict
   readonly key_names?: ReadonlyArray<string>
+  readonly sign_in?: ui.SignIn | null
   readonly applied?: Dict
 }
 
@@ -175,28 +273,14 @@ export const run = (
     const inbox = yield* Queue.unbounded<Msg>()
     const screen = new Screen(app, log)
     log.on_change = () => screen.refresh()
-    const done = yield* Deferred.make<void>()
-    const renderer = yield* Effect.acquireRelease(
-      Effect.promise(() =>
-        createCliRenderer({
-          exitOnCtrlC: false,
-          useMouse: false,
-          targetFps: 30,
-          onDestroy: () => Deferred.doneUnsafe(done, Exit.void)
-        })
-      ),
-      (r) =>
-        Effect.promise(async () => {
-          if (!r.isDestroyed) r.destroy()
-          await r.closed
-        })
-    )
+    const [renderer, done] = yield* open_renderer
     yield* Renderer.mount(component(screen, inbox), {}, renderer.root).pipe(
       Effect.provide(OpenTuiHost.layerFromRenderer(renderer))
     )
     yield* Effect.forkChild(Effect.forever(Effect.gen(function*() {
       yield* Effect.sleep("80 millis")
-      if (screen.dirty || app.busy || app.running || Date.now() / 1000 < screen.area.flash_until + 0.1) {
+      const flashing = Date.now() / 1000 < screen.area.flash_until + 0.1
+      if (screen.dirty || app.busy || app.running || screen.area.question || flashing) {
         screen.dirty = false
         Queue.offerUnsafe(inbox, Msg.Tick())
       }

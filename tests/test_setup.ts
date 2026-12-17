@@ -13,6 +13,7 @@ import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import { call, FakeResponses, meta, say } from "./fakes.ts"
 import { cli_layer, freehand_home, in_tmp, new_config, run_cli } from "./headless.ts"
+import { Driver, wait_until as drive_until } from "./repl_driver.ts"
 import { wait_until } from "./web.ts"
 
 interface Setup {
@@ -412,3 +413,23 @@ it.live("test_signing_in_over_ssh_says_how_the_browser_gets_back_and_opens_none"
       expect(here === null || here.includes("container")).toBe(true)
     })
   }))
+
+it.live("test_a_message_without_credentials_is_kept_in_the_input_and_nothing_is_sent", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const store = yield* auth.Store.make()
+      yield* store.set_api_key("OPENAI_API_KEY", "sk-about-to-go")
+      yield* session.set_trust(tmp_path, true)
+      const drv = yield* Driver.make(yield* session.create(tmp_path, { interactive: true }), tmp_path)
+      yield* store.set_api_key("OPENAI_API_KEY", null)
+      drv.send("hello there\r")
+      yield* drive_until(() => drv.app.asking === "Set up Freehand", "the ways to sign in")
+      drv.send("\x1b")
+      yield* drive_until(() => drv.app.reading && drv.input.text === "hello there", "the message back in the input")
+      expect(drv.app.busy).toBe(false)
+      expect(drv.app.prefill).toBe("")
+      expect(drv.app.turns_started).toBe(0)
+      expect(drv.out).toContain("Nothing to sign requests with yet: /login brings the choices back.")
+      drv.send("\x15")
+      yield* drv.quit()
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))

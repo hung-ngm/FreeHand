@@ -1,16 +1,23 @@
 import { expect, it } from "@effect/vitest"
-import { mkdirSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { basename, join } from "node:path"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import * as brand from "../src/freehand/brand.ts"
+import * as cli from "../src/freehand/cli.ts"
 import { KEY_SERVICES } from "../src/freehand/cli.ts"
 import * as meter from "../src/freehand/meter.ts"
 import * as auth from "../src/freehand/runtime/auth.ts"
+import * as providers from "../src/freehand/runtime/providers.ts"
+import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import * as style from "../src/freehand/style.ts"
 import * as tui from "../src/freehand/tui.ts"
 import * as ui from "../src/freehand/ui.ts"
+import { call, FakeResponses, say } from "./fakes.ts"
 import { cli_layer, freehand_home, in_tmp } from "./headless.ts"
+import { PYTHON, script, STDIO_SERVER } from "./mcp_fakes.ts"
+import { Driver, keys, wait_until } from "./repl_driver.ts"
 
 const DARK = style.PALETTES.dark!
 const LIGHT = style.PALETTES.light!
@@ -326,3 +333,475 @@ it("test_the_command_menu_and_the_shortcuts_fit_a_narrow_terminal", () => {
   const selected = area.menu_lines().flat().filter(([, text]) => text.startsWith("/diff")).map(([s]) => s)
   expect(selected).toEqual(["suggest.selected"])
 })
+
+const in_work = (tmp_path: string): string => {
+  const work = join(tmp_path, "work")
+  mkdirSync(work, { recursive: true })
+  return work
+}
+
+const opened = (cwd: string, overrides: Dict = {}) =>
+  Effect.gen(function*() {
+    const d = yield* session.create(cwd, { interactive: true, overrides })
+    return yield* Driver.make(d, cwd, 120, { prompt: false })
+  })
+
+const with_model = (srv: FakeResponses) =>
+  Effect.gen(function*() {
+    yield* session.save_setting("api_base", srv.url)
+    yield* session.save_setting("session_titles", "off")
+  }).pipe(Effect.orDie)
+
+const files_under = (dir: string): Array<string> =>
+  readdirSync(dir, { recursive: true, encoding: "utf8" }).map((f) => join(dir, f)).filter((f) => statSync(f).isFile())
+
+const other_service = "\x1b[B\x1b[B\x1b[B\r"
+
+it("test_pickers_keep_their_labels_whole_and_wrap_what_they_ask_about", () => {
+  const rows = [["Yes, proceed", "install them in this project"],
+    ["Yes, and don't ask again for this command in this session", ""],
+    ["No, and tell the model what to do differently", "type it after this closes"]] as const
+  const command =
+    "$ uv sync --extra dev && uv run pytest -q tests/test_runtime.py -k 'not slow' --maxfail=3 --timeout 600"
+  for (const columns of [60, 80, 120]) {
+    const lines = tui.picker_body("Install what the tests need", rows, [0, 1, 2], 1, columns, {
+      subtitle: command,
+      hint: "↑↓ move · enter select · esc cancel"
+    })
+    const text = plain_lines(lines).join("\n")
+    for (const line of text.split("\n")) expect(tui.cell_len(line)).toBeLessThanOrEqual(columns)
+    const flat = text.split(/\s+/).filter(Boolean).join(" ")
+    for (const [label] of rows) expect(flat).toContain(label)
+    expect(flat).not.toContain("…")
+    expect(flat.split(command).length - 1).toBe(1)
+    const chosen = lines.flat().filter(([, t]) => t.includes("don't ask again")).map(([s]) => s)
+    expect(chosen).toEqual(["suggest.selected band"])
+    expect(text).toContain(" ❯ ")
+    expect(text.trimEnd().endsWith("esc cancel")).toBe(true)
+  }
+  const stacked = plain_lines(tui.picker_body("Set up", [
+    ["Continue with ChatGPT", "your Plus or Pro plan; opens the browser"],
+    ["Paste an OpenAI API key", "kept in auth.json, never shown"]
+  ], [0, 1], 0, 50))
+  expect(stacked[2]!.trimEnd()).toBe(" ❯ Continue with ChatGPT")
+  expect(stacked[3]!.trim()).toBe("your Plus or Pro plan; opens the browser")
+  const many = Array.from({ length: 30 }, (_, i) => [`model-${i}`, i === 3 ? "current" : ""] as const)
+  const listing = plain_lines(tui.picker_body("Model", many, many.map((_, i) => i), 20, 60))
+  expect(listing.filter((line) => line.includes("model-")).length).toBe(tui.PICKER_ROWS)
+  expect(listing).toContain("   21 of 30")
+  expect(tui.wrap_words("a".repeat(25) + " bb", 10)).toEqual(["a".repeat(10), "a".repeat(10), "a".repeat(5) + " bb"])
+})
+
+it.live("test_a_secret_is_typed_unseen_and_a_wait_can_be_given_up", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const ask = (raw: string) => {
+        let got: string | null | undefined
+        const question = new tui.Ask("OpenAI API key", { subtitle: "It is not shown.", hidden: true }, (text) => {
+          got ??= text
+        })
+        const shown: Array<string> = []
+        for (const key of raw) {
+          keys(question, key)
+          shown.push(plain_lines(question.lines(80)).join("\n"))
+        }
+        return [got, shown.join("\n")] as const
+      }
+      const [got, shown] = ask("sk-very-secret\r")
+      expect(got).toBe("sk-very-secret")
+      expect(shown).not.toContain("sk-very")
+      expect(shown).toContain("OpenAI API key")
+      const [typed, dots] = ask("sk-12345\r")
+      expect(typed).toBe("sk-12345")
+      expect(dots).toContain("••••••••")
+      expect(dots).not.toContain("sk-1")
+      const pasted = new tui.Ask("Key", { hidden: true }, () => {})
+      keys(pasted, "\x1b[200~ sk-pasted\n\x1b[201~")
+      let answer: string | null | undefined
+      const asking = new tui.Ask("Key", { hidden: true }, (text) => {
+        answer = text
+      })
+      keys(asking, "\x1b[200~ sk-pasted\n\x1b[201~\r")
+      expect(answer).toBe("sk-pasted")
+      expect(pasted.buffer.text).toBe("sk-pasted")
+      expect(ask("sk-typed\x1b")[0]).toBe(null)
+      expect(ask("\r")[0]).toBe(null)
+      yield* session.set_trust(tmp_path, true)
+      const [app] = yield* interactive(tmp_path)
+      expect(yield* app.wait("Asking", Effect.succeed(42))).toEqual([true, 42])
+      const failed = yield* Effect.flip(app.wait("Asking", Effect.fail(new Error("no"))))
+      expect(failed.message).toBe("no")
+      const waiting = yield* Effect.forkChild(app.wait("Asking", Effect.never))
+      yield* wait_until(() => app.asking === "Asking", "the wait")
+      keys(app.area, "\x1b")
+      expect(yield* Fiber.join(waiting)).toEqual([false, null])
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_a_first_start_without_credentials_offers_the_ways_to_sign_in_and_takes_a_key_unseen", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const work = in_work(tmp_path)
+      const first = yield* session.create(work, { interactive: true })
+      const drv = yield* Driver.make(first, work, 120, { prompt: false })
+      yield* drv.asked("Set up Freehand")
+      drv.send("\x1b[B\x1b[B\r")
+      yield* drv.asked("Anthropic API key")
+      drv.send("sk-ant-never-shown\r")
+      yield* drv.back()
+      expect(yield* providers.api_key("ANTHROPIC_API_KEY")).toBe("sk-ant-never-shown")
+      expect(statSync(join(freehand_home(tmp_path), "auth.json")).mode & 0o777).toBe(0o600)
+      expect(drv.out).toContain("Anthropic API key saved in")
+      expect(drv.out).toContain("New sessions use Anthropic")
+      const cfg = drv.app.agent.cfg
+      expect(cfg.provider).toBe("anthropic")
+      expect(yield* session.credentials_problem(cfg)).toBe(null)
+      expect(cfg.project_instructions).toBe(false)
+      expect(drv.app.dir).not.toBe(first)
+      expect(existsSync(first)).toBe(false)
+      yield* drv.quit()
+      for (const f of files_under(freehand_home(tmp_path))) {
+        if (basename(f) !== "auth.json") expect(readFileSync(f, "latin1")).not.toContain("sk-ant-never-shown")
+      }
+      expect(drv.out).not.toContain("sk-ant-never-shown")
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_a_first_start_can_pick_a_service_like_deepseek_and_the_session_uses_it", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const drv = yield* opened(in_work(tmp_path))
+      yield* drv.asked("Set up Freehand")
+      drv.send(other_service)
+      yield* drv.asked("Which service?")
+      drv.send("deepseek\r")
+      yield* drv.asked("DeepSeek API key")
+      drv.send("sk-deepseek-never-shown\r")
+      yield* drv.back()
+      expect(yield* providers.api_key("DEEPSEEK_API_KEY")).toBe("sk-deepseek-never-shown")
+      const cfg = drv.app.agent.cfg
+      expect([cfg.provider, cfg.api_base]).toEqual(["openai-chat", "https://api.deepseek.com/v1"])
+      expect(cfg.model).toBe(session.SERVICES.deepseek!.model)
+      expect(yield* session.credentials_problem(cfg)).toBe(null)
+      expect(drv.out).toContain("This session now uses")
+      expect(drv.out).not.toContain("sk-deepseek-never-shown")
+      yield* drv.quit()
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_a_first_start_can_pick_amazon_bedrock_and_name_its_region", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const drv = yield* opened(in_work(tmp_path))
+      yield* drv.asked("Set up Freehand")
+      drv.send(other_service)
+      yield* drv.asked("Which service?")
+      drv.send("amazon bedrock\r")
+      yield* drv.asked("Amazon Bedrock region")
+      drv.send("\x15eu-central-1\r")
+      yield* drv.asked("Amazon Bedrock API key")
+      drv.send("bedrock-key-never-shown\r")
+      yield* drv.back()
+      expect(yield* providers.api_key("AWS_BEARER_TOKEN_BEDROCK")).toBe("bedrock-key-never-shown")
+      const cfg = drv.app.agent.cfg
+      expect([cfg.provider, cfg.model]).toEqual(["anthropic", "global.anthropic.claude-opus-5-5"])
+      expect(cfg.api_base).toBe("https://bedrock-runtime.eu-central-1.amazonaws.com/anthropic")
+      expect(drv.out).not.toContain("bedrock-key-never-shown")
+      yield* drv.quit()
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_a_first_start_can_pick_azure_openai_and_name_its_resource_and_deployment", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const drv = yield* opened(in_work(tmp_path))
+      yield* drv.asked("Set up Freehand")
+      drv.send(other_service)
+      yield* drv.asked("Which service?")
+      drv.send("azure openai\r")
+      yield* drv.asked("Azure OpenAI resource")
+      drv.send("contoso-ai\r")
+      yield* drv.asked("Azure OpenAI deployment name")
+      drv.send("\x15prod-gpt\r")
+      yield* drv.asked("Azure OpenAI API key")
+      drv.send("azure-key-never-shown\r")
+      yield* drv.back()
+      expect(yield* providers.api_key("AZURE_OPENAI_API_KEY")).toBe("azure-key-never-shown")
+      const cfg = drv.app.agent.cfg
+      expect([cfg.provider, cfg.model]).toEqual(["openai-responses", "prod-gpt"])
+      expect(cfg.api_base).toBe("https://contoso-ai.openai.azure.com/openai/v1")
+      expect(drv.out).not.toContain("azure-key-never-shown")
+      yield* drv.quit()
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_a_first_start_can_pick_vertex_ai_and_only_its_project_is_asked_for", () =>
+  in_tmp((tmp_path) => {
+    const gcloud = join(tmp_path, "gcloud")
+    mkdirSync(gcloud)
+    writeFileSync(join(gcloud, "application_default_credentials.json"), "{}")
+    return Effect.scoped(Effect.gen(function*() {
+      const drv = yield* opened(in_work(tmp_path))
+      yield* drv.asked("Set up Freehand")
+      drv.send(other_service)
+      yield* drv.asked("Which service?")
+      drv.send("google vertex\r")
+      yield* drv.asked("Google Vertex AI project")
+      drv.send("my-project\r")
+      yield* drv.back()
+      const cfg = drv.app.agent.cfg
+      expect([cfg.provider, cfg.auth, cfg.model]).toEqual(["openai-chat", "google", "google/gemini-4-neon"])
+      expect(cfg.api_base).toBe(
+        "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/endpoints/openapi"
+      )
+      expect(drv.out).not.toContain("API key")
+      yield* drv.quit()
+    })).pipe(
+      Effect.provideService(auth.GoogleCredentials, { installed: true, token: () => Effect.succeed("google-token") }),
+      Effect.provide(cli_layer(tmp_path, undefined, { CLOUDSDK_CONFIG: gcloud }))
+    )
+  }))
+
+it.live("test_the_chatgpt_link_stands_alone_on_its_lines_and_ssh_says_how_to_come_back", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const url = "https://auth.example/authorize?" + Array.from({ length: 30 }, (_, i) => `p${i}=value${i}`).join("&")
+      const copied: Array<string> = []
+      const sign_in: ui.SignIn = {
+        ...cli.sign_in,
+        chatgpt: (_store, options) =>
+          Effect.gen(function*() {
+            options.notify!(`Continue with ChatGPT in your browser. If it does not open, visit:\n${url}`)
+            expect(options.open_browser).toBeDefined()
+            yield* options.open_browser!(url)
+            return yield* Effect.fail(new auth.AuthError({ message: "stopped by the test" }))
+          })
+      }
+      const d = yield* session.create(tmp_path, { interactive: true })
+      const drv = yield* Driver.make(d, tmp_path, 120, { prompt: false, sign_in })
+      drv.app.copier = (text) =>
+        Effect.sync(() => {
+          copied.push(text)
+        })
+      yield* drv.asked("Set up Freehand")
+      drv.send("\r")
+      yield* drv.said("Sign-in failed")
+      const lines = drv.out.split("\n")
+      const first = lines.findIndex((ln) => ln.startsWith("https://auth.example"))
+      expect(lines.slice(first, first + 5).join("")).toContain(url)
+      expect(copied).toEqual([url])
+      expect(drv.out.split(/\s+/).join(" ")).toContain("ssh -L 1455:127.0.0.1:1455")
+      drv.send("\x1b")
+      yield* drv.quit()
+    })).pipe(Effect.provide(cli_layer(tmp_path, undefined, { SSH_CONNECTION: "10.0.0.2 50000 10.0.0.3 22" })))))
+
+it.live("test_login_lists_the_ways_and_esc_leaves_everything_as_it_was", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const drv = yield* opened(tmp_path)
+      yield* drv.asked("Set up Freehand")
+      drv.send("\x1b")
+      yield* drv.back()
+      yield* drv.said("Nothing to sign requests with yet: /login brings the choices back.")
+      drv.send("/login\r")
+      yield* drv.asked("Set up Freehand")
+      drv.send(other_service)
+      yield* drv.asked("Which service?")
+      drv.send("gateway\r")
+      yield* drv.back()
+      yield* drv.said("docs/gateway.md")
+      drv.send("/login\r")
+      yield* drv.asked("Set up Freehand")
+      drv.send("\x1b[B\r")
+      yield* drv.asked("OpenAI API key")
+      drv.send("\x1b")
+      yield* drv.back()
+      yield* drv.said("No key given; nothing was saved.")
+      expect(yield* Effect.flatMap(auth.Store.make(), (store) => store.api_keys())).toEqual({})
+      yield* drv.quit()
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_a_second_key_asks_before_it_changes_the_provider_of_new_sessions", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      yield* Effect.flatMap(auth.Store.make(), (store) => store.set_api_key("OPENAI_API_KEY", "sk-openai"))
+      const drv = yield* opened(tmp_path)
+      yield* drv.back()
+      drv.send("/login\r")
+      yield* drv.asked("Sign in")
+      drv.send("\x1b[B\x1b[B\r")
+      yield* drv.asked("Anthropic API key")
+      drv.send("sk-ant-second\r")
+      yield* drv.asked("Use Anthropic for new sessions?")
+      drv.send("\x1b[B\r")
+      yield* drv.back()
+      expect(yield* providers.api_key("ANTHROPIC_API_KEY")).toBe("sk-ant-second")
+      expect("provider" in (yield* session.load_settings)).toBe(false)
+      expect(drv.app.agent.cfg.provider).toBe("openai-responses")
+      yield* drv.quit()
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_logout_removes_the_one_credential_or_asks_which", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const store = yield* auth.Store.make()
+      yield* store.set_api_key("OPENAI_API_KEY", "sk-openai")
+      yield* store.set_api_key("ANTHROPIC_API_KEY", "sk-ant")
+      const drv = yield* opened(tmp_path)
+      yield* drv.back()
+      drv.send("/logout\r")
+      yield* drv.asked("Remove which credential?")
+      drv.send("\r")
+      yield* drv.back()
+      yield* drv.said("Removed the saved Anthropic API key.")
+      expect(yield* store.api_keys()).toEqual({ OPENAI_API_KEY: "sk-openai" })
+      drv.send("/logout\r")
+      yield* drv.said("Removed the saved OpenAI API key.")
+      yield* drv.said("This session has nothing to sign requests with now: /login.")
+      expect(yield* store.api_keys()).toEqual({})
+      drv.send("/logout\r")
+      yield* drv.said("Nothing to remove: no ChatGPT sign-in and no saved API key.")
+      yield* drv.back()
+      yield* drv.quit()
+      expect(drv.out).not.toContain("sk-openai")
+      expect(drv.out).not.toContain("sk-ant")
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_every_command_is_in_a_help_group_and_in_the_usage_document", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const names = ui.COMMAND_GROUPS.flatMap(([, group]) => Object.keys(group))
+      expect(new Set(names).size).toBe(names.length)
+      expect(names.length).toBe(Object.keys(ui.COMMANDS).length)
+      for (const name of ["/mcp", "/diff", "/copy"]) expect(names).toContain(name)
+      expect(names).not.toContain("/sandbox")
+      expect(ui.COMMAND_GROUPS.map(([title]) => title)).toEqual(["Conversation", "Session", "Model", "Setup"])
+      for (const about of Object.values(ui.COMMANDS)) {
+        expect(about.length > 0 && about[0] === about[0]!.toLowerCase() && !about.endsWith(".")).toBe(true)
+      }
+      const usage = readFileSync(join(import.meta.dirname, "..", "docs", "usage.md"), "utf8")
+      expect(names.filter((name) => !usage.includes(`\`${name}\``))).toEqual([])
+      for (const width of [60, 120]) {
+        const [app, out] = yield* interactive(tmp_path, width)
+        app.help()
+        const lines = out.text.split("\n").filter((line, i, all) => i < all.length - 1 || line)
+        for (const line of lines) expect(tui.cell_len(line)).toBeLessThanOrEqual(width)
+        const heads = lines.filter((line) => line.startsWith("  ") && line.slice(2, 3).trim()).map((l) => l.trim())
+        expect(heads).toEqual(["Conversation", "Session", "Model", "Setup", "Keys"])
+        const servers = lines.findIndex((line) => line.includes("/mcp"))
+        expect(lines.indexOf("  Setup")).toBeLessThan(servers)
+        expect(servers).toBeLessThan(lines.indexOf("  Keys"))
+        const key_lines = lines.slice(lines.indexOf("  Keys") + 1)
+        expect(key_lines.length).toBe(width === 60 ? 10 : 7)
+        expect(key_lines.join("\n")).toContain("esc esc")
+      }
+    }).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_mcp_lists_the_servers_and_the_tools_of_the_one_picked", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const path = script(tmp_path, "fake_mcp.py", STDIO_SERVER)
+      yield* session.save_setting("api_base", "http://127.0.0.1:9/v1")
+      const drv = yield* opened(tmp_path)
+      yield* drv.back()
+      drv.send("/mcp\r")
+      yield* drv.said("No MCP servers. Add one from a shell: `freehand mcp add NAME")
+      yield* session.save_setting("mcp_servers", {
+        files: { command: PYTHON, args: [path] },
+        gone: { command: join(tmp_path, "no-such-server") }
+      })
+      drv.send("/mcp\r")
+      yield* drv.asked("MCP servers")
+      drv.send("\r")
+      yield* drv.said("files · ")
+      yield* drv.said("fail  Always fails.")
+      expect(drv.out).toContain("· 2 tools")
+      expect(drv.out).toContain("echo  Say it back.")
+      expect(drv.out).not.toContain("Second line.")
+      yield* drv.back()
+      drv.send("/mcp gone\r")
+      yield* drv.said("gone: could not start")
+      drv.send("/mcp nope\r")
+      yield* drv.said("No MCP server is called 'nope'; there are: files, gone.")
+      yield* drv.back()
+      yield* drv.quit()
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_diff_shows_what_the_files_changed_since_the_last_message", () =>
+  in_tmp((tmp_path) => {
+    const work = in_work(tmp_path)
+    writeFileSync(join(work, "main.py"), "print('hi')\nprint('bye')\n")
+    writeFileSync(join(work, "old.txt"), "old\n")
+    const srv = new FakeResponses([[call("bash", 1, {
+      command: "printf \"print('hello')\\nprint('bye')\\n\" > main.py; echo notes > notes.md; rm old.txt"
+    })], [say("Changed.")]])
+    return Effect.scoped(Effect.gen(function*() {
+      yield* with_model(srv)
+      const drv = yield* Driver.make(yield* session.create(work, { interactive: true }), work)
+      drv.send("/diff\r")
+      yield* drv.said("Nothing to compare with yet")
+      yield* drv.turn("change the greeting")
+      drv.send("/diff\r")
+      yield* drv.said("-old")
+      drv.send("/diff notes.md\r")
+      yield* drv.said("1 file changed since your last message, “change the greeting” · +1 −0")
+      drv.send("/diff README.md\r")
+      yield* drv.said("No file changes since your last message, “change the greeting” in README.md.")
+      yield* drv.wait_idle()
+      yield* drv.quit()
+      const shown = drv.out.split("3 files changed since your last message, “change the greeting” · +2 −2")[1]!
+      const lines = shown.split("\n").map((line) => line.trimEnd())
+      expect(lines.slice(1, 4).map((line) => line.split(/\s+/).filter(Boolean))).toEqual([
+        ["M", "main.py", "+1", "−1"],
+        ["A", "notes.md", "+1"],
+        ["D", "old.txt", "−1"]
+      ])
+      expect(lines.slice(5, 10)).toEqual(
+        ["  main.py", "  @@ -1,2 +1,2 @@", "  -print('hi')", "  +print('hello')", "   print('bye')"]
+      )
+      expect(lines).toContain("  +notes")
+      expect(lines.join("\n")).not.toContain("index ")
+      expect(lines.join("\n")).not.toContain("+++")
+      expect(readFileSync(join(work, "main.py"), "utf8")).toBe("print('hello')\nprint('bye')\n")
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+it.live("test_copy_puts_the_models_last_reply_on_the_clipboard", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[say("Let me look."), call("bash", 1, { command: "echo hi" })], [
+      say("The **answer** is 42.")
+    ]])
+    return Effect.scoped(Effect.gen(function*() {
+      const copied: Array<string> = []
+      yield* with_model(srv)
+      const drv = yield* Driver.make(yield* session.create(tmp_path, { interactive: true }), tmp_path)
+      drv.app.copier = (text) =>
+        Effect.sync(() => {
+          copied.push(text)
+        })
+      drv.send("/copy\r")
+      yield* drv.said("No reply to copy yet.")
+      yield* drv.turn("what is it?")
+      drv.send("/copy\r")
+      yield* drv.said("Copied the model's last reply (21 characters).")
+      yield* drv.quit()
+      expect(copied).toEqual(["The **answer** is 42."])
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+it.live("test_a_new_session_keeps_the_folders_trust_and_a_mistyped_command_is_not_sent_to_the_model", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[say("never asked")]])
+    return Effect.scoped(Effect.gen(function*() {
+      yield* with_model(srv)
+      const d = yield* session.create(tmp_path, { interactive: true, overrides: { project_instructions: false } })
+      const drv = yield* Driver.make(d, tmp_path)
+      drv.send("/new\r")
+      yield* drv.said("New session ")
+      const cfg = JSON.parse(readFileSync(join(drv.app.dir, "config.json"), "utf8")) as Dict
+      expect(drv.app.dir).not.toBe(d)
+      expect(cfg.project_instructions).toBe(false)
+      drv.send("/modle\r")
+      yield* drv.said("No command /modle. Did you mean /model? /help lists them")
+      yield* wait_until(() => drv.app.reading && drv.input.text === "/modle", "the typo")
+      drv.send("\x15")
+      yield* drv.quit()
+      expect(srv.requests).toEqual([])
+      expect(drv.app.turns_started).toBe(0)
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))

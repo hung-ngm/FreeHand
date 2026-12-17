@@ -7,11 +7,14 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as TestClock from "effect/testing/TestClock"
 import * as connections from "../src/freehand/connections.ts"
+import * as auth from "../src/freehand/runtime/auth.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
+import * as ui from "../src/freehand/ui.ts"
 import { add, type Answer, fake, in_web } from "./connections.ts"
 import { signed_in_store } from "./fakes.ts"
 import { cli_layer, freehand_home, in_tmp, run_cli } from "./headless.ts"
+import { Driver, wait_until } from "./repl_driver.ts"
 import { bench_post, call, create, type Served } from "./web.ts"
 
 const PRIVATE = "fixture-private-response"
@@ -166,5 +169,47 @@ describe("test_cli_times_out_without_retrying_a_silent_service", () => {
           expect(asked[0]!.startsWith("/v1/models")).toBe(true)
         }).pipe(Effect.provide(cli_layer(tmp_path, client)))
       }))
+  }
+})
+
+it.live("test_terminal_picker_uses_safe_error", () =>
+  in_tmp((tmp_path) =>
+    in_web(tmp_path, fake(refusing(401)).client, (s) =>
+      Effect.gen(function*() {
+        yield* configure(s, "anthropic")
+        const controller = yield* s.hub.controller(yield* create(s))
+        const driver = yield* Driver.make(controller.dir, controller.cwd)
+        driver.send("/model\r")
+        yield* wait_until(() => driver.out.includes("Authentication failed (HTTP 401)"),
+          "safe model discovery error", 15000)
+        yield* driver.wait_idle()
+        expect(driver.out).not.toContain(PRIVATE)
+        yield* driver.quit()
+      }))))
+
+describe("test_untrusted_exception_text_never_reaches_a_picker", () => {
+  const errors: ReadonlyArray<readonly [string, ui.ModelsFailure]> = [
+    ["LookupError", new auth.RequestFailed({ exception: "LookupError" })],
+    ["KeyError", new auth.RequestFailed({ exception: "KeyError" })],
+    ["RuntimeError", new auth.RequestFailed({ exception: "RuntimeError" })],
+    ["TimeoutError", new auth.RequestFailed({ exception: "TimeoutError" })],
+    ["AuthError", new auth.AuthError({ message: PRIVATE })]
+  ]
+  for (const [name, error] of errors) {
+    it.live(name, () =>
+      in_tmp((tmp_path) =>
+        Effect.gen(function*() {
+          const shown: Array<string> = []
+          const terminal = Object.create(ui.Interactive.prototype) as ui.Interactive
+          Object.assign(terminal, {
+            agent: { cfg: {} },
+            model_cache: new Map(),
+            wait: () => Effect.fail(error),
+            say: (text: string) => shown.push(text)
+          })
+          yield* terminal.models()
+          expect(shown.length).toBe(1)
+          expect(JSON.stringify(shown)).not.toContain(PRIVATE)
+        }).pipe(Effect.provide(cli_layer(tmp_path)))))
   }
 })

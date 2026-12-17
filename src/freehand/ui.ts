@@ -14,6 +14,7 @@ import * as ChildProcess from "effect/process/ChildProcess"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Queue from "effect/Queue"
 import * as Result from "effect/Result"
+import * as Stream from "effect/Stream"
 import type * as Scope from "effect/Scope"
 import * as brand from "./brand.ts"
 import * as connections from "./connections.ts"
@@ -25,6 +26,7 @@ import * as exporter from "./export.ts"
 import * as inputs from "./inputs.ts"
 import { Agent, type AgentServices, image_part, plan_signs, SessionBusy, VERSION } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
+import * as calltrace from "./runtime/calltrace.ts"
 import { USAGE_URL } from "./runtime/auth.ts"
 import * as copilot from "./runtime/copilot.ts"
 import * as providers from "./runtime/providers.ts"
@@ -32,6 +34,8 @@ import {
   type Dict,
   dict_of,
   dumps,
+  exception_str,
+  expanduser,
   field,
   float_,
   getenv,
@@ -43,6 +47,8 @@ import {
   py_float,
   py_int,
   py_head,
+  py_eq,
+  py_equal,
   py_or,
   py_repr,
   py_str,
@@ -57,7 +63,7 @@ import {
   which
 } from "./runtime/pycompat.ts"
 import * as session from "./session.ts"
-import { Snapshots } from "./snapshots.ts"
+import { type SnapshotError, Snapshots } from "./snapshots.ts"
 import * as style from "./style.ts"
 import * as tui from "./tui.ts"
 import * as usercommands from "./usercommands.ts"
@@ -1314,16 +1320,23 @@ const matched_blocks = (a: string, b: string): number => {
   return find(0, a.length, 0, b.length)
 }
 
-export const close_match = (word: string, possibilities: ReadonlyArray<string>, cutoff = 0.6): string | null => {
-  let found: readonly [number, string] | null = null
+export const close_matches = (
+  word: string,
+  possibilities: ReadonlyArray<string>,
+  n = 3,
+  cutoff = 0.6
+): Array<string> => {
+  const found: Array<readonly [number, string]> = []
   for (const x of possibilities) {
     const score = 2 * matched_blocks(x, word) / (x.length + word.length || 1)
-    if (score >= cutoff && (found === null || score > found[0] || (score === found[0] && x > found[1]))) {
-      found = [score, x]
-    }
+    if (score >= cutoff) found.push([score, x])
   }
-  return found === null ? null : found[1]
+  found.sort((a, b) => b[0] - a[0] || (a[1] < b[1] ? 1 : a[1] > b[1] ? -1 : 0))
+  return found.slice(0, n).map(([, x]) => x)
 }
+
+export const close_match = (word: string, possibilities: ReadonlyArray<string>, cutoff = 0.6): string | null =>
+  close_matches(word, possibilities, 1, cutoff)[0] ?? null
 
 export const ALIASES: Record<string, string> = { "/exit": "/quit", "/clear": "/new", "/branch": "/fork" }
 export const editor_command = (
@@ -1358,7 +1371,157 @@ export const SHELL_TAIL = 5
 
 export const size_text = (n: number): string =>
   n < 1024 ? `${n} bytes` : n < 1024 * 1024 ? `${Math.floor(n / 1024)} KB` : `${format_fixed(n / 1024 / 1024, 1)} MB`
-export const UNPORTED_NOTE = "is not ported to this version yet (ticket 32c)"
+export const unported_note = (ticket: string): string => `is not ported to this version yet (ticket ${ticket})`
+export const GATEWAY_DOC = "https://github.com/microsoft/FreeHand/blob/main/docs/gateway.md"
+export const MCP_TIMEOUT_S = 30.0
+export const PERMISSION_KEYS = ["project_instructions"] as const
+export const DIFF_LINES = 400
+
+export const label_text = (entry: Dict): string => {
+  const label = py_str(py_or(field(entry, "label"), ""))
+  return label.length >= 80 && !label.endsWith("…") ? label + "…" : label
+}
+
+export const discard = (d: string): Effect.Effect<void, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    yield* fs.remove(d, { recursive: true }).pipe(Effect.ignore)
+    yield* fs.remove(calltrace.trace_dir(d), { recursive: true }).pipe(Effect.ignore)
+  })
+
+export type FileChange = readonly [status: string, path: string, added: string, removed: string]
+
+export const file_changes = (
+  snaps: Snapshots,
+  commit: string,
+  path = ""
+): Effect.Effect<readonly [Array<FileChange>, string], SnapshotError, InteractiveServices> =>
+  Effect.map(snaps.diff(commit, null, 10_000_000, path), (found) => {
+    const files = (Array.isArray(found.files) ? found.files : []).filter(isDict)
+    const count = (f: Dict, key: string) => truthy(f.binary) ? "-" : py_str(f[key])
+    return [files.map((f) => [py_str(f.status), py_str(f.path), count(f, "added"), count(f, "deleted")] as const),
+      py_str(found.patch)] as const
+  })
+
+const digits = (x: string): boolean => /^[0-9]+$/.test(x)
+
+const columns = (
+  rows: ReadonlyArray<ReadonlyArray<tui.Span>>,
+  widths: ReadonlyArray<number>,
+  right: ReadonlyArray<boolean> = []
+): tui.Lines =>
+  rows.map((cells) => {
+    const line: Array<tui.Span> = []
+    cells.forEach(([look, value], i) => {
+      const w = widths[i]!
+      const text = tui.fit(value, w)
+      const room = " ".repeat(Math.max(w - tui.cell_len(text), 0))
+      if (i) line.push(["", "  "])
+      if (right[i]) line.push(["", room], [look, text])
+      else line.push([look, text], ["", i === cells.length - 1 ? "" : room])
+    })
+    return tui.rstrip(line)
+  })
+
+const widest = (rows: ReadonlyArray<ReadonlyArray<tui.Span>>, i: number): number =>
+  Math.max(0, ...rows.map((cells) => tui.cell_len(cells[i]?.[1] ?? "")))
+
+export const diff_view = (files: ReadonlyArray<FileChange>, text: string, since: string, width: number): tui.Lines => {
+  const count = (xs: ReadonlyArray<string>) => xs.filter(digits).reduce((n, x) => n + Number(x), 0)
+  const out: tui.Lines = [[["dim", `${files.length} file${files.length !== 1 ? "s" : ""} changed ${since} · `],
+    ["ok", `+${count(files.map((f) => f[2]))}`], ["", " "], ["err", `−${count(files.map((f) => f[3]))}`]]]
+  const marks: Record<string, string> = { A: "ok", D: "err" }
+  const rows = files.map(([status, name, added, removed]): Array<tui.Span> => {
+    const binary = !digits(added)
+    return [[marks[status] ?? "warn", status], ["", name],
+      ["ok", binary ? "binary" : added !== "0" ? `+${added}` : ""],
+      ["err", binary || removed === "0" ? "" : `−${removed}`]]
+  })
+  const widths = [0, 1, 2, 3].map((i) => widest(rows, i))
+  widths[1] = Math.min(widths[1]!, Math.max(width - 22, 20))
+  out.push(...columns(rows, widths, [false, false, true, true]))
+  const lines = text ? text.split(/\r\n|\r|\n/) : []
+  if (text.endsWith("\n")) lines.pop()
+  let shown = 0
+  const body: tui.Lines = []
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      const parts = line.split(" b/")
+      body.push([], [["diff.file", parts.length > 1 ? parts.slice(1).join(" b/") : line]])
+      continue
+    }
+    if (["index ", "--- ", "+++ ", "new file mode", "deleted file mode", "old mode", "new mode", "similarity index"]
+      .some((head) => line.startsWith(head))) continue
+    shown += 1
+    if (shown > DIFF_LINES) {
+      const left = lines.filter((rest) => rest !== "" && "+- @".includes(rest[0]!)).length - DIFF_LINES
+      body.push([["dim", `… about ${Math.max(left, 1)} more lines · /diff PATH shows one file or folder`]])
+      break
+    }
+    const cut = tui.fit(line.replace(/\t/g, "    "), Math.max(width, 20))
+    if (line.startsWith("@@")) body.push([["diff.hunk", cut]])
+    else if (line.startsWith("+") || line.startsWith("-")) {
+      const kind = line[0] === "+" ? "diff.add" : "diff.del"
+      body.push([[kind + ".sign", cut.slice(0, 1)], [kind, cut.slice(1)],
+        [kind, " ".repeat(Math.max(width - tui.cell_len(cut), 0))]])
+    } else body.push([[line.startsWith("\\") || line.startsWith("Binary") ? "dim" : "", cut]])
+  }
+  return [...out, ...body]
+}
+
+export const code_blocks = (text: string): Array<readonly [string, string]> =>
+  Array.from(text.matchAll(/^ {0,3}(```|~~~)[ \t]*([^\n`]*)\n([\s\S]*?)^ {0,3}\1[ \t]*$/gm), (m) =>
+    [py_strip(m[2]!), m[3]!.replace(/\n+$/, "")] as const)
+
+export const copy_to_clipboard = (text: string): Effect.Effect<void, never, InteractiveServices> =>
+  Effect.gen(function*() {
+    const remote = Boolean(yield* getenv("SSH_CONNECTION"))
+    for (const argv of [["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]]) {
+      if (remote || !(yield* which(argv[0]!))) continue
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      const code = yield* Effect.scoped(Effect.flatMap(
+        spawner.spawn(ChildProcess.make(argv[0]!, argv.slice(1), {
+          stdin: Stream.make(utf8_encode(text)),
+          stdout: "ignore",
+          stderr: "ignore"
+        })),
+        (handle) => handle.exitCode
+      )).pipe(Effect.timeoutOption(2000), Effect.orElseSucceed(() => Option.none()))
+      if (Option.isSome(code) && Number(code.value) === 0) return
+      break
+    }
+    process.stdout.write("\x1b]52;c;" + Buffer.from(text).toString("base64") + "\x07")
+  })
+
+export interface SignIn {
+  readonly key_services: Readonly<Record<string, readonly [string, string, string]>>
+  readonly google_services: Readonly<Record<string, readonly [string, string]>>
+  readonly save_key: (
+    label: string,
+    provider: string | null,
+    name: string,
+    key: string,
+    options: {
+      readonly default?: boolean
+      readonly service?: string | null
+      readonly places?: Record<string, string> | null
+      readonly model?: string | null
+    }
+  ) => Effect.Effect<readonly [Array<string>, boolean], never, FileSystem.FileSystem>
+  readonly remote_sign_in: () => Effect.Effect<string | null, never, FileSystem.FileSystem>
+  readonly open_browser: (url: string) => Effect.Effect<void, never, InteractiveServices>
+  readonly login_copilot: (
+    output: { readonly out: Writer; readonly err: Writer },
+    args: Dict
+  ) => Effect.Effect<number, never, InteractiveServices>
+  readonly chatgpt: (
+    store: auth.Store,
+    options: auth.LoginOptions
+  ) => Effect.Effect<readonly [Dict, boolean], auth.AuthError, InteractiveServices>
+}
+
+const failure_text = (error: unknown): string =>
+  exception_str(error).replace(/^\[Errno \d+\] /, "").replace(/: '(.*)'$/, ": $1")
 
 const grid = (rows: ReadonlyArray<readonly [string, tui.Line]>): tui.Renderable => (width) => {
   const label_w = Math.max(...rows.map(([label]) => tui.cell_len(label)))
@@ -1392,6 +1555,7 @@ export interface InteractiveOptions {
   readonly first?: string | null
   readonly overrides?: Dict
   readonly key_names?: ReadonlyArray<string>
+  readonly sign_in?: SignIn | null
 }
 
 export type InteractiveServices = AgentServices
@@ -1404,6 +1568,10 @@ export class Interactive {
   readonly logc: LogMarks | null
   readonly overrides: Dict
   readonly key_names: ReadonlyArray<string>
+  readonly sign_in: SignIn | null
+  readonly model_cache = new Map<string, Array<string>>()
+  copier: (text: string) => Effect.Effect<void, never, InteractiveServices> = copy_to_clipboard
+  theme_setting = "auto"
   readonly renderer: Renderer
   readonly workers: FiberSet.FiberSet
   home = ""
@@ -1445,7 +1613,8 @@ export class Interactive {
     this.c = options.console
     this.logc = options.log ?? null
     this.overrides = { ...options.overrides }
-    this.key_names = options.key_names ?? []
+    this.sign_in = options.sign_in ?? null
+    this.key_names = options.key_names ?? Object.values(this.sign_in?.key_services ?? {}).map(([, , env]) => env)
     this.renderer = renderer
     this.workers = workers
   }
@@ -1467,6 +1636,7 @@ export class Interactive {
       renderer.logc = options.log ?? null
       const workers = yield* FiberSet.make()
       const app = new Interactive(cwd, options, renderer, workers)
+      app.theme_setting = py_str(py_or(field(settings, "theme"), "auto"))
       app.home = (yield* getenv("HOME")) ?? ""
       app.context = yield* Effect.context<InteractiveServices>()
       app.fork = yield* FiberSet.runtime(workers)<InteractiveServices>()
@@ -1914,7 +2084,7 @@ export class Interactive {
       while (true) {
         if (this.setup_due) {
           this.setup_due = false
-          this.say(`The first-start sign-in ${UNPORTED_NOTE}; run \`freehand login\` and start again.`, "warn")
+          yield* this.reporting("/login", this.login(), false)
           continue
         }
         const prefill = this.prefill
@@ -1928,12 +2098,12 @@ export class Interactive {
         }
         if (text === null) break
         if (text === tui.REWIND) {
-          this.say(`Esc Esc rewind ${UNPORTED_NOTE}.`, "warn")
+          this.say(`Esc Esc rewind ${unported_note("32c2")}.`, "warn")
           continue
         }
         if (text === tui.HISTORY) {
           this.prefill = this.area.left
-          this.say(`Ctrl-R search ${UNPORTED_NOTE}.`, "warn")
+          this.say(`Ctrl-R search ${unported_note("32c2")}.`, "warn")
           continue
         }
         if (text === tui.MODEL) {
@@ -1993,7 +2163,7 @@ export class Interactive {
             "the model)"))
           return null
         }
-        return yield* this.command(stripped)
+        return yield* this.reporting(cmd, this.command(stripped), null)
       }
       let model_text: string | null = null
       if (/^\/[a-z0-9][a-z0-9_-]*$/.test(cmd)) {
@@ -2005,6 +2175,13 @@ export class Interactive {
         const meant = near ? ` Did you mean ${near}?` : ""
         this.say(`No command ${cmd}.${meant} /help lists them; a space first sends it to the model.`, "warn")
         this.prefill = stripped
+        return null
+      }
+      if (!this.busy && (yield* session.credentials_problem(this.agent.cfg))) {
+        this.prefill = given
+        if (yield* this.reporting("/login", this.login(), false)) {
+          this.say("Your message is back in the input: Enter sends it.", "dim")
+        }
         return null
       }
       const composed = yield* this.compose(model_text ?? given)
@@ -2028,13 +2205,798 @@ export class Interactive {
     })
   }
 
-  command(text: string): Effect.Effect<"quit" | null, never, InteractiveServices> {
+  get asking(): string | null {
+    return this.area?.question?.title ?? null
+  }
+
+  question<A>(make: (done: (answer: A) => void) => tui.Question): Effect.Effect<A> {
     return Effect.gen({ self: this }, function*() {
-      const cmd = text.split(" ")[0]!
+      const answer = yield* Deferred.make<A>()
+      const question = make((value) => Deferred.doneUnsafe(answer, Exit.succeed(value)))
+      this.area.question = question
+      this.refresh()
+      return yield* Deferred.await(answer).pipe(Effect.ensuring(Effect.sync(() => {
+        if (this.area.question === question) this.area.question = null
+        this.refresh()
+      })))
+    })
+  }
+
+  select(
+    title: string,
+    rows: ReadonlyArray<readonly [string, string]>,
+    options: tui.SelectOptions = {}
+  ): Effect.Effect<tui.Picked> {
+    return this.question((done) => new tui.Select(title, rows, options, done))
+  }
+
+  picked(title: string, rows: ReadonlyArray<readonly [string, string]>, options: tui.SelectOptions = {}) {
+    return Effect.map(this.select(title, rows, options), (pick) => typeof pick === "number" ? pick : null)
+  }
+
+  secret(title: string, subtitle = ""): Effect.Effect<string | null> {
+    return this.question((done) => new tui.Ask(title, { subtitle, hidden: true }, done))
+  }
+
+  ask(title: string, subtitle = "", default_ = ""): Effect.Effect<string | null> {
+    return this.question((done) => new tui.Ask(title, { subtitle, default: default_ }, done))
+  }
+
+  wait<A, E>(
+    label: string,
+    work: Effect.Effect<A, E, InteractiveServices>,
+    tail: (() => string) | null = null
+  ): Effect.Effect<readonly [true, A] | readonly [false, null], E, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const fiber = yield* FiberSet.run(this.workers, work, { startImmediately: true })
+      const ended = yield* this.question<Exit.Exit<A, E> | null>((done) => {
+        const question = new tui.Wait(label, tail, () => done(null))
+        this.fork(Effect.flatMap(Fiber.await(fiber), (exit) => Effect.sync(() => done(exit))))
+        return question
+      })
+      if (ended === null) return [false, null] as const
+      const value = yield* ended
+      return [true, value] as const
+    })
+  }
+
+  set_session_config(key: string, value: unknown): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      this.agent.cfg[key] = value
+      const fs = yield* FileSystem.FileSystem
+      const file = path_join(this.dir, "config.json")
+      const cfg = loads(yield* fs.readFileString(file).pipe(Effect.orDie)) as Dict
+      cfg[key] = value
+      yield* session._atomic_write_json(file, cfg)
+    })
+  }
+
+  set_config(key: string, value: unknown): Effect.Effect<void, session.SettingsError, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this.set_session_config(key, value)
+      yield* session.save_session_setting(this.agent.cfg, key, value)
+      if (Object.hasOwn(this.overrides, key)) this.overrides[key] = value
+    })
+  }
+
+  command(text: string): Effect.Effect<"quit" | null, unknown, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const space = text.indexOf(" ")
+      const cmd = space < 0 ? text : text.slice(0, space)
+      let arg = space < 0 ? "" : py_strip(text.slice(space + 1))
+      const cfg = this.agent.cfg
       if (cmd === "/quit") return "quit"
-      if (cmd === "/status") yield* this.status()
-      else this.say(`${cmd} ${UNPORTED_NOTE}.`, "warn")
+      if (cmd === "/undo" || cmd === "/fork" || cmd === "/resume") this.say(`${cmd} ${unported_note("32c2")}.`, "warn")
+      else if (cmd === "/mouse") this.say(`${cmd} ${unported_note("32d")}.`, "warn")
+      else if (cmd === "/help") this.help()
+      else if (cmd === "/model") yield* this.model(arg)
+      else if (cmd === "/effort") {
+        const offered = yield* session.model_efforts(cfg)
+        const model = py_str(field(cfg, "model"))
+        if (!offered.length) {
+          this.say(`The reasoning effort of ${model} cannot be set.`, "dim")
+          return null
+        }
+        if (arg === "off" || (arg === "on" && py_equal(offered, ["none", "high"]))) {
+          arg = arg === "off" ? "none" : "high"
+        }
+        if (!arg) {
+          const current = py_str(field(cfg, "reasoning_effort"))
+          const pick = yield* this.picked("Reasoning effort",
+            offered.map((e) => [effort_label(e, offered), e === current ? "current" : ""] as const),
+            { initial: Math.max(offered.indexOf(current), 0), filterable: false })
+          arg = pick !== null ? offered[pick]! : ""
+        }
+        if (offered.includes(arg)) yield* this.set_config("reasoning_effort", arg)
+        else if (arg) this.say(`${model} takes the effort ${efforts_text(offered)}`, "err")
+        this.say(`Reasoning effort: ${effort_label(field(cfg, "reasoning_effort"), offered)}`)
+      } else if (cmd === "/thinking") {
+        const modes = Renderer.THINKING
+        if (!arg) {
+          const about: Record<string, string> = {
+            titles: "not in the conversation (the default; -p prints one line per step)",
+            full: "each step's whole summary in the conversation",
+            off: "nothing anywhere"
+          }
+          const pick = yield* this.picked("Reasoning summaries", modes.map((m) => [m, about[m]!] as const),
+            { initial: Math.max(modes.indexOf(this.renderer.thinking), 0), filterable: false })
+          arg = pick !== null ? modes[pick]! : this.renderer.thinking
+        }
+        if (!modes.includes(arg)) {
+          this.say(`use one of: ${modes.join(", ")}`, "err")
+          arg = this.renderer.thinking
+        }
+        this.renderer.thinking = arg
+        yield* session.save_setting("show_thinking", arg)
+        this.say(`Reasoning summaries: ${arg} (the full text is always kept in the transcript)`)
+      } else if (cmd === "/theme") {
+        const names: ReadonlyArray<string> = style.THEMES
+        const about: Record<string, string> = {
+          auto: "follow terminal appearance; /theme auto refreshes the background"
+        }
+        const current = names.includes(this.theme_setting) ? this.theme_setting : "auto"
+        if (!arg) {
+          const pick = yield* this.picked("Theme", names.map((n) =>
+            [n, [n === current ? "current" : "", about[n] ?? ""].filter(Boolean).join(" · ")] as const
+          ), { initial: names.indexOf(current), filterable: false })
+          arg = pick !== null ? names[pick]! : ""
+        }
+        if (names.includes(arg)) {
+          this.theme_setting = arg
+          if (Object.hasOwn(style.PALETTES, arg)) this.renderer.set_theme(arg)
+          yield* session.save_setting("theme", arg)
+        } else if (arg) this.say(`/theme takes one of: ${names.join(", ")}`, "err")
+        this.say(`Theme: ${names.includes(this.theme_setting) ? this.theme_setting : "auto"}`)
+      } else if (cmd === "/vim") {
+        const on = arg === "on" || arg === "off" ? arg === "on" : !this.area.vim
+        this.area.set_vim(on)
+        yield* session.save_setting("editor_mode", on ? "vim" : "emacs")
+        this.say(on
+          ? "Vim keys in the input: Esc for normal mode (Esc there stops the model), i to type again. /vim turns " +
+            "them off."
+          : "The usual keys in the input again.", "dim")
+      } else if (cmd === "/status") yield* this.status()
+      else if (cmd === "/context") yield* this.edit_context()
+      else if (cmd === "/skills") {
+        const found = yield* session.skills(this.cwd, this.trusted())
+        if (!found.length) this.renderer.info(tui.text("dim", "No skills: `freehand skills` says where they go."))
+        else {
+          const rows = found.map((sk): Array<tui.Span> => [
+            ["accent", py_str(sk.name)],
+            ["dim", py_str(sk.description)]
+          ])
+          this.renderer.info((width) => {
+            const name_w = widest(rows, 0)
+            return rows.flatMap(([name, about]) => tui.wrap([about!], Math.max(width - name_w - 2, 10)).map((line, i) =>
+              tui.rstrip([[name![0], tui.pad(i ? "" : name![1], name_w)], ["", "  "], ...line])))
+          })
+        }
+      } else if (cmd === "/new") {
+        yield* this.open(yield* session.create(this.cwd, {
+          interactive: true,
+          overrides: { ...this.overrides, ...this.permissions() }
+        }))
+        this.forget_inputs()
+        yield* this.start_over()
+        this.say(`New session ${this.dir.slice(this.dir.lastIndexOf("/") + 1)}`, "dim")
+      } else if (cmd === "/rename") {
+        if (arg) {
+          yield* session.set_title(this.dir, arg)
+          this.say(`Renamed: ${arg}`, "dim")
+        } else this.say("Usage: /rename <title>", "dim")
+      } else if (cmd === "/export") yield* this.export(arg)
+      else if (cmd === "/usage") {
+        const m = this.agent.meta
+        const input = py_int(field(m, "input_tokens", 0))
+        const pct = format_fixed(round_(100 * py_int(field(m, "cached_tokens", 0)) / (input || 1), 0), 0)
+        const cached = input ? ` (${pct}% cached)` : ""
+        const cost = cost_text(this.agent)
+        const calls = py_int(field(m, "model_calls", 0))
+        this.say(`This session: ${calls} model call${calls !== 1 ? "s" : ""} · ` +
+          `in ${group_thousands(input)}${cached} · ` +
+          `out ${group_thousands(py_int(field(m, "output_tokens", 0)))}${cost ? ` · ${cost}` : ""}`)
+        if (field(m, "auth") === "chatgpt") this.say(`Your ChatGPT plan's usage: ${USAGE_URL}`, "dim")
+      } else if (cmd === "/login") yield* this.login()
+      else if (cmd === "/logout") yield* this.logout()
+      else if (cmd === "/mcp") yield* this.mcp(arg)
+      else if (cmd === "/diff") yield* this.diff(arg)
+      else if (cmd === "/copy") yield* this.copy(arg)
       return null
+    })
+  }
+
+  model(given: string): Effect.Effect<void, unknown, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const cfg = this.agent.cfg
+      let arg = given
+      if (!arg) {
+        const models = yield* this.models()
+        const current = py_str(cfg.model)
+        if (models.length) {
+          const pick = yield* this.select("Model", models.map((m) => [m, m === current ? "current" : ""] as const), {
+            initial: Math.max(models.indexOf(current), 0),
+            subtitle: "Used for this session and new ones · type a name the list does not have to use it",
+            typed: ["Use “{}”", "a name the service did not list"]
+          })
+          arg = typeof pick === "string" ? pick : typeof pick === "number" ? models[pick]! : ""
+          if (typeof pick === "string") {
+            const key = dumps([field(cfg, "provider"), field(cfg, "api_base")])
+            this.model_cache.set(key, [...(this.model_cache.get(key) ?? []), pick])
+          }
+        } else this.say("/model NAME switches to another model.", "dim")
+      } else if (arg !== field(cfg, "model")) {
+        const known = yield* this.models()
+        if (known.length && !known.includes(arg)) {
+          const close = close_matches(arg, known, 3, 0.4)
+          const rows = [...close.map((m) => [m, ""] as const),
+            [`Use ${arg} anyway`, "the service did not list it"] as const,
+            ["Keep " + py_str(cfg.model), ""] as const]
+          const pick = yield* this.picked(`${arg} is not a model this service lists`, rows,
+            { subtitle: close.length ? "Did you mean one of these?" : "" })
+          arg = pick !== null && pick < close.length ? close[pick]! : pick === close.length ? arg : ""
+        }
+      }
+      const gw = field(cfg, "gateway")
+      const route = arg && truthy(gw) && isDict(gw) ? session.gateway_route(arg, gw) : null
+      if (route && route.provider !== this.agent.provider.name) {
+        const had_items = this.agent.items.length > 0
+        const { provider, ...settings } = route
+        const switched = yield* Effect.result(this.agent.switch_api(arg, py_str(provider), settings))
+        if (Result.isFailure(switched)) {
+          this.say(switched.failure.message, "err")
+          arg = ""
+        } else {
+          for (const [k, v] of Object.entries(route)) yield* this.set_session_config(k, v)
+          if (had_items) {
+            this.say(`Switched to the ${providers.FORMAT_NAMES[py_str(provider)]} API; the transcript was converted ` +
+              "and earlier reasoning left out.", "dim")
+          }
+        }
+      }
+      if (arg) {
+        const effort = field(cfg, "reasoning_effort")
+        yield* this.set_config("model", arg)
+        for (const [key, value] of Object.entries(yield* session.model_changes(cfg, arg))) {
+          yield* this.set_session_config(key, value)
+        }
+        this.renderer.server = urlparse_host(field(cfg, "api_base"))
+        yield* this.set_session_config("context_window", field(cfg, "context_window"))
+        const offered = yield* session.model_efforts(cfg)
+        if (!py_eq(field(cfg, "reasoning_effort"), effort) && offered.length) {
+          this.say(`Reasoning effort: ${effort_label(effort, offered)} → ` +
+            `${effort_label(field(cfg, "reasoning_effort"), offered)} (${arg} takes ${efforts_text(offered)})`, "dim")
+        }
+      }
+      this.say(`Model: ${py_str(cfg.model)}`)
+    })
+  }
+
+  edit_context(): Effect.Effect<void, unknown, InteractiveServices> {
+    const run = Effect.gen({ self: this }, function*() {
+      const fs = yield* FileSystem.FileSystem
+      const editor = (yield* getenv("VISUAL")) || (yield* getenv("EDITOR")) || "vi"
+      const file = path_join(this.dir, "transcript.json")
+      const read = fs.readFile(file).pipe(Effect.orElseSucceed(() => new Uint8Array()))
+      const before = yield* read
+      const argv = [...session.shlex_split(editor), file]
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      yield* Effect.scoped(Effect.flatMap(spawner.spawn(ChildProcess.make(argv[0]!, argv.slice(1), {
+        stdin: "inherit",
+        stdout: "inherit",
+        stderr: "inherit"
+      })), (handle) => handle.exitCode))
+      const after = yield* read
+      if (after.length === before.length && after.every((b, i) => b === before[i])) {
+        this.say("The context is unchanged.", "dim")
+      } else this.say("Your edits are sent with the next message (an invalid edit is reported and ignored).", "dim")
+    })
+    return this.view?.suspend ? Effect.flatMap(this.view.suspend(Effect.exit(run)), (exit) => exit) : run
+  }
+
+  export(arg: string): Effect.Effect<void, unknown, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const fs = yield* FileSystem.FileSystem
+      const name = this.dir.slice(this.dir.lastIndexOf("/") + 1)
+      const given = arg ? (yield* expanduser(arg)) : path_join(this.cwd, `freehand-${name}.html`)
+      const target = given.startsWith("/") ? given : path_join(this.cwd, given)
+      const markdown = /\.(md|markdown)$/i.test(target)
+      const text = markdown ? yield* session.export_markdown(this.dir) : yield* exporter.export_html(this.dir)
+      yield* fs.writeFileString(target, text)
+      const shown = short_path(target, this.home)
+      this.renderer.info((width) => tui.wrap([["", "Saved "], ["accent", shown]], width))
+    })
+  }
+
+  help(): void {
+    this.renderer.info((width) => {
+      const rows: Array<tui.Line> = []
+      const name_w = Math.max(...COMMAND_GROUPS.flatMap(([title, group]) =>
+        [tui.cell_len(title), ...Object.keys(group).map((name) => tui.cell_len(name) + 2)]))
+      COMMAND_GROUPS.forEach(([title, group], n) => {
+        if (n) rows.push([])
+        rows.push([["title", title]])
+        for (const [name, about] of Object.entries(group)) {
+          tui.wrap([["dim", about]], Math.max(width - name_w - 2, 10)).forEach((line, i) => {
+            rows.push([["accent", tui.pad(i ? "" : "  " + name, name_w)], ["", "  "], ...line])
+          })
+        }
+      })
+      const keys: Array<readonly [string, string]> = [...tui.SHORTCUTS, ["\\ enter", "new line"], ["?", "these keys"]]
+      const key_w = Math.max(...keys.map(([k]) => k.length))
+      const what_w = Math.max(...keys.map(([, w]) => w.length))
+      const cols = Math.max(1, Math.min(3, Math.floor((width - 2 + 2) / (key_w + what_w + 4))))
+      const count = Math.ceil(keys.length / cols)
+      const grid: Array<tui.Line> = []
+      for (let r = 0; r < count; r++) {
+        const line: Array<tui.Span> = [["", "  "]]
+        for (let c = 0; c < cols; c++) {
+          const key = keys[c * count + r] ?? ["", ""]
+          if (c) line.push(["", "  "])
+          line.push(["accent", tui.pad(key[0], key_w)], ["", "  "], ["dim", tui.pad(key[1], what_w)])
+        }
+        grid.push(tui.rstrip(line))
+      }
+      return [...rows.map(tui.rstrip), [], [["title", "Keys"]], ...grid]
+    })
+  }
+
+  permissions(): Dict {
+    const cfg = this.agent.cfg
+    return Object.fromEntries(PERMISSION_KEYS.filter((k) => Object.hasOwn(cfg, k)).map((k) => [k, cfg[k]]))
+  }
+
+  reporting<A, E>(cmd: string, effect: Effect.Effect<A, E, InteractiveServices>, fallback: A) {
+    return effect.pipe(Effect.catchCause((cause) => {
+      if (Cause.hasInterrupts(cause)) return Effect.interrupt
+      const error = Cause.squash(cause)
+      if (error instanceof session.SettingsError) this.say(`Not saved as a default: ${error.message}`, "err")
+      else this.say(`${cmd} failed, ${failure_text(error)}`, "err")
+      return Effect.succeed(fallback)
+    }))
+  }
+
+  login(): Effect.Effect<boolean, unknown, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const sign_in = this.sign_in
+      if (!sign_in) return yield* Effect.die(new Error("the terminal was opened without its sign-in commands"))
+      const missing = (yield* session.credentials_problem(this.agent.cfg)) !== null
+      const rows = [["Continue with ChatGPT", "your Plus or Pro plan; opens the browser"],
+        ["Paste an OpenAI API key", "kept in auth.json, never shown"],
+        ["Paste an Anthropic API key", "for Claude models; kept the same way"],
+        ["Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"],
+        ["Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"]] as const
+      const pick = yield* this.picked(missing ? "Set up Freehand" : "Sign in", rows, {
+        filterable: false,
+        subtitle: (missing ? "Nothing to sign requests with yet. " : "") +
+          "Pick how the model is reached; /login brings this list back."
+      })
+      if (pick === 3) {
+        const other = [...Object.keys(sign_in.key_services), ...Object.keys(sign_in.google_services)]
+          .filter((k) => k !== "openai" && k !== "anthropic")
+        const choices: Array<readonly [string, string]> = other.map((k) => [
+          (sign_in.key_services[k] ?? sign_in.google_services[k]!)[0],
+          py_str(py_or(field(Object.hasOwn(session.SERVICES, k) ? session.SERVICES[k]! : {}, "model"), ""))
+        ])
+        choices.push(["A gateway or a local server", "LiteLLM, Ollama, vLLM: how to set one up"])
+        const got = yield* this.picked("Which service?", choices, {
+          subtitle: "Its API key (for Vertex AI, the project) is asked for next; a key is kept in auth.json."
+        })
+        if (got === null) return !missing
+        if (got < other.length) {
+          const service = other[got]!
+          if (Object.hasOwn(sign_in.google_services, service)) yield* this.login_google(service)
+          else yield* this.login_key(service, true)
+          return yield* this.adopt_credentials()
+        }
+        this.say("A gateway (LiteLLM, OpenRouter) or a local server (Ollama, vLLM) is named in " +
+          `${short_path(yield* session.settings_path, this.home)}: "api_base" and "provider", or "gateway" for one ` +
+          "that serves several model families. `freehand login --key-env NAME` saves its key.\n" +
+          `How to: docs/gateway.md · ${GATEWAY_DOC}`)
+        return !missing
+      }
+      if (pick === 4) {
+        const keep = yield* this.picked("Keep the GitHub sign-in in a file?", [
+          ["Continue", "shows a GitHub device code next"],
+          ["Cancel", "nothing is saved"]
+        ], { filterable: false, subtitle: yield* copilot.storage_notice })
+        if (keep === 0) {
+          const said = (style_: string) => (text: string) => {
+            for (const line of session.splitlines(text.replace(/\n$/, ""))) this.say(line, style_)
+          }
+          yield* sign_in.login_copilot({ out: said(""), err: said("err") },
+            { no_browser: false, default: true, allow_plaintext: true })
+        } else this.say("Copilot sign-in cancelled; nothing was saved.", "dim")
+      } else if (pick === 0) yield* this.login_chatgpt()
+      else if (pick === 1 || pick === 2) yield* this.login_key(pick === 1 ? "openai" : "anthropic")
+      const ready = pick !== null ? yield* this.adopt_credentials() : !missing
+      if (missing && !ready) this.say("Nothing to sign requests with yet: /login brings the choices back.", "warn")
+      return ready
+    })
+  }
+
+  login_chatgpt(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const sign_in = this.sign_in!
+      const store = yield* auth.Store.make()
+      const hint = yield* sign_in.remote_sign_in()
+      const notify = (text: string) => {
+        const cut = text.indexOf("\n")
+        const words = cut < 0 ? text : text.slice(0, cut)
+        const url = cut < 0 ? "" : text.slice(cut + 1)
+        this.say(words)
+        this.c.print(new Block((width) => {
+          const out: tui.Lines = []
+          for (let at = 0; at < url.length; at += Math.max(width, 1)) {
+            out.push([["accent", url.slice(at, at + Math.max(width, 1))]])
+          }
+          return out
+        }))
+        if (url) {
+          this.fork(this.copier(url))
+          this.say("The link is on the clipboard too.", "dim")
+        }
+        if (hint) this.say(hint, "warn")
+      }
+      const signing = sign_in.chatgpt(store, {
+        notify,
+        open_browser: (url) => hint ? Effect.void : this.provided(sign_in.open_browser(url))
+      })
+      const result = yield* Effect.result(this.wait("Waiting for the sign-in in your browser", signing))
+      if (Result.isFailure(result)) {
+        this.say(`Sign-in failed: ${result.failure.message}`, "err")
+        return
+      }
+      const [done, got] = result.success
+      if (!done) {
+        this.say("Stopped waiting for the browser; nothing was changed.", "dim")
+        return
+      }
+      const [acct, first] = got
+      if (!truthy(field(acct, "plan_usage"))) {
+        this.say("Plan usage was not granted, so Freehand cannot use your ChatGPT plan with this sign-in. /login " +
+          "again and allow it, or save an API key.", "warn")
+        return
+      }
+      this.say(`Signed in with ChatGPT as ${py_str(py_or(field(acct, "email"), field(acct, "subject")))}.`, "ok")
+      if (first) {
+        this.say("You're using your ChatGPT plan — Freehand's requests count toward your ChatGPT plan usage. " +
+          `Manage usage: ${USAGE_URL}`, "bold")
+      }
+    })
+  }
+
+  ask_places(service: string, label: string): Effect.Effect<Record<string, string> | null> {
+    return Effect.gen({ self: this }, function*() {
+      const hints: Record<string, string> = {
+        region: "Where its models are called, like us-east-1 or eu-west-1.",
+        resource: "Your resource's name, as it appears in its endpoint address.",
+        project: "Your Google Cloud project's ID, as `gcloud config get project` shows it."
+      }
+      const places: Record<string, string> = {}
+      for (const [place, offered] of Object.entries(yield* session.service_places(service))) {
+        const answer = yield* this.ask(`${label} ${place}`, hints[place] ?? "", offered)
+        if (answer === null) return null
+        places[place] = py_strip(answer)
+        const problem = session.place_problem(place, places[place])
+        if (problem) {
+          this.say(`${problem} Nothing was saved.`, "dim")
+          return null
+        }
+      }
+      return places
+    })
+  }
+
+  login_google(service: string): Effect.Effect<void, unknown, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const [label, provider] = this.sign_in!.google_services[service]!
+      const problem = yield* auth.google_problem
+      if (problem === auth.GOOGLE_INSTALL) {
+        this.say(problem, "dim")
+        return
+      }
+      const places = yield* this.ask_places(service, label)
+      if (places === null) return
+      const dropped = yield* session.set_default_provider(provider, yield* session.service_settings(service, places))
+      const gone = dropped.length ? ` (removed the previous provider's ${dropped.join(", ")})` : ""
+      this.say(`New sessions use ${label} in the project ${places.project}${gone}.`, "ok")
+      if (problem) this.say(problem, "dim")
+    })
+  }
+
+  login_key(service: string, default_ = false): Effect.Effect<void, unknown, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const sign_in = this.sign_in!
+      const [label, provider, name] = sign_in.key_services[service]!
+      const places = yield* this.ask_places(service, label)
+      if (places === null) return
+      const preset = Object.hasOwn(session.SERVICES, service) ? session.SERVICES[service]! : {}
+      let model: string | null = null
+      if (truthy(field(preset, "deployment"))) {
+        const asked = yield* this.ask(`${label} deployment name`, "The name the model was given when it was deployed.",
+          py_str(py_or(field(preset, "model"), "")))
+        if (!py_strip(asked ?? "")) return
+        model = py_strip(asked!)
+      }
+      const store = yield* auth.Store.make()
+      const where = short_path(store.path, this.home)
+      const key = yield* this.secret(`${label} API key`,
+        `Paste or type it; it is not shown. It is saved in ${where}, which only your account can read.`)
+      if (!key) {
+        this.say("No key given; nothing was saved.", "dim")
+        return
+      }
+      const [said, other_default] = yield* sign_in.save_key(label, provider, name, key,
+        { default: default_, service, places, model })
+      this.say(`${label} API key saved in ${where}.`, "ok")
+      for (const line of said.slice(1)) this.say(line, "dim")
+      if (yield* getenv(name)) {
+        this.say(`${name} is set in the environment and comes first; the saved key is used when it is not.`, "dim")
+      }
+      if (other_default) {
+        const pick = yield* this.picked(`Use ${label} for new sessions?`, [
+          ["Yes", `new sessions use ${label} and its models`],
+          ["No", `keep the provider you have; \`freehand --provider ${provider}\` uses this key`]
+        ], { filterable: false })
+        if (pick === 0) {
+          const dropped = yield* session.set_default_provider(provider,
+            yield* session.service_settings(service, places, model))
+          const settings = short_path(yield* session.settings_path, this.home)
+          const gone = dropped.length ? ` (removed the previous provider's ${dropped.join(", ")} from ${settings})` : ""
+          this.say(`New sessions use ${label}${gone}.`, "dim")
+        }
+      }
+    })
+  }
+
+  adopt_credentials(): Effect.Effect<boolean, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      if ((yield* session.credentials_problem(this.agent.cfg)) === null) return true
+      if (this.agent.items.length || this.busy) return false
+      const before = this.dir
+      const d = yield* session.create(this.cwd, { interactive: true, overrides: this.permissions() })
+      const fs = yield* FileSystem.FileSystem
+      const cfg = loads(yield* fs.readFileString(path_join(d, "config.json")).pipe(Effect.orDie)) as Dict
+      const usable = (yield* session.credentials_problem(cfg)) === null
+      yield* discard(usable ? before : d)
+      if (usable) {
+        yield* this.open(d)
+        this.say(`This session now uses ${py_str(field(cfg, "model"))} (${py_str(field(cfg, "provider"))}).`, "dim")
+      }
+      return usable
+    })
+  }
+
+  logout(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const store = yield* auth.Store.make()
+      const acct = yield* store.active().pipe(Effect.orElseSucceed(() => null))
+      const found: Array<readonly [string, string, string]> = []
+      if (acct && truthy(field(acct, "refresh_token"))) {
+        found.push(["chatgpt", "ChatGPT sign-in", py_str(py_or(field(acct, "email"), ""))])
+      }
+      const saved = yield* store.api_keys().pipe(Effect.orElseSucceed((): Record<string, string> => ({})))
+      for (const name of Object.keys(saved).sort()) {
+        const service = Object.values(this.sign_in?.key_services ?? {}).find((v) => v[2] === name)?.[0]
+        found.push([name, service ? `${service} API key` : `API key ${name}`, `saved as ${name}`])
+      }
+      if (!found.length) {
+        this.say("Nothing to remove: no ChatGPT sign-in and no saved API key." +
+          ((yield* this.credentials()).length ? " A key in the environment is not Freehand's to remove." : ""), "dim")
+        return
+      }
+      let chosen = found
+      if (found.length > 1) {
+        const rows = [...found.map(([, label, detail]) => [label, detail] as const),
+          ["All of them", "the sign-in and every saved key"] as const]
+        const pick = yield* this.picked("Remove which credential?", rows, {
+          filterable: false,
+          subtitle: "It is removed from auth.json; a key in the environment is not touched."
+        })
+        if (pick === null) return
+        chosen = pick === found.length ? found : [found[pick]!]
+      }
+      for (const [what, label] of chosen) {
+        if (what === "chatgpt") {
+          const [done, revoked] = yield* this.wait("Revoking the ChatGPT sign-in", auth.logout(store))
+          this.say(done && revoked ? "Signed out of ChatGPT." : done
+            ? "Signed out of ChatGPT here; revocation was not confirmed."
+            : "Still revoking the ChatGPT sign-in in the background.")
+        } else {
+          yield* store.set_api_key(what, null).pipe(Effect.orDie)
+          this.say(`Removed the saved ${label}.` + ((yield* getenv(what))
+            ? ` ${what} is still set in the environment and stays in use.`
+            : ""))
+        }
+      }
+      if (yield* session.credentials_problem(this.agent.cfg)) {
+        this.say("This session has nothing to sign requests with now: /login.", "warn")
+      }
+    })
+  }
+
+  mcp(given: string): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const known = mcp.servers(yield* session.load_settings)
+      const names = Object.keys(known)
+      if (!names.length) {
+        this.say("No MCP servers. Add one from a shell: `freehand mcp add NAME -- COMMAND [ARGS...]` or " +
+          "`freehand mcp add NAME --url URL`.", "dim")
+        return
+      }
+      let arg = given
+      if (arg && !Object.hasOwn(known, arg)) {
+        this.say(`No MCP server is called ${py_repr(arg)}; there are: ${names.join(", ")}.`, "err")
+        return
+      }
+      if (!arg) {
+        const pick = yield* this.picked("MCP servers", names.map((n) => [n, mcp.describe(known[n]!)] as const), {
+          subtitle: "Enter asks a server for its tools. The model reaches them from bash (freehand mcp tools, " +
+            "freehand mcp call)."
+        })
+        if (pick === null) return
+        arg = names[pick]!
+      }
+      const spec = known[arg]!
+      const asking = Effect.scoped(
+        Effect.flatMap(mcp.open_client(arg, spec, MCP_TIMEOUT_S), (client) => client.tools())
+      )
+      const result = yield* Effect.result(this.wait(`Asking ${arg} for its tools`, asking))
+      if (Result.isFailure(result)) {
+        this.say(`${arg}: ${result.failure.message}`, "err")
+        return
+      }
+      const [done, tools] = result.success
+      if (!done) return
+      const head: tui.Line = [["title", arg],
+        ["dim", ` · ${mcp.describe(spec)} · ${tools.length} tool${tools.length !== 1 ? "s" : ""}`]]
+      const rows = tools.map((tool): Array<tui.Span> =>
+        [["accent", py_str(tool.name)],
+          ["dim", session.splitlines(py_strip(py_str(py_or(tool.description, ""))))[0] ?? ""]])
+      this.renderer.info((width) => {
+        const name_w = widest(rows, 0)
+        return [...tui.wrap(head, width), ...columns(rows, [name_w, Math.max(width - name_w - 2, 1)])]
+      })
+    })
+  }
+
+  diff(arg: string): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      if (this.snaps.disabled) {
+        this.say(this.snaps.disabled.replace("undo is off", "there are no file checkpoints"), "warn")
+        return
+      }
+      const entries = yield* this.snaps.entries()
+      if (!entries.length) {
+        this.say("Nothing to compare with yet: the files are recorded when you send a message.", "dim")
+        return
+      }
+      const every = arg === "all" || arg.startsWith("all ")
+      const path = every ? py_strip(arg.slice(3)) : arg
+      const base = every ? entries[0]! : entries.at(-1)!
+      const changes = yield* Effect.result(file_changes(this.snaps, py_str(base.commit), path))
+      if (Result.isFailure(changes)) {
+        this.say(`Could not compare the files: ${changes.failure.message}`, "err")
+        return
+      }
+      const [files, text] = changes.success
+      const which = every && entries.length > 1 ? "your first message" : "your last message"
+      let since = `since ${which}, “${tui.fit(label_text(base), 50)}”`
+      if (!every && entries.length > 1) since += " (/diff all: the whole session)"
+      if (!files.length) {
+        this.say(`No file changes ${since}` + (path ? ` in ${path}.` : "."), "dim")
+        return
+      }
+      this.renderer.info((width) => diff_view(files, text, since, width - 2))
+    })
+  }
+
+  replies(): Effect.Effect<Array<string>, never, InteractiveServices> {
+    return Effect.map(exporter.timeline(this.dir), (events) => events.flatMap((e) => {
+      const said = e.kind === "assistant" ? e.text : e.kind === "finish" ? e.summary : ""
+      return truthy(said) && py_strip(py_str(said)) ? [py_str(said)] : []
+    }))
+  }
+
+  copy(arg: string): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const replies = yield* this.replies()
+      const space = arg.indexOf(" ")
+      const what = space < 0 ? arg : arg.slice(0, space)
+      const rest = space < 0 ? "" : arg.slice(space + 1)
+      const code = what === "code"
+      const nth = code ? rest : what
+      if (nth && !/^[0-9]+$/.test(nth)) {
+        this.say("Use /copy, /copy N (the Nth reply from the end) or /copy code.", "err")
+        return
+      }
+      const n = Number(nth || 1)
+      if (!replies.length) {
+        this.say("No reply to copy yet.", "dim")
+        return
+      }
+      if (n < 1 || n > replies.length) {
+        const one = replies.length === 1
+        this.say(`There ${one ? "is" : "are"} ${replies.length} repl${one ? "y" : "ies"} to copy from.`, "dim")
+        return
+      }
+      let text = replies.at(-n)!
+      let which = n === 1 ? "last reply" : `reply ${n} from the end`
+      if (code) {
+        const blocks = code_blocks(text)
+        if (!blocks.length) {
+          this.say(`No code block in the model's ${which}.`, "dim")
+          return
+        }
+        let pick: number | null = 0
+        if (blocks.length > 1) {
+          const rows = blocks.map(([lang, b]) => [tui.fit(session.splitlines(py_strip(b))[0] ?? "", 70),
+            `${lang || "text"} · ${(b.match(/\n/g)?.length ?? 0) + 1} lines`] as const)
+          pick = yield* this.picked("Copy which code block?", rows, { subtitle: `From the model's ${which}` })
+          if (pick === null) return
+        }
+        text = blocks[pick]![1]
+        which = `code block from the ${which}`
+      }
+      yield* this.copier(text)
+      this.say(`Copied the model's ${which} (${group_thousands(text.length)} characters).`, "ok")
+    })
+  }
+
+  forget_inputs(): void {
+    this.images.clear()
+    this.image_paths.clear()
+    this.pastes.clear()
+  }
+
+  start_over(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const r = this.renderer
+      r.close_line()
+      r.end_group()
+      r.in_turn = false
+      r.in_reply = false
+      r.last_output = null
+      this.context_estimate = null
+      if (this.logc !== null) {
+        this.logc.drop_from(0)
+        r.printed = false
+        r.last_kind = null
+        this.c.print(new Block(() => [[]]))
+      } else {
+        this.c.print(new Block(() => [[]]))
+        this.c.print(new Block((width) => [[["rule", "─".repeat(Math.max(width - 1, 10))]]]))
+      }
+      yield* this.print_banner(this.c)
+      r.printed = true
+      r.last_kind = "banner"
+    })
+  }
+
+  models(): Effect.Effect<Array<string>, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const cfg = this.agent.cfg
+      const saved = yield* connections.saved_models(cfg)
+      if (saved !== null) return [...saved]
+      const key = dumps([field(cfg, "provider"), field(cfg, "api_base")])
+      const cached = this.model_cache.get(key)
+      if (cached?.length) return cached
+      if (_models_seen.has(dumps(models_key(cfg)))) {
+        const now = yield* Effect.result(models_now(cfg))
+        if (Result.isSuccess(now)) {
+          this.model_cache.set(key, now.success)
+          return [...now.success]
+        }
+      }
+      const listed = yield* Effect.result(this.wait("Listing the models", list_models(cfg)))
+      if (Result.isFailure(listed)) {
+        this.say(connections.discovery_error(listed.failure)[1], "err")
+        return []
+      }
+      const [done, got] = listed.success
+      if (!done) return []
+      this.model_cache.set(key, [...got])
+      return [...got]
     })
   }
 

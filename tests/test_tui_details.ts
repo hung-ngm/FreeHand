@@ -4,6 +4,7 @@ import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import { FileIndex } from "../src/freehand/inputs.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import * as session from "../src/freehand/session.ts"
 import * as tui from "../src/freehand/tui.ts"
 import * as ui from "../src/freehand/ui.ts"
 import { call, FakeResponses, say } from "./fakes.ts"
@@ -184,3 +185,87 @@ it.live("test_ctrl_g_writes_the_message_in_the_editor_and_shift_enter_is_a_new_l
       chmodSync(editor, 0o755)
       return { VISUAL: editor }
     }))
+
+const in_work = <A, E>(
+  script: Array<Array<Dict>>,
+  body: (drv: Driver, srv: FakeResponses, tmp_path: string) => Effect.Effect<A, E, any>,
+  env: (tmp_path: string) => Record<string, string> = () => ({})
+) =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses(script)
+    const work = join(tmp_path, "work")
+    mkdirSync(work)
+    return Effect.scoped(Effect.gen(function*() {
+      const drv = yield* started(work, srv.url)
+      return yield* body(drv, srv, tmp_path)
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client, env(tmp_path))))
+  })
+
+it.live("test_context_says_whether_it_was_edited", () =>
+  in_work([[say("Hi.")]], (drv, _srv, tmp_path) =>
+    Effect.gen(function*() {
+      yield* drv.turn("hello")
+      drv.send("/context\r")
+      yield* wait_until(() => drv.out.includes("The context is unchanged."), "the unchanged note")
+      expect(drv.out).not.toContain("Your edits are sent")
+      writeFileSync(join(tmp_path, "editor.sh"), "#!/bin/sh\nprintf ' ' >> \"$1\"\n")
+      drv.send("/context\r")
+      yield* wait_until(() => drv.out.includes("Your edits are sent"), "the edited note")
+      expect(yield* drv.quit()).toBe(0)
+    }), (tmp_path) => {
+      const editor = join(tmp_path, "editor.sh")
+      writeFileSync(editor, "#!/bin/sh\ntrue\n")
+      chmodSync(editor, 0o755)
+      return { VISUAL: editor }
+    }))
+
+it.live("test_usage_tells_this_sessions_use_and_names_the_chatgpt_page_only_with_that_sign_in", () =>
+  in_work([[say("Hi.")]], (drv) =>
+    Effect.gen(function*() {
+      yield* drv.turn("hello")
+      drv.send("/usage\r")
+      yield* wait_until(() => drv.out.includes("This session: 1 model call ·"), "the usage line")
+      expect(drv.out).not.toContain("chatgpt.com")
+      expect(yield* drv.quit()).toBe(0)
+    })))
+
+it.live("test_a_failing_command_is_said_and_a_typo_is_not_turned_into_another_command", () =>
+  in_work([[say("hi")]], (drv, _srv, tmp_path) =>
+    Effect.gen(function*() {
+      yield* drv.turn("hello")
+      for (const broken of ["/export /no/such/dir/x.html", `/export ${tmp_path}`, "/context"]) {
+        drv.send(broken + "\r")
+        const head = broken.split(" ")[0]!
+        yield* wait_until(() => drv.out.split(head).at(-1)!.includes("failed,"), `${broken} to fail`)
+        yield* wait_until(() => drv.app.reading, "the session to go on")
+      }
+      drv.send("/qiut\r")
+      yield* wait_until(() => drv.out.includes("No command /qiut"), "the typo")
+      yield* wait_until(() => drv.input.text === "/qiut", "the typo back to correct")
+      drv.send("\x1b\x1b")
+      yield* wait_until(() => drv.input.text === "", "the input to clear")
+      const before = drv.app.agent
+      drv.send("/clear\r")
+      yield* wait_until(() => drv.app.agent !== before, "a new session")
+      expect(yield* drv.quit()).toBe(0)
+    }), () => ({ EDITOR: "no-such-editor-anywhere", VISUAL: "" })))
+
+it.live("test_a_model_name_the_service_does_not_list_is_asked_about_not_saved", () =>
+  in_work([], (drv) =>
+    Effect.gen(function*() {
+      drv.app.models = () => Effect.succeed(["gpt-5", "gpt-5-mini"])
+      const before = drv.app.agent.cfg.model
+      drv.send("/model gpt-5-mnii\r")
+      yield* wait_until(() => drv.app.asking !== null, "the question")
+      drv.send("\r")
+      yield* wait_until(() => drv.app.agent.cfg.model === "gpt-5-mini", "the name meant")
+      yield* drv.back()
+      drv.send("/model bogus-xyz\r")
+      yield* wait_until(() => drv.app.asking !== null, "the second question")
+      drv.send("\x1b")
+      yield* drv.back()
+      expect(drv.app.agent.cfg.model).toBe("gpt-5-mini")
+      expect((yield* session.load_settings).model).not.toBe("bogus-xyz")
+      expect(before).not.toBe("bogus-xyz")
+      expect(yield* drv.quit()).toBe(0)
+    })))
