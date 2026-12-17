@@ -178,9 +178,9 @@ const _in_process = (path: string): Semaphore.Semaphore => {
   return lock
 }
 
-type LockState = "free" | "held" | "stale"
+export type LockState = "free" | "held" | "stale"
 
-const _lock_state = (
+export const _lock_state = (
   fs: FileSystem.FileSystem,
   path: string,
   live_owner_expires: boolean

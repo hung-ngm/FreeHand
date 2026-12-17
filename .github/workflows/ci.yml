@@ -126,6 +126,17 @@ jobs:
         run: >-
           uv run --no-sync pytest -q --suite=browser --require-browser --shard=${{ matrix.shard }}/3
           --durations=20 --junitxml=test-results/browser.xml -o faulthandler_timeout=120
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        if: matrix.shard == 1
+      - name: Browser interactions against the compiled executable
+        if: matrix.shard == 1
+        env:
+          FREEHAND_UI_ARTIFACTS: test-results/failures-executable
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          uv run --no-sync pytest -q tests/test_web_interactions.py --require-browser --web-binary build/freehand \
+            -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

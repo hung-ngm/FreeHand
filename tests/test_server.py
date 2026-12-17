@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -12,6 +15,8 @@ import urllib.parse
 import urllib.request
 
 import pytest
+
+from types import SimpleNamespace
 
 from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
@@ -61,9 +66,35 @@ class Client:
         threading.Thread(target=read, daemon=True).start()
         wait_until(lambda: seen and seen[0]["type"] == "hello", what="the event stream")
 
+    def address(self):
+        return server.address(self.httpd, self.hub)
+
     def close(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+
+
+class BinaryClient(Client):
+    """The same client against an executable's `freehand web`, started in *tmp_path*."""
+
+    def __init__(self, tmp_path, binary):
+        tmp_path.mkdir(exist_ok=True)
+        self.process = subprocess.Popen([str(binary), "web", "--json", "--port", "0"], cwd=tmp_path,
+                                        stdout=subprocess.PIPE, text=True, env=os.environ.copy())
+        self.url = json.loads(self.process.stdout.readline())["url"]
+        self.base = self.url.split("/?", 1)[0]
+        self.hub = SimpleNamespace(token=self.url.split("token=", 1)[1], cwd=tmp_path.resolve())
+
+    def address(self):
+        return self.url
+
+    def close(self):
+        self.process.send_signal(signal.SIGINT)
+        try:
+            self.process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
 
 
 @pytest.fixture()

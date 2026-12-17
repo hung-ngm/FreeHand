@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import type * as HttpClient from "effect/http/HttpClient"
+import { doing } from "../src/freehand/control.ts"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { tool_specs } from "../src/freehand/runtime/agent.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
@@ -87,4 +88,18 @@ describe("test_descriptions_survive_all_providers_and_progress_toggle_without_ex
         }))
     }
   }
+})
+
+it("test_activity_prefers_a_bounded_plain_text_description_and_keeps_command_fallback", () => {
+  const args: Dict = { command: "  pytest -q\nmore" }
+  const event: Dict = { type: "tool_start", name: "bash", args }
+  expect(doing(event, null)).toEqual({ kind: "command", text: "pytest -q" })
+  for (const value of [null, {}, 5, "  "]) {
+    args.description = value
+    expect(doing(event, null)!.text).toBe("pytest -q")
+  }
+  args.description = "  检查\n 回归测试 "
+  expect(doing(event, null)!.text).toBe("检查 回归测试")
+  args.description = "x".repeat(500)
+  expect(Array.from(String(doing(event, null)!.text)).length).toBe(120)
 })

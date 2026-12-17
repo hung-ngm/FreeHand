@@ -661,7 +661,7 @@ the task runs, activity goes to standard error, and the summary or JSON events g
 
 ### 24: Tracer bullet: one turn in the browser interface
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** `freehand web` serves the unchanged browser interface; a person opens a session, sends a message, and
 sees the reply stream in.
@@ -678,9 +678,9 @@ sees the reply stream in.
 
 **Verify**
 
-- [ ] The real-browser tests for basic interaction pass against the executable:
+- [x] The real-browser tests for basic interaction pass against the executable:
       `uv run pytest -q tests/test_web_interactions.py --require-browser`.
-- [ ] The browser files have no diff.
+- [x] The browser files have no diff.
 
 ### 25: Controller: interrupt, queued messages, shell commands and background work
 
