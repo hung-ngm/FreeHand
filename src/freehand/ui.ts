@@ -512,6 +512,7 @@ export const run_headless = (
     const message = options.message ?? null
     const agent = yield* Agent.make(session_dir)
     agent.log_to_stderr = false
+    agent.interruption = "KeyboardInterrupt"
     const raw = yield* Effect.option(fs.readFile(path_join(session_dir, "config.json")))
     let saved_cfg: unknown = {}
     try {

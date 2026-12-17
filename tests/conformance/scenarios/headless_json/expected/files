@@ -1,0 +1,22 @@
+config.json
+sessions/
+sessions/<session 1>/
+sessions/<session 1>/.state/
+sessions/<session 1>/.state/meta.json
+sessions/<session 1>/.state/session.lock
+sessions/<session 1>/.state/transcript.last_good.json
+sessions/<session 1>/config.json
+sessions/<session 1>/log/
+sessions/<session 1>/log/harness.log
+sessions/<session 1>/log/journal.jsonl
+sessions/<session 1>/log/outputs/
+sessions/<session 1>/log/outputs/t001_c1.txt
+sessions/<session 1>/log/result.md
+sessions/<session 1>/prompt.md
+sessions/<session 1>/session.json
+sessions/<session 1>/task.md
+sessions/<session 1>/transcript.json
+trace/
+trace/<session 1>/
+trace/<session 1>/blobs.jsonl
+trace/<session 1>/requests.jsonl

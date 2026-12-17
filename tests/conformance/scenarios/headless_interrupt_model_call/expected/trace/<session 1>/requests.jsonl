@@ -1,0 +1,2 @@
+{"n":1,"kind":"request","ts":<time>,"turn":1,"frame":"<blob 2>","key":"input","keep":0,"add":["<blob 1>"],"items":1,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":1,"kind":"response","ts":<time>,"ok":false,"latency_s":<duration>,"error_type":"KeyboardInterrupt","status":null,"code":null,"error":""}

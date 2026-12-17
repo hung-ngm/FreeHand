@@ -1,0 +1,36 @@
+{
+ "provider": "responses",
+ "settings": {
+  "api_base": "{api_base}",
+  "api_key_env": "OPENAI_API_KEY"
+ },
+ "env": {
+  "OPENAI_API_KEY": "sk-conformance"
+ },
+ "script": [
+  [
+   {
+    "type": "message",
+    "id": "msg1",
+    "role": "assistant",
+    "status": "completed",
+    "content": [
+     {
+      "type": "output_text",
+      "text": "read it",
+      "annotations": []
+     }
+    ]
+   }
+  ]
+ ],
+ "invocations": [
+  {
+   "argv": [
+    "-p",
+    "-"
+   ],
+   "stdin": "the task\nfrom standard input\n"
+  }
+ ]
+}
