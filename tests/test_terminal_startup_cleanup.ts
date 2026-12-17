@@ -1,18 +1,11 @@
 import { expect, it } from "@effect/vitest"
-import { fstatSync, readdirSync, statSync } from "node:fs"
+import { readdirSync } from "node:fs"
+import { isatty } from "node:tty"
 import { Terminal } from "../src/freehand/terminals.ts"
 
-const open_terminal_descriptors = () => {
-  const null_device = statSync("/dev/null").rdev
-  return readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").filter((name) => {
-    try {
-      const info = fstatSync(Number(name))
-      return info.isCharacterDevice() && info.rdev !== null_device
-    } catch {
-      return false
-    }
-  }).length
-}
+const open_terminal_descriptors = () =>
+  readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").filter((name) => isatty(Number(name)))
+    .length
 
 const start_in_a_missing_folder = () => {
   expect(() => new Terminal("/nonexistent/freehand-terminal", "session")).toThrow()
