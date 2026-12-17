@@ -27,6 +27,7 @@ import {
   float_,
   group_thousands,
   isDict,
+  dumps,
   loads,
   path_join,
   py_float,
@@ -45,6 +46,7 @@ import {
   utf8_decode
 } from "./runtime/pycompat.ts"
 import * as session from "./session.ts"
+import { type Change, type SnapshotError, Snapshots } from "./snapshots.ts"
 import { Suggestions } from "./suggestions.ts"
 import * as ui from "./ui.ts"
 
@@ -260,6 +262,7 @@ export class Controller {
   journal_size = 0
   _interrupted_event: Dict | null = null
   _turn_tools = 0
+  _last_snap: Deferred.Deferred<void> | null = null
   _said = ""
   _said_at = -1
 
@@ -271,6 +274,7 @@ export class Controller {
   readonly outgoing: Queue.Queue<Outgoing>
   fresh: boolean
   suggestions!: Suggestions
+  snaps!: Snapshots
 
   constructor(
     dir: string,
@@ -303,6 +307,7 @@ export class Controller {
       const workers = yield* FiberSet.make().pipe(Scope.provide(scope))
       const outgoing = yield* Queue.unbounded<Outgoing>()
       const c = new Controller(session_dir, cwd, agent, scope, workers, outgoing, !resumed || agent.items.length === 0)
+      c.snaps = yield* Snapshots.make(session_dir, py_str(py_or(field(agent.cfg, "workdir"), cwd)))
       agent.observer = (kind, data) => c.observe(kind, data)
       c.elsewhere = yield* c.locked_elsewhere()
       c.journal_size = yield* c._journal_size()
@@ -935,10 +940,22 @@ export class Controller {
       const at = agent.items.length
       const sent = float_(yield* now)
       this._turn_tools = 0
-      yield* this.save_messages([
-        ...(yield* this.messages()),
-        { items: at, commit: null, text: py_head(asked, 4000), time: sent }
-      ])
+      let commit: string | null = null
+      const record = (taken: string | null) =>
+        this.lock.withPermit(Effect.gen({ self: this }, function*() {
+          commit = taken
+          yield* this.save_messages([
+            ...(yield* this.messages()),
+            { items: at, commit: taken, text: py_head(asked, 4000), time: sent }
+          ])
+        }))
+      const ready = yield* this.snaps.checkpoint_async(
+        py_head(session.splitlines(asked)[0] ?? "", 80),
+        record,
+        this.workers
+      )
+      this._last_snap = ready
+      agent.tools_gate = ready
       const parts: Array<Dict> = []
       for (const [, data] of images) {
         yield* exporter.store_image(this.dir, data).pipe(Effect.orDie)
@@ -973,6 +990,7 @@ export class Controller {
       this.submitting = submitting
       const exit = yield* Fiber.await(submitting)
       this.submitting = null
+      agent.tools_gate = null
       if (Exit.isFailure(exit)) {
         if (Cause.hasInterruptsOnly(exit.cause)) {
           this._said = ""
@@ -982,6 +1000,7 @@ export class Controller {
           for (const [t, imgs] of deferred) {
             pending.push([t, imgs.map(([, data]) => image_part(data)).filter((p): p is Dict => p !== null)])
           }
+          if (Deferred.isDoneUnsafe(ready) && this._turn_tools > 0) yield* this.report_changes(commit)
           this._interrupted_event = {
             type: "turn_end",
             status: "interrupted",
@@ -997,6 +1016,7 @@ export class Controller {
         }
         const busy = Cause.findErrorOption(exit.cause)
         if (Option.isSome(busy) && busy.value instanceof SessionBusy) {
+          yield* Deferred.await(ready)
           this.elsewhere = true
           this.emit({
             type: "turn_end",
@@ -1008,9 +1028,13 @@ export class Controller {
           })
           return false
         }
+        yield* Deferred.await(ready)
+        yield* this.report_changes(commit)
         this.emit({ type: "turn_end", status: "error", summary: python_repr(Cause.squash(exit.cause)) })
         return false
       }
+      yield* Deferred.await(ready)
+      yield* this.report_changes(commit)
       const [status, summary] = exit.value
       const elapsed_s = float_(round_((yield* now) - t0, 1))
       this.emit({ type: "turn_end", status, summary: status !== "replied" ? summary : "", elapsed_s })
@@ -1138,11 +1162,282 @@ export class Controller {
     })
   }
 
-  changes(): Effect.Effect<Dict, never, FileSystem.FileSystem> {
-    return Effect.map(read_value(path_join(this.dir, "snapshots.json")), (entries) =>
-      Array.isArray(entries) && entries.length
-        ? unported(26, "the changes since a checkpoint")
-        : { files: [], patch: "", label: "" })
+  report_changes(commit: string | null): Effect.Effect<void, never, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      if (!commit || this.snaps.disabled) return
+      const found = yield* this.snaps.diff(commit, null, 0).pipe(
+        Effect.tap((d) => this.snaps.finish(commit, String(d.to))),
+        Effect.option
+      )
+      if (Option.isNone(found)) return
+      const files = (found.value.files as Array<Dict>).slice(0, 200)
+      if (files.length) {
+        yield* this.agent.journal("changes", { files, commit, to: found.value.to })
+        this.emit({ type: "changes", files, commit, to: found.value.to })
+      }
+    })
+  }
+
+  workdir(): Effect.Effect<string, never, FileSystem.FileSystem> {
+    return Effect.flatMap(expanduser(py_str(py_or(field(this.agent.cfg, "workdir"), this.cwd))), session.resolve)
+  }
+
+  _wait_snapshot(): Effect.Effect<void> {
+    return this._last_snap === null ? Effect.void : Deferred.await(this._last_snap)
+  }
+
+  changes(commit: string | null = null, to: string | null = null): Effect.Effect<Dict, ControlError, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this._wait_snapshot()
+      if (this.snaps.disabled) return { off: this.snaps.disabled, files: [], patch: "", label: "" }
+      let label: unknown = ""
+      let from = commit
+      if (from === null) {
+        const entries = yield* this.snaps.entries()
+        if (!entries.length) return { files: [], patch: "", label: "" }
+        from = String(entries.at(-1)!.commit)
+        label = entries.at(-1)!.label
+      }
+      const found = yield* this.snaps.diff(from, to).pipe(Effect.mapError((error) =>
+        refuse(
+          "The saved checkpoint for these changes could not be read, so they cannot be shown " +
+            "here. The Git panel still shows the folder's uncommitted changes.",
+          error.message
+        )
+      ))
+      return { ...found, label }
+    })
+  }
+
+  undid(label: unknown, done: ReadonlyArray<Change>): void {
+    if (!done.length) return
+    const files = done.slice(0, 20).map(([, p]) => p).join(", ") +
+      (done.length > 20 ? ` and ${done.length - 20} more` : "")
+    this.agent.notes.push(
+      `[harness] the user undid the file changes made since their message \u201c${py_str(label)}\u201d; ` +
+        `these files are back to their earlier state: ${files}.`
+    )
+  }
+
+  undo(): Effect.Effect<Dict, ControlError, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this.idle()
+      yield* this.invalidate_suggestion()
+      yield* this._wait_snapshot()
+      if (this.snaps.disabled) return yield* Effect.fail(refuse(this.snaps.disabled))
+      const entries = yield* this.snaps.entries()
+      if (!entries.length) return yield* Effect.fail(refuse("Nothing to undo in this session."))
+      const [last, done] = (yield* this.snaps.undo(true).pipe(Effect.mapError(not_restored))) ??
+        [entries.at(-1)!, [] as Array<Change>]
+      this.undid(last.label, done)
+      return { label: last.label, files: done.map(([status, path]) => ({ status, path })) }
+    })
+  }
+
+  revert_files(paths: ReadonlyArray<string>): Effect.Effect<Dict, ControlError, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this.idle()
+      yield* this.invalidate_suggestion()
+      yield* this._wait_snapshot()
+      if (this.snaps.disabled) return yield* Effect.fail(refuse(this.snaps.disabled))
+      const entries = yield* this.snaps.entries()
+      if (!entries.length) return yield* Effect.fail(refuse("There is no checkpoint to put these files back to."))
+      const last = entries.at(-1)!
+      const done = yield* this.snaps.restore_paths(String(last.commit), paths).pipe(Effect.mapError(not_restored))
+      this.undid(last.label, done)
+      return { label: last.label, files: done.map(([status, path]) => ({ status, path })) }
+    })
+  }
+
+  cut_point(record: Dict | null, text: string, nth: number): number | null {
+    const snippet = py_head(py_strip(text), 200)
+    const found: Array<number> = []
+    this.agent.items.forEach((item, i) => {
+      if (snippet && ui.user_item_text(item).includes(snippet)) found.push(i)
+    })
+    if (record !== null) {
+      const at = py_int(py_or(field(record, "items"), 0))
+      if (found.some((i) => at <= i && i <= at + 2)) return at
+    }
+    return found.length ? found[Math.min(nth, found.length - 1)]! : null
+  }
+
+  rewind_preview(n: number): Effect.Effect<Dict, ControlError, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this.idle()
+      const shown = yield* this.asked()
+      const records = yield* this.messages()
+      if (!(0 <= n && n < shown.length)) return yield* Effect.fail(refuse("There is no such message to go back to."))
+      const at = n - (shown.length - records.length)
+      const found = 0 <= at && at < records.length ? records[at] : null
+      const record = isDict(found) ? found : found === null ? null : {}
+      if (this._last_snap !== null && !Deferred.isDoneUnsafe(this._last_snap)) {
+        return { files: [], off: "The file checkpoint is still being saved. Only the conversation will be undone." }
+      }
+      if (this.snaps.disabled || !truthy(record) || !truthy(field(record!, "commit"))) {
+        return { files: [], off: this.snaps.disabled || "No saved file checkpoint for this message." }
+      }
+      return yield* this.snaps.preview_restore_to(String(record!.commit)).pipe(
+        Effect.map((files) => ({ files }) as Dict),
+        Effect.catch((error) => Effect.succeed({ files: [], off: error.message }))
+      )
+    })
+  }
+
+  rewind(n: number, what: string, force = false): Effect.Effect<Dict, ControlError, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this.idle()
+      yield* this.invalidate_suggestion()
+      yield* this._wait_snapshot()
+      const shown = yield* this.asked()
+      if (!(0 <= n && n < shown.length) || !["conversation", "code", "both"].includes(what)) {
+        return yield* Effect.fail(refuse("There is no such message to go back to."))
+      }
+      const records = yield* this.messages()
+      const offset = shown.length - records.length
+      const found = 0 <= n - offset && n - offset < records.length ? records[n - offset] : null
+      const record = isDict(found) ? found : found === null ? null : {}
+      const firsts = shown.map((e) => session.splitlines(py_strip(py_str(e.text)))[0] ?? "")
+      const text = py_str(shown[n]!.text)
+      const cut = this.cut_point(record, text, firsts.slice(0, n).filter((f) => f === firsts[n]).length)
+      let changes: Array<Change> = []
+      if (record && truthy(field(record, "commit")) && !this.snaps.disabled) {
+        changes = yield* this.snaps.changes_since(String(record.commit)).pipe(Effect.orElseSucceed(() => []))
+      }
+      const code = what === "code" || what === "both"
+      const talk = what === "conversation" || what === "both"
+      if (talk && cut === null) {
+        return yield* Effect.fail(
+          refuse("A context edit took this message out of the transcript; only the files can go back.")
+        )
+      }
+      if (code && !talk && !changes.length) return yield* Effect.fail(refuse("The files have not changed since this message."))
+      const listing = (list: ReadonlyArray<Change>) =>
+        list.slice(0, 20).map(([, p]) => p).join(", ") + (list.length > 20 ? ` and ${list.length - 20} more` : "")
+      let listed = listing(changes)
+      let overwritten: Array<string> = []
+      if (code && record && changes.length) {
+        changes = yield* this.snaps.restore_to(String(record.commit), true, force).pipe(Effect.mapError(not_restored))
+        overwritten = this.snaps.overwritten ? this.snaps.overwritten[1] : []
+        listed = listing(changes)
+      }
+      if (talk && cut !== null) {
+        yield* this.lock.withPermit(Effect.gen({ self: this }, function*() {
+          this.agent.items = this.agent.items.slice(0, cut)
+          yield* this.agent.save_transcript()
+          yield* this.agent.journal("rewind", { users: n })
+          yield* this.agent.save_meta()
+          yield* this.mine()
+        }))
+        yield* this.save_messages(records.slice(0, Math.max(n - offset, 0)))
+        this.fresh = this.fresh || cut === 0
+        if (!code && changes.length) {
+          this.agent.notes.push(
+            "[harness] the user rewound the conversation to before one of their messages; " +
+              `the files kept the changes made after it: ${listed}.`
+          )
+        }
+      } else if (code && changes.length) {
+        this.agent.notes.push(
+          `[harness] the user put the files back as they were before their message ` +
+            `\u201c${py_head(firsts[n]!, 80)}\u201d: ${listed}.`
+        )
+      }
+      return { text: talk ? text : "", files: code ? changes.length : 0, conversation: talk, overwritten }
+    })
+  }
+
+  put_back(): Effect.Effect<Dict, ControlError, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this.idle()
+      yield* this.invalidate_suggestion()
+      yield* this._wait_snapshot()
+      if (!this.snaps.overwritten) return yield* Effect.fail(refuse("There are no overwritten changes to put back."))
+      const [before, paths] = this.snaps.overwritten
+      const done = yield* this.snaps.restore_paths(before, paths).pipe(Effect.mapError(not_restored))
+      this.snaps.overwritten = null
+      if (done.length) {
+        const files = done.slice(0, 20).map(([, p]) => p).join(", ") +
+          (done.length > 20 ? ` and ${done.length - 20} more` : "")
+        this.agent.notes.push(`[harness] the user put back their own changes to these files: ${files}.`)
+      }
+      return { files: done.map(([status, path]) => ({ status, path })) }
+    })
+  }
+
+  branch(n: number): Effect.Effect<string, ControlError, AgentServices> {
+    return Effect.gen({ self: this }, function*() {
+      if (this.busy) return yield* Effect.fail(refuse("This waits until the model is done."))
+      yield* this._wait_snapshot()
+      const shown = yield* this.asked()
+      if (!(0 <= n && n < shown.length)) return yield* Effect.fail(refuse("There is no such reply to branch from."))
+      const records = yield* this.messages()
+      const offset = shown.length - records.length
+      let items = [...this.agent.items]
+      const kept = records.slice(0, Math.max(n + 1 - offset, 0))
+      if (n + 1 < shown.length) {
+        const nxt = n + 1
+        const found = 0 <= nxt - offset && nxt - offset < records.length ? records[nxt - offset] : null
+        const record = isDict(found) ? found : found === null ? null : {}
+        const firsts = shown.map((e) => session.splitlines(py_strip(py_str(e.text)))[0] ?? "")
+        const cut = this.cut_point(
+          record,
+          py_str(shown[nxt]!.text),
+          firsts.slice(0, nxt).filter((f) => f === firsts[nxt]).length
+        )
+        if (cut === null) {
+          return yield* Effect.fail(refuse(
+            "A context edit took the next message out of the transcript, so the conversation " +
+              "cannot be cut after this reply."
+          ))
+        }
+        items = items.slice(0, cut)
+      }
+      const fs = yield* FileSystem.FileSystem
+      const d = yield* session.create(this.cwd, {
+        interactive: true,
+        project: session.project_path(yield* session.info(this.dir)) !== null
+      })
+      for (const name of ["config.json", "prompt.md", "snapshots.json"]) {
+        if (yield* exists(path_join(this.dir, name))) {
+          yield* fs.copyFile(path_join(this.dir, name), path_join(d, name)).pipe(Effect.orDie)
+        }
+      }
+      for (const name of ["images", "snapshots.git"]) {
+        const info = yield* Effect.option(fs.stat(path_join(this.dir, name)))
+        if (Option.isSome(info) && info.value.type === "Directory") {
+          yield* fs.copy(path_join(this.dir, name), path_join(d, name)).pipe(Effect.orDie)
+        }
+      }
+      yield* fs.makeDirectory(path_join(d, "log"), { recursive: true }).pipe(Effect.orDie)
+      const journal = path_join(this.dir, "log/journal.jsonl")
+      if (yield* exists(journal)) yield* fs.copyFile(journal, path_join(d, "log/journal.jsonl")).pipe(Effect.orDie)
+      if (n + 1 < shown.length) {
+        const line = dumps({
+          ts: float_(round_(yield* now, 3)),
+          turn: field(this.agent.meta, "turn", 0),
+          kind: "rewind",
+          users: n + 1
+        }) + "\n"
+        yield* fs.writeFileString(path_join(d, "log/journal.jsonl"), line, { flag: "a" }).pipe(Effect.orDie)
+      }
+      yield* session._atomic_write_json(path_join(d, "messages.json"), kept)
+      yield* fs.makeDirectory(path_join(d, ".state"), { recursive: true }).pipe(Effect.orDie)
+      yield* session._atomic_write_json(path_join(d, ".state/meta.json"), {
+        ...this.agent.meta,
+        status: "idle",
+        finish_summary: null
+      })
+      const copy = yield* Agent.make(d)
+      copy.log_to_stderr = false
+      yield* copy.start()
+      copy.items = items
+      yield* copy.save_transcript()
+      yield* copy.save_meta()
+      const title = py_str(py_or(field(yield* session.info(this.dir), "title"), "Untitled"))
+      yield* session.set_title(d, title.endsWith("(branch)") ? title : `${title} (branch)`)
+      return d
+    })
   }
 
   image_file(raw: string): Effect.Effect<readonly [Uint8Array, string] | null, "large", FileSystem.FileSystem> {
@@ -1173,6 +1468,12 @@ export class Controller {
     })
   }
 }
+
+const not_restored = (error: SnapshotError): ControlError =>
+  refuse(`The files could not be restored: ${error.message}`)
+
+const exists = (path: string): Effect.Effect<boolean, never, FileSystem.FileSystem> =>
+  Effect.flatMap(FileSystem.FileSystem, (fs) => fs.exists(path).pipe(Effect.orElseSucceed(() => false)))
 
 const read_from = (
   fs: FileSystem.FileSystem,

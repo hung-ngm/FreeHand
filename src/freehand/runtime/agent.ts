@@ -9,6 +9,7 @@ import * as Clock from "effect/Clock"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Digest from "effect/crypto/Digest"
 import * as Data from "effect/Data"
+import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import { Base64 } from "effect/encoding"
@@ -936,6 +937,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   _summary_request: _compaction.SummaryRequest | null = null
   request_ends: Array<number> = []
   observer: Listener | null = null
+  tools_gate: Deferred.Deferred<void> | null = null
   log_to_stderr = true
   interruption = "Cancelled"
   readonly user: string
@@ -996,6 +998,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
 
   tool_bash(args: Dict, k: number): Effect.Effect<string, PlatformError.PlatformError, ToolServices> {
     return Effect.gen({ self: this }, function*() {
+      if (this.tools_gate !== null) yield* Deferred.await(this.tools_gate)
       const fs = yield* FileSystem.FileSystem
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
       const cmd = py_str(py_or(field(args, "command"), ""))
