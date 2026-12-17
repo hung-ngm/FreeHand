@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Cause from "effect/Cause"
@@ -11,16 +12,21 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
+import * as session from "../src/freehand/session.ts"
 import { FakeChat } from "./fake_providers.ts"
 import {
   agent_layer,
   alive,
+  call,
+  cli_layer,
   FakeResponses,
   fetch_client,
   group_alive,
+  in_tmp,
   interrupt_fixture,
   make_session,
   meta,
+  run_cli,
   saved,
   say,
   send_json,
@@ -244,3 +250,84 @@ it.effect("test_bash_tool_names_the_real_account", () =>
       expect(agent.tools[0]!.description).toContain("as tester in the workdir")
     }).pipe(Effect.provide(agent_layer(join(tmp_path, "s"), new FakeChat([]).client)))
   ))
+
+const config_of = (d: string): Dict => JSON.parse(readFileSync(join(d, "config.json"), "utf8"))
+
+it.live("test_interactive_session_layout_and_user_settings", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      yield* session.save_setting("model", "gpt-6.1-sol")
+      yield* session.save_setting("reasoning_effort", "medium")
+      const d = yield* session.create(tmp_path, { interactive: true })
+      const cfg = config_of(d)
+      expect([cfg.workdir, cfg.model, cfg.reasoning_effort]).toEqual([tmp_path, "gpt-6.1-sol", "medium"])
+      expect(cfg.max_turns).toBe(null)
+      expect(cfg.reasoning_summary).toBe("auto")
+      expect(session.PROMPT).not.toContain("## Displaying images")
+      expect(readFileSync(join(d, "prompt.md"), "utf8")).toBe(session.PROMPT + session.INTERACTIVE_NOTE)
+      const web = yield* session.create(tmp_path, { interactive: true, web: true })
+      expect(readFileSync(join(web, "prompt.md"), "utf8")).toBe(
+        session.PROMPT + session.DISPLAY_NOTE + session.INTERACTIVE_NOTE
+      )
+      const headless = yield* session.create(tmp_path, { interactive: false })
+      expect(readFileSync(join(headless, "prompt.md"), "utf8")).toBe(session.PROMPT)
+      expect("max_turns" in config_of(headless)).toBe(false)
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
+it.live("test_print_mode_writes_the_summary_to_stdout", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[call("bash", 1, { command: "echo hi" })], [say("said hi")]])
+    return Effect.gen(function*() {
+      yield* session.save_setting("api_base", srv.url)
+      const ran = yield* run_cli(["-p", "say hi", "--model", "test-model"], tmp_path)
+      expect(ran.rc).toBe(0)
+      expect(ran.out).toBe("said hi\n")
+      expect(ran.err).toContain(" ├─ $ echo hi")
+      expect(srv.requests[0]!.model).toBe("test-model")
+      const first = (((srv.requests[0]!.input as Array<Dict>)[0]!.content as Array<Dict>)[0]!).text as string
+      expect(first.endsWith("</context>\n\nsay hi\n")).toBe(true)
+    }).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+it.live("test_project_instructions_from_repo_root_down_to_cwd", () =>
+  in_tmp((tmp_path) => {
+    const repo = join(tmp_path, "repo")
+    const sub = join(repo, "pkg", "mod")
+    mkdirSync(sub, { recursive: true })
+    execFileSync("git", ["init", "-q", repo])
+    writeFileSync(join(repo, "AGENTS.md"), "root rules")
+    writeFileSync(join(repo, "pkg", "CLAUDE.md"), "pkg rules")
+    writeFileSync(join(sub, "AGENTS.md"), "mod rules")
+    writeFileSync(join(sub, "CLAUDE.md"), "ignored: AGENTS.md wins in the same directory")
+    return Effect.gen(function*() {
+      const files = yield* session.project_files(sub)
+      expect(files.map((f) => readFileSync(f, "utf8"))).toEqual(["root rules", "pkg rules", "mod rules"])
+      const block = yield* session.context_block(sub)
+      expect(block.startsWith("<context>\n<environment>\ncwd: ")).toBe(true)
+      expect(block).toContain("git repository:")
+      expect(block.indexOf("root rules")).toBeLessThan(block.indexOf("pkg rules"))
+      expect(block.indexOf("pkg rules")).toBeLessThan(block.indexOf("mod rules"))
+      expect(block).not.toContain("ignored")
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  }))
+
+it.live("test_sessions_are_listed_per_directory_most_recent_first", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[say("one")], [say("two")]])
+    return Effect.gen(function*() {
+      yield* session.save_setting("api_base", srv.url)
+      const first = yield* session.create(tmp_path, { interactive: true })
+      const a = yield* started(first)
+      yield* a.submit((yield* session.context_block(tmp_path)) + "first task")
+      yield* Effect.sleep("50 millis")
+      const second = yield* session.create(tmp_path, { interactive: true })
+      const b = yield* started(second)
+      yield* b.submit("second task")
+      yield* session.create(tmp_path, { interactive: true })
+      yield* session.create(join(tmp_path, "elsewhere"), { interactive: true })
+      const found = yield* session.for_cwd(tmp_path)
+      expect(found.map((s) => s.path)).toEqual([second, first])
+      expect(found[1]!.title).toBe("first task")
+    }).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))

@@ -1,12 +1,23 @@
 import { expect, it } from "@effect/vitest"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
-import { agent_layer, clocked, fetch_client, make_session, meta, serve } from "./fakes.ts"
+import * as session from "../src/freehand/session.ts"
+import {
+  agent_layer,
+  cli_layer,
+  clocked,
+  fetch_client,
+  in_tmp,
+  make_session,
+  meta,
+  run_cli,
+  serve
+} from "./fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -147,4 +158,38 @@ it.effect("a streamed reply without a body is retried as a cut stream", () =>
       expect(before).toBe("No answer from 127.0.0.1, still after retrying for")
       expect(after).toBe("the connection was cut before the reply was finished.")
     })
+  ))
+
+it.live("test_headless_errors_go_to_stderr_and_json_still_ends_with_a_result", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const refused = yield* run_cli(["-p", "hi", "--json"], tmp_path).pipe(Effect.provide(cli_layer(tmp_path)))
+      expect(refused.rc).toBe(2)
+      const last = JSON.parse(refused.out.trim().split("\n").at(-1)!)
+      expect([last.type, last.status]).toEqual(["result", "error"])
+      expect(last.summary).toContain("OPENAI_API_KEY")
+      const server = yield* serve(failing(401, { error: { message: "bad key" } }, []))
+      const client = yield* fetch_client
+      const layer = cli_layer(tmp_path, client, { OPENAI_API_KEY: "sk-test" })
+      const ran = yield* Effect.gen(function*() {
+        yield* session.save_setting("api_base", `http://127.0.0.1:${server.port}`)
+        yield* session.save_setting("api_key_env", "OPENAI_API_KEY")
+        return yield* run_cli(["-p", "hi"], tmp_path)
+      }).pipe(Effect.provide(layer))
+      expect(ran.rc).toBe(1)
+      expect(ran.out).toBe("")
+      expect(ran.err).toContain("did not accept the API key (HTTP 401): bad key. Check")
+    }))
+  ))
+
+it.live("test_new_sessions_use_retry_counts_and_preserve_explicit_wait_caps", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const config = (d: string): Dict => JSON.parse(readFileSync(join(d, "config.json"), "utf8"))
+      const cfg = config(yield* session.create(tmp_path, { interactive: true }))
+      expect(cfg.retry_budget_s).toBe(null)
+      expect(session.RETRY_BUDGET_S).toBe(null)
+      yield* session.save_setting("retry_budget_s", 30)
+      expect(config(yield* session.create(tmp_path, { interactive: false })).retry_budget_s).toBe(30)
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
   ))

@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -7,8 +7,9 @@ import type * as HttpClient from "effect/http/HttpClient"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
+import * as session from "../src/freehand/session.ts"
 import { FakeChat } from "./fake_providers.ts"
-import { agent_layer, FakeResponses, make_session, say } from "./fakes.ts"
+import { agent_layer, cli_layer, FakeResponses, in_tmp, make_session, say } from "./fakes.ts"
 
 const OPENAI = "sk-openai-made-up"
 const ANTHROPIC = "sk-ant-made-up"
@@ -120,3 +121,27 @@ it.effect("test_a_rejected_request_that_carried_no_key_says_how_to_name_one", ()
       expect(said).not.toContain("did not accept")
     })
   }))
+
+describe("test_the_providers_own_address_keeps_its_own_key", () => {
+  for (const [name, key_env] of [["openai-responses", "OPENAI_API_KEY"], ["anthropic", "ANTHROPIC_API_KEY"]] as const) {
+    it.live(name, () =>
+      in_tmp((tmp_path) =>
+        Effect.gen(function*() {
+          const prov = providers.get(name)
+          for (const cfg of [{}, { api_base: prov.api_base }, { api_base: prov.api_base + "/" }]) {
+            expect(providers.key_env(cfg, prov)).toBe(key_env)
+          }
+          const gateway = "https://gateway.example/v1"
+          expect(providers.key_env({ api_base: gateway }, prov)).toBe(null)
+          expect(providers.key_env({ api_base: gateway, api_key_env: "GATEWAY_KEY" }, prov)).toBe("GATEWAY_KEY")
+          const own = yield* session.new_config(tmp_path, { interactive: true, overrides: { provider: name } })
+          expect(own.api_key_env).toBe(key_env)
+          const other = yield* session.new_config(tmp_path, {
+            interactive: true,
+            overrides: { provider: name, api_base: gateway }
+          })
+          expect(other.api_key_env).toBe(null)
+        }).pipe(Effect.provide(cli_layer(tmp_path)))
+      ))
+  }
+})

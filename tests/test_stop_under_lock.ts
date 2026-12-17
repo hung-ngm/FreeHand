@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Cause from "effect/Cause"
@@ -9,7 +9,9 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
-import { agent_layer, call, FakeResponses, make_session, say, transcript } from "./fakes.ts"
+import * as session from "../src/freehand/session.ts"
+import * as ui from "../src/freehand/ui.ts"
+import { agent_layer, call, cli_layer, FakeResponses, in_tmp, make_session, say, transcript } from "./fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -97,4 +99,46 @@ it.effect("test_only_one_of_two_windows_gets_to_run_a_turn_at_a_time", () =>
       expect(said_by_the_person(h)).toEqual(["wait"])
       expect(yield* free(h)).toBe(true)
     }).pipe(Effect.provide(agent_layer(h, srv.client)))
+  }))
+
+it.live("test_a_message_run_without_the_interface_is_tidied_once_under_the_lock", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[say("first")], [call("bash", 1, { command: "echo one" })]])
+    const layer = cli_layer(tmp_path, srv.client)
+    const observe = runtime.Agent.prototype.observe
+    const finish = runtime.Agent.prototype.finish
+    const restore = Effect.sync(() => {
+      runtime.Agent.prototype.observe = observe
+      runtime.Agent.prototype.finish = finish
+    })
+    return Effect.gen(function*() {
+      yield* session.save_setting("api_base", srv.url)
+      const d = yield* session.create(tmp_path, { interactive: true })
+      writeFileSync(join(d, "task.md"), "say first")
+      const console = () => {}
+      expect((yield* ui.run_headless(d, { console }))[0]).toBe(0)
+      const stop = yield* Deferred.make<void>()
+      const was_free: Array<boolean> = []
+      runtime.Agent.prototype.observe = function(kind: string, data: Dict) {
+        if (kind === "tool_start") Deferred.doneUnsafe(stop, Exit.void)
+        return observe.call(this, kind, data)
+      }
+      runtime.Agent.prototype.finish = function(status: string, summary: string) {
+        return Effect.andThen(
+          Effect.flatMap(Effect.provide(free(d), layer), (f) => Effect.sync(() => was_free.push(f))),
+          finish.call(this, status, summary)
+        )
+      }
+      const stopped = yield* ui.run_headless(d, { console, message: "run a command" }).pipe(
+        Effect.provideService(ui.Sigint, Deferred.await(stop))
+      )
+      yield* restore
+      expect(stopped).toEqual([130, ""])
+      expect(was_free).toEqual([false])
+      const kinds = journal(d).map((e) => e.kind)
+      expect(kinds.filter((k) => k === "interrupt").length).toBe(1)
+      expect(kinds.at(-1)).toBe("finish")
+      expect(JSON.parse(readFileSync(join(d, ".state", "meta.json"), "utf8")).status).toBe("interrupted")
+      expect(yield* Effect.provide(free(d), layer)).toBe(true)
+    }).pipe(Effect.ensuring(restore), Effect.provide(layer))
   }))

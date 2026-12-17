@@ -1,11 +1,23 @@
-import { expect, it } from "@effect/vitest"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { describe, expect, it } from "@effect/vitest"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
-import { agent_layer, call, FakeResponses, make_session, run_agent, say, transcript } from "./fakes.ts"
+import * as session from "../src/freehand/session.ts"
+import {
+  agent_layer,
+  call,
+  cli_layer,
+  FakeResponses,
+  in_tmp,
+  make_session,
+  run_agent,
+  run_cli,
+  say,
+  transcript
+} from "./fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -50,3 +62,96 @@ it.effect("test_commands_run_with_the_persons_permissions", () =>
       expect(runtime.invalid_arguments("bash", { command: "ls", sandbox_permissions: "anything" })).toBe(null)
     })
   }))
+
+const config_of = (d: string): Dict => JSON.parse(readFileSync(join(d, "config.json"), "utf8"))
+
+const first_text = (srv: FakeResponses) =>
+  String((((srv.requests[0]!.input as Array<Dict>)[0]!.content as Array<Dict>)[0]!).text)
+
+it.live("test_a_new_session_records_whether_its_folder_is_trusted", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      expect(yield* session.trust(tmp_path)).toBe(null)
+      const undecided = yield* session.create(tmp_path, { interactive: true })
+      yield* session.set_trust(tmp_path, true)
+      expect(yield* session.trust(tmp_path)).toBe(true)
+      expect(yield* session.trust(join(tmp_path, "sub"))).toBe(null)
+      const trusted = yield* session.create(tmp_path, { interactive: false })
+      yield* session.set_trust(tmp_path, false)
+      const untrusted = yield* session.create(tmp_path, { interactive: true })
+      const flags = [undecided, trusted, untrusted].map((d) => config_of(d).project_instructions)
+      expect(flags).toEqual([false, true, false])
+      const cfg = config_of(untrusted)
+      expect(["sandbox", "sandbox_network", "approval"].filter((k) => k in cfg)).toEqual([])
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
+const hand_edits: Array<unknown> = [{ KEY: { trusted: true } }, { KEY: ["trusted"] }, ["KEY"], "KEY"]
+
+describe("test_a_trust_entry_edited_by_hand_into_something_else_is_asked_again", () => {
+  for (const edited of hand_edits) {
+    it.live(JSON.stringify(edited), () =>
+      in_tmp((tmp_path) =>
+        Effect.gen(function*() {
+          const key = yield* session.project_key(tmp_path)
+          yield* session.save_setting("projects", JSON.parse(JSON.stringify(edited).replaceAll("KEY", key)))
+          expect(yield* session.trust(tmp_path)).toBe(null)
+          yield* session.create(tmp_path, { interactive: true })
+          yield* session.set_trust(tmp_path, true)
+          expect(yield* session.trust(tmp_path)).toBe(true)
+        }).pipe(Effect.provide(cli_layer(tmp_path)))
+      ))
+  }
+})
+
+it.live("test_an_untrusted_folders_agents_md_is_left_out", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      writeFileSync(join(tmp_path, "AGENTS.md"), "Always answer in French.\n")
+      expect(yield* session.context_block(tmp_path)).toContain("Always answer in French.")
+      expect(yield* session.context_block(tmp_path, { project: false })).not.toContain("Always answer in French.")
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
+it.live("test_print_mode_in_a_folder_without_instructions_says_nothing_about_trust", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[say("hi")]])
+    return Effect.gen(function*() {
+      yield* session.save_setting("api_base", srv.url)
+      const ran = yield* run_cli(["-p", "hi"], tmp_path)
+      expect(ran.rc).toBe(0)
+      expect(ran.err).not.toContain("not trusted")
+    }).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+it.live("test_print_mode_in_an_undecided_folder_writes_and_leaves_its_instructions_out", () =>
+  in_tmp((tmp_path) => {
+    const work = join(tmp_path, "work")
+    mkdirSync(work)
+    writeFileSync(join(work, "AGENTS.md"), "Always answer in French.\n")
+    const srv = new FakeResponses([[call("bash", 1, { command: "echo x > new.txt" })], [say("written")]])
+    return Effect.gen(function*() {
+      yield* session.save_setting("api_base", srv.url)
+      const ran = yield* run_cli(["-p", "write new.txt"], work)
+      expect(ran.rc).toBe(0)
+      expect(existsSync(join(work, "new.txt"))).toBe(true)
+      expect(ran.err).toContain("its AGENTS.md and project skills are left out")
+      const task = first_text(srv)
+      expect(task).not.toContain("Always answer in French.")
+      expect(task).not.toContain("sandbox")
+      expect(JSON.stringify(srv.requests[0]!.tools)).not.toContain("sandbox_permissions")
+    }).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+describe("test_the_sandbox_flags_are_gone", () => {
+  for (const flag of [["--sandbox", "read-only"], ["--network"], ["--yolo"]]) {
+    it.live(flag.join(" "), () =>
+      in_tmp((tmp_path) =>
+        Effect.gen(function*() {
+          const ran = yield* run_cli([...flag, "-p", "hi"], tmp_path)
+          expect(ran.rc).toBe(2)
+          expect(ran.err).toContain("error:")
+        }).pipe(Effect.provide(cli_layer(tmp_path)))
+      ))
+  }
+})

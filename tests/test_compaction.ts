@@ -9,6 +9,7 @@ import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as c from "../src/freehand/runtime/compaction.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
+import { JsonEvents } from "../src/freehand/ui.ts"
 import { FakeAnthropic, FakeChat, text as anthropic_text } from "./fake_providers.ts"
 import { agent_layer, call, FakeResponses, make_session, say, transcript } from "./fakes.ts"
 
@@ -582,3 +583,33 @@ it.effect("test_fallback_summarizes_once_on_overflow_then_retries", () =>
       })
     )
   ))
+
+it.effect("test_headless_events_and_main_request_baseline_follow_compaction", () =>
+  temporary((tmp_path) => {
+    const server = new FakeResponses([[say("checkpoint")], [say("finished")]])
+    return within(
+      tmp_path,
+      server.client,
+      Effect.gen(function*() {
+        const a = yield* agent(tmp_path, server.url)
+        let output = ""
+        const observer = new JsonEvents((text) => {
+          output += text
+        })
+        const starts: Array<Array<Dict>> = []
+        a.observer = (kind, data) => {
+          observer.observe(kind, data)
+          if (kind === "model_call") starts.push(structuredClone(a.items))
+        }
+        expect((yield* a.run_turn(true))[0]).toBe("replied")
+        const events = output.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Dict)
+        const kinds = events.map((e) => e.type)
+        expect(kinds).toContain("compaction_start")
+        expect(kinds.indexOf("compaction_start")).toBeLessThan(kinds.indexOf("compaction"))
+        expect(kinds.indexOf("compaction")).toBeLessThan(kinds.indexOf("model_call"))
+        expect(starts.length).toBe(1)
+        expect(c.text(starts[0]![0]!.content).startsWith(c.PREFIX)).toBe(true)
+        expect(dumps(events.filter((e) => e.type === "text" || e.type === "reasoning"))).not.toContain("checkpoint")
+      })
+    )
+  }))
