@@ -1,0 +1,7 @@
+{"type": "session", "schema": 1, "id": "<session 1>", "path": "<tmp>/home/.freehand/sessions/<session 1>", "version": "<version>", "resumed": false}
+{"type": "model_call", "turn": 1}
+{"type": "tool_start", "name": "bash", "args": {"command": "echo hi"}}
+{"type": "tool_end", "name": "bash", "result": "hi\n[exit 0, <seconds>s]"}
+{"type": "model_call", "turn": 2}
+{"type": "text", "delta": "said hi"}
+{"type": "result", "status": "done", "summary": "said hi", "session": "<tmp>/home/.freehand/sessions/<session 1>", "model": "gpt-6.1-sol", "usage": {"model_calls": 2, "tool_calls": 1, "input_tokens": 2001, "cached_tokens": 1800, "cache_write_tokens": 0, "output_tokens": 100, "cost_usd": 0.001582}}

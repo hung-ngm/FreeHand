@@ -1,0 +1,14 @@
+{
+ "items": [
+  {
+   "type": "message",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "<context>\n<environment>\ncwd: <tmp>/work\nos: <os>\nshell: sh (commands run in bash -lc)\ndate: <date>\n</environment>\n</context>\n\nthink\n"
+    }
+   ]
+  }
+ ]
+}

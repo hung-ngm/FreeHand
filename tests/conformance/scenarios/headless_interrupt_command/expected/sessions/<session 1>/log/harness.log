@@ -1,0 +1,2 @@
+<time> start: model=gpt-6.1-sol effort=high api=http://<server>
+<time> finished: interrupted after 1 turns, $0.00

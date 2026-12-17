@@ -122,6 +122,20 @@ export class FakeAuth {
   }
 
   respond(request: HttpClientRequest.HttpClientRequest, url: URL): Response {
+    if (request.method === "GET") {
+      if (url.pathname === "/.well-known/openid-configuration") {
+        return send_json(200, { revocation_endpoint: this.url + "/oauth/revoke" })
+      }
+      if (url.pathname === "/v1/models") {
+        return send_json(200, {
+          models: [
+            { slug: "gpt-6.1-sol", display_name: "GPT-6.1 Sol", visibility: "list" },
+            { slug: "internal-x", display_name: "X", visibility: "hide" }
+          ]
+        })
+      }
+      return send_json(404, { error: "not found" })
+    }
     const raw = request.body._tag === "Uint8Array" ? request.body.body : new Uint8Array()
     const form = Object.fromEntries(new URLSearchParams(new TextDecoder().decode(raw)))
     if (url.pathname === "/oauth/revoke") {
@@ -238,7 +252,7 @@ export const developer_texts = (items: ReadonlyArray<Dict>): Array<string> =>
 
 export const meta = (h: string): Dict => JSON.parse(readFileSync(join(h, ".state", "meta.json"), "utf8"))
 
-const inherited = (): Record<string, string> => {
+export const inherited = (): Record<string, string> => {
   const out: Record<string, string> = {}
   for (const name of ["PATH", "HOME"]) {
     const value = process.env[name]

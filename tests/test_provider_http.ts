@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -59,37 +59,41 @@ const standalone = (h: string, url_env: Record<string, string> = {}) =>
     return [code, stderr] as const
   })
 
-it.effect("test_provider_http_user_agent_passes_gateway_check", () =>
-  Effect.forEach(["openai-chat", "openai-responses"], (provider) =>
-    Effect.forEach([false, true], (stream) =>
-      Effect.forEach([false, true], (alone) =>
-        temporary((tmp_path) =>
-          Effect.scoped(Effect.gen(function*() {
-            const entry = { content: "ok" }
-            const srv = provider === "openai-chat"
-              ? new FakeChat([stream ? entry : ["json", entry] as const])
-              : new FakeResponses([[say("ok")]])
-            const server = yield* serve(gateway_for(srv))
-            const url = `http://127.0.0.1:${server.port}`
-            const h = make_session(tmp_path, url + "/v1", { provider, stream })
-            if (alone) {
-              const [code, stderr] = yield* standalone(h, { FREEHAND_HOME: join(tmp_path, "home") })
-              expect(code, stderr).toBe(0)
-            } else {
-              const client = yield* fetch_client
-              const ran = runtime.Agent.make(h).pipe(Effect.flatMap((agent) => agent.run()))
-              expect(yield* ran.pipe(Effect.provide(agent_layer(h, client)))).toBe(0)
-            }
-            expect(meta(h).finish_summary).toBe("ok")
-            expect(srv.headers.length).toBe(1)
-            const headers = srv.headers[0]!
-            expect(headers["user-agent"]).toBe(OURS)
-            expect(headers["content-type"]).toBe("application/json")
-            const path = provider === "openai-chat" ? "/chat/completions" : "/responses"
-            expect(srv.paths).toEqual(["/v1" + path])
-          }))
-        )
-      ))))
+describe("test_provider_http_user_agent_passes_gateway_check", () => {
+  for (const provider of ["openai-chat", "openai-responses"]) {
+    for (const stream of [false, true]) {
+      for (const alone of [false, true]) {
+        it.effect(`${provider} stream=${stream} standalone=${alone}`, () =>
+          temporary((tmp_path) =>
+            Effect.scoped(Effect.gen(function*() {
+              const entry = { content: "ok" }
+              const srv = provider === "openai-chat"
+                ? new FakeChat([stream ? entry : ["json", entry] as const])
+                : new FakeResponses([[say("ok")]])
+              const server = yield* serve(gateway_for(srv))
+              const url = `http://127.0.0.1:${server.port}`
+              const h = make_session(tmp_path, url + "/v1", { provider, stream })
+              if (alone) {
+                const [code, stderr] = yield* standalone(h, { FREEHAND_HOME: join(tmp_path, "home") })
+                expect(code, stderr).toBe(0)
+              } else {
+                const client = yield* fetch_client
+                const ran = runtime.Agent.make(h).pipe(Effect.flatMap((agent) => agent.run()))
+                expect(yield* ran.pipe(Effect.provide(agent_layer(h, client)))).toBe(0)
+              }
+              expect(meta(h).finish_summary).toBe("ok")
+              expect(srv.headers.length).toBe(1)
+              const headers = srv.headers[0]!
+              expect(headers["user-agent"]).toBe(OURS)
+              expect(headers["content-type"]).toBe("application/json")
+              const path = provider === "openai-chat" ? "/chat/completions" : "/responses"
+              expect(srv.paths).toEqual(["/v1" + path])
+            }))
+          ))
+      }
+    }
+  }
+})
 
 it.effect("test_post_user_agent_preserves_explicit_headers_and_uses_running_version", () =>
   Effect.forEach([null, "User-Agent", "user-agent", "USER-AGENT", "uSeR-aGeNt"], (header_name) =>

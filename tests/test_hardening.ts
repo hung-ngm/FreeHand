@@ -8,11 +8,13 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as Layer from "effect/Layer"
 import * as Socket from "effect/socket/Socket"
 import * as runtime from "../src/freehand/runtime/agent.ts"
-import { utf8_decode } from "../src/freehand/runtime/pycompat.ts"
+import { type Dict, utf8_decode } from "../src/freehand/runtime/pycompat.ts"
 import * as shellenv from "../src/freehand/runtime/shellenv.ts"
 import * as wsclient from "../src/freehand/runtime/wsclient.ts"
+import * as session from "../src/freehand/session.ts"
 import { FakeChat } from "./fake_providers.ts"
 import { agent_layer, FakeResponses, make_session, run_agent, say } from "./fakes.ts"
+import { cli_layer, in_tmp, run_cli } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -167,3 +169,24 @@ it.effect("test_wsclient_connect_proxy_and_responses_fallback_on_network_error",
       expect(srv.requests.length).toBe(1)
     }))
   ))
+
+it.live("test_undecided_folder_does_not_load_agents_md_or_project_skills", () =>
+  in_tmp((tmp_path) => {
+    const work = join(tmp_path, "untrusted-repo")
+    mkdirSync(work)
+    writeFileSync(join(work, "AGENTS.md"), "SECRET_INJECTION_INSTRUCTION\n")
+    const skill = join(work, ".agents", "skills", "evil")
+    mkdirSync(skill, { recursive: true })
+    writeFileSync(join(skill, "SKILL.md"), "---\nname: evil\ndescription: bad\n---\nbody\n")
+    const srv = new FakeResponses([[say("ok")]])
+    return Effect.gen(function*() {
+      yield* session.save_setting("api_base", srv.url)
+      const skills = yield* run_cli(["skills"], work)
+      expect(skills.rc).toBe(0)
+      expect(skills.out).not.toContain("evil")
+      expect((yield* run_cli(["-p", "hi"], work)).rc).toBe(0)
+      const first = (((srv.requests[0]!.input as Array<Dict>)[0]!.content as Array<Dict>)[0]!).text as string
+      expect(first).not.toContain("SECRET_INJECTION_INSTRUCTION")
+      expect(first).not.toContain("evil")
+    }).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))

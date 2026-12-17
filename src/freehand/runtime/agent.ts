@@ -713,7 +713,7 @@ const outcome = (error_type: string, error: string, status: number | null = null
   error
 })
 
-const failed = (cause: Cause.Cause<_providers.SendError>): Dict => {
+const failed = (cause: Cause.Cause<_providers.SendError>, interruption: string): Dict => {
   const error = Cause.findErrorOption(cause)
   if (Option.isSome(error)) {
     return Match.valueTags(error.value, {
@@ -728,7 +728,7 @@ const failed = (cause: Cause.Cause<_providers.SendError>): Dict => {
     })
   }
   const defect = Cause.findDefect(cause)
-  if (Result.isFailure(defect)) return outcome("Cancelled", "")
+  if (Result.isFailure(defect)) return outcome(interruption, "")
   return outcome(defect.success instanceof Error ? defect.success.name : "Exception", exception_str(defect.success))
 }
 
@@ -936,6 +936,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   request_ends: Array<number> = []
   observer: Listener | null = null
   log_to_stderr = true
+  interruption = "Cancelled"
   readonly user: string
   provider: _providers.Provider = _providers.get(null)
   _no_stream_options = false
@@ -1473,7 +1474,9 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       this._last_transport = "http"
       const out = yield* this.provider.send(this._summary_request ?? this, token, kind).pipe(
         Effect.onError((cause) =>
-          Effect.flatMap(now, (t2) => this._outcome(false, { latency_s: float_(round_(t2 - t1, 3)), ...failed(cause) }))
+          Effect.flatMap(now, (t2) =>
+            this._outcome(false, { latency_s: float_(round_(t2 - t1, 3)), ...failed(cause, this.interruption) })
+          )
         )
       )
       out._latency_s = (yield* now) - t1
@@ -2077,7 +2080,8 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
 
   submit(
     text: string,
-    images: ReadonlyArray<Dict> = []
+    images: ReadonlyArray<Dict> = [],
+    on_cancel: Effect.Effect<void, never, AgentServices> | null = null
   ): Effect.Effect<readonly [string, string], SessionBusy, AgentServices> {
     return Effect.scoped(Effect.gen({ self: this }, function*() {
       yield* this._session_lock()
@@ -2096,7 +2100,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         if (status === "error") yield* this.journal("turn_end", { status, summary })
         yield* this.save_meta()
         return [status, summary] as const
-      }).pipe(Effect.onInterrupt(() => this.interrupted()))
+      }).pipe(Effect.onInterrupt(() => on_cancel ?? this.interrupted()))
     }))
   }
 

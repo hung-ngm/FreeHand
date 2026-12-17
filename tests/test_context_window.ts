@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
@@ -7,10 +7,12 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
+import * as session from "../src/freehand/session.ts"
 import {
   agent_layer,
   call,
   developer_texts,
+  FakeAuth,
   FakeResponses,
   make_session,
   run_agent,
@@ -18,6 +20,7 @@ import {
   send_json,
   transcript
 } from "./fakes.ts"
+import { cli_layer, freehand_home, in_tmp } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -111,3 +114,41 @@ it.effect("test_apple_fm_overflow_is_context_full_and_not_retried", () =>
         expect(posts.length).toBe(1)
       })
     ), { discard: true }))
+
+it("test_every_claude_or_gpt_model_with_a_window_has_a_price", () => {
+  const missing = Object.keys(session.CONTEXT_WINDOWS).filter((m) =>
+    (m.startsWith("claude-") || m.startsWith("gpt-")) && !Object.hasOwn(runtime.PRICING, m)
+  )
+  expect(missing).toEqual([])
+})
+
+it.live("test_every_current_claude_model_through_a_gateway_has_its_window", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const current = ["claude-sonnet-4-6", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-8", "claude-haiku-5-5"]
+      for (const name of current) {
+        expect(yield* session.context_window(`gw-anthropic-${name}`), name).toBe(1000000)
+      }
+      expect(yield* session.context_window("gw-anthropic-claude-haiku-4-5")).toBe(200000)
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
+it.live("test_new_sessions_take_the_window_from_the_cache_then_the_table", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeAuth()
+    const config = (d: string): Dict => JSON.parse(readFileSync(join(d, "config.json"), "utf8"))
+    return Effect.gen(function*() {
+      const d = yield* session.create(tmp_path, { interactive: true, overrides: { model: "gpt-6-astra" } })
+      expect(config(d).context_window).toBe(272000)
+      yield* session.refresh_models("t", fake.url + "/v1")
+      const models = join(freehand_home(tmp_path), "models.json")
+      const cache = JSON.parse(readFileSync(models, "utf8"))
+      expect("gpt-6.1-sol" in cache.models).toBe(true)
+      expect(cache.fetched).toBeGreaterThan(0)
+      cache.models["gpt-6.1-sol"].context_window = 123456
+      writeFileSync(models, JSON.stringify(cache))
+      const d2 = yield* session.create(tmp_path, { interactive: true, overrides: { model: "gpt-6.1-sol" } })
+      expect(config(d2).context_window).toBe(123456)
+      expect(yield* session.context_window("unknown-model")).toBe(null)
+    }).pipe(Effect.provide(cli_layer(tmp_path, fake.client)))
+  }))

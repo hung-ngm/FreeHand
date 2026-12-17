@@ -633,7 +633,7 @@ drive the session, server or command line, but the tests below exercise only the
 
 ### 23: Tracer bullet: headless mode
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** `freehand -p TASK` and `freehand -p TASK --json` work from the full executable: a session is created,
 the task runs, activity goes to standard error, and the summary or JSON events go to standard output.
@@ -653,11 +653,11 @@ the task runs, activity goes to standard error, and the summary or JSON events g
 
 **Verify**
 
-- [ ] Passes conformance (headless): a task; `--json` output compared event by event; continue; resume by
+- [x] Passes conformance (headless): a task; `--json` output compared event by event; continue; resume by
       identifier; task from standard input.
-- [ ] An interrupt signal during a model call and during a command ends the run with the same exit code and
+- [x] An interrupt signal during a model call and during a command ends the run with the same exit code and
       transcript as Python.
-- [ ] The context block in the first request is byte-identical to Python's.
+- [x] The context block in the first request is byte-identical to Python's.
 
 ### 24: Tracer bullet: one turn in the browser interface
 

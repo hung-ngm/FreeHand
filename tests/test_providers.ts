@@ -16,6 +16,7 @@ import * as Stream from "effect/Stream"
 import { Agent, SwitchRefused } from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps, isDict } from "../src/freehand/runtime/pycompat.ts"
+import * as session from "../src/freehand/session.ts"
 import {
   anthropic_params,
   type AnthropicEntry,
@@ -41,6 +42,7 @@ import {
   serve,
   transcript
 } from "./fakes.ts"
+import { cli_layer, in_tmp } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -1227,4 +1229,53 @@ it.effect("test_cancel_cuts_websocket_during_handshake", () =>
         yield* Deferred.await(cut)
       }).pipe(Effect.provide(agent_layer(d, new FakeChat([]).client, { OPENAI_API_KEY: "test-key" })))
     }))
+  ))
+
+const created_config = (tmp_path: string, overrides: Dict | null = null) =>
+  Effect.map(
+    session.create(tmp_path, { interactive: true, overrides }),
+    (d): Dict => JSON.parse(readFileSync(join(d, "config.json"), "utf8"))
+  )
+
+it.live("test_sessions_take_defaults_from_their_provider", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      yield* session.save_setting("model", "gpt-6.1-sol")
+      yield* session.save_setting("reasoning_effort", "medium")
+      const cfg = yield* created_config(tmp_path, { provider: "anthropic" })
+      expect([cfg.provider, cfg.model]).toEqual(["anthropic", "claude-opus-5-5"])
+      expect([cfg.api_base, cfg.api_key_env]).toEqual(["https://api.anthropic.com", "ANTHROPIC_API_KEY"])
+      expect([cfg.context_window, cfg.reasoning_effort]).toEqual([1000000, "medium"])
+      const plain = yield* created_config(tmp_path)
+      expect([plain.provider, plain.model]).toEqual(["openai-responses", "gpt-6.1-sol"])
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
+it.live("test_the_gateway_setting_picks_the_api_from_the_model_name", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const gateway = { api_base: "http://127.0.0.1:4000/v1", api_key_env: "GW_KEY" }
+      yield* session.save_setting("gateway", gateway)
+      yield* session.save_setting("model", "gw-gpt-6-astra")
+      const gpt = yield* created_config(tmp_path)
+      expect([gpt.provider, gpt.api_base, gpt.api_key_env, gpt.auth]).toEqual([
+        "openai-responses",
+        "http://127.0.0.1:4000/v1",
+        "GW_KEY",
+        "api_key"
+      ])
+      const claude = yield* created_config(tmp_path, { model: "my-gateway-claude-opus-5-5" })
+      expect([claude.provider, claude.api_base, claude.model]).toEqual([
+        "anthropic",
+        "http://127.0.0.1:4000",
+        "my-gateway-claude-opus-5-5"
+      ])
+      expect(claude.context_window).toBe(1000000)
+      const gemini = yield* created_config(tmp_path, { model: "gw-gemini-4-carbon" })
+      expect([gemini.provider, gemini.api_base]).toEqual(["openai-chat", "http://127.0.0.1:4000/v1"])
+      yield* session.save_setting("gateway", { ...gateway, accounts: { "gw-": "team-a" } })
+      const pinned = yield* created_config(tmp_path)
+      expect(pinned.model).toBe("gw-gpt-6-astra")
+      expect(pinned.accounts).toEqual({ "gw-": "team-a" })
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
   ))

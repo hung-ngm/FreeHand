@@ -1,0 +1,6 @@
+{"ts": <time>, "turn": 1, "kind": "model_call", "request": 1, "model": "fake", "request_model": "gpt-6.1-sol", "status": "completed", "input_tokens": 1000, "cached_tokens": 900, "cache_write_tokens": 0, "output_tokens": 50, "reasoning_tokens": 20, "cost_usd": 0.00079, "latency_s": <duration>, "incomplete": null}
+{"ts": <time>, "turn": 1, "kind": "assistant", "text": "first done"}
+{"ts": <time>, "turn": 1, "kind": "finish", "status": "done", "summary": "first done"}
+{"ts": <time>, "turn": 1, "kind": "user", "text": "second", "images": 0}
+{"ts": <time>, "turn": 2, "kind": "model_call", "request": 2, "model": "fake", "request_model": "gpt-6.1-sol", "status": "completed", "input_tokens": 1001, "cached_tokens": 900, "cache_write_tokens": 0, "output_tokens": 50, "reasoning_tokens": 20, "cost_usd": 0.000792, "latency_s": <duration>, "incomplete": null}
+{"ts": <time>, "turn": 2, "kind": "assistant", "text": "second done"}

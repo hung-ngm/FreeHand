@@ -1,0 +1,2 @@
+{"ts": <time>, "turn": 1, "kind": "interrupt"}
+{"ts": <time>, "turn": 1, "kind": "finish", "status": "interrupted", "summary": "interrupted by the user"}

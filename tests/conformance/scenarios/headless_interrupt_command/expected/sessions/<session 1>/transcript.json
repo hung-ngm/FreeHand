@@ -1,0 +1,32 @@
+{
+ "items": [
+  {
+   "type": "message",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "<context>\n<environment>\ncwd: <tmp>/work\nos: <os>\nshell: sh (commands run in bash -lc)\ndate: <date>\n</environment>\n</context>\n\nsleep\n"
+    }
+   ]
+  },
+  {
+   "type": "reasoning",
+   "id": "rs0",
+   "summary": [],
+   "encrypted_content": "enc0"
+  },
+  {
+   "type": "function_call",
+   "id": "fc_bash_1",
+   "call_id": "call_bash_1",
+   "name": "bash",
+   "arguments": "{\"command\": \"kill -INT $PPID; sleep 5\"}"
+  },
+  {
+   "type": "function_call_output",
+   "call_id": "call_bash_1",
+   "output": "[interrupted by the user before this finished]"
+  }
+ ]
+}

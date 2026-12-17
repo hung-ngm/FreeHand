@@ -1,0 +1,21 @@
+{
+ "provider": "responses",
+ "settings": {
+  "api_base": "{api_base}",
+  "api_key_env": "OPENAI_API_KEY"
+ },
+ "env": {
+  "OPENAI_API_KEY": "sk-conformance"
+ },
+ "script": [
+  "interrupt"
+ ],
+ "invocations": [
+  {
+   "argv": [
+    "-p",
+    "think"
+   ]
+  }
+ ]
+}

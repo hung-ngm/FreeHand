@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -182,53 +182,52 @@ it("test_openrouter_cache_marking_follows_normalization_without_changing_items",
   expect(items).toEqual(original)
 })
 
-it.effect("test_strict_gateway_accepts_images_and_continue_after_restart", () =>
-  Effect.forEach(
-    [...FORMS, ["unusable", { type: "image_url" }] as const].flatMap(([, block]) =>
-      [false, true].map((edited) => [block, edited] as const)
-    ),
-    ([block, edited]) =>
-      temporary((tmp_path) => {
-        const additions = messages(copy(block))
-        const strict = (request: Dict) => {
-          for (const p of parts(request.messages as Array<Dict>)) {
-            const unknown = p.type !== "text" && p.type !== "image_url"
-            if (unknown || (p.type === "image_url" && dumps(p.image_url) !== dumps({ url: URL }))) {
-              return ["error", 422, { error: { message: MISSING_URL } }] as const
+describe("test_strict_gateway_accepts_images_and_continue_after_restart", () => {
+  for (const [form, block] of [...FORMS, ["unusable", { type: "image_url" }] as const]) {
+    for (const edited of [false, true]) {
+      it.effect(`${form} ${edited ? "edited" : "resumed"}`, () =>
+        temporary((tmp_path) => {
+          const additions = messages(copy(block))
+          const strict = (request: Dict) => {
+            for (const p of parts(request.messages as Array<Dict>)) {
+              const unknown = p.type !== "text" && p.type !== "image_url"
+              if (unknown || (p.type === "image_url" && dumps(p.image_url) !== dumps({ url: URL }))) {
+                return ["error", 422, { error: { message: MISSING_URL } }] as const
+              }
             }
+            return { content: "accepted" }
           }
-          return { content: "accepted" }
-        }
-        const edit = { tool_calls: [["bash", { command: edit_command(additions) }]] as const }
-        const srv = new FakeChat([...(edited ? [edit] : []), ...Array.from({ length: 5 }, () => strict)])
-        const h = chat_session(tmp_path, srv, { model: "deepseek-v4-pro", max_turns: 5 })
-        return Effect.gen(function*() {
-          let agent = yield* Agent.make(h)
-          yield* agent.start()
-          if (!edited) {
-            agent.items.push(...copy(additions))
-            yield* agent.save_transcript()
-            yield* agent.save_meta()
+          const edit = { tool_calls: [["bash", { command: edit_command(additions) }]] as const }
+          const srv = new FakeChat([...(edited ? [edit] : []), ...Array.from({ length: 5 }, () => strict)])
+          const h = chat_session(tmp_path, srv, { model: "deepseek-v4-pro", max_turns: 5 })
+          return Effect.gen(function*() {
+            let agent = yield* Agent.make(h)
+            yield* agent.start()
+            if (!edited) {
+              agent.items.push(...copy(additions))
+              yield* agent.save_transcript()
+              yield* agent.save_meta()
+              agent = yield* Agent.make(h)
+            }
+            expect(yield* agent.run()).toBe(0)
+            expect(yield* agent.submit("continue")).toEqual(["replied", "accepted"])
             agent = yield* Agent.make(h)
-          }
-          expect(yield* agent.run()).toBe(0)
-          expect(yield* agent.submit("continue")).toEqual(["replied", "accepted"])
-          agent = yield* Agent.make(h)
-          yield* agent.start()
-          expect(yield* agent.submit("continue after restart")).toEqual(["replied", "accepted"])
-          expect(srv.requests.length).toBe(edited ? 4 : 3)
-          expect(meta(h).status).toBe("idle")
-          expect(parts(transcript(h))).toContainEqual(block)
-          expect(journal(h).filter((e) => e.kind === "image_strip" || e.kind === "transcript_revert")).toEqual([])
-          for (const request of srv.requests.slice(edited ? 1 : 0)) {
-            const sent = parts(request.messages as Array<Dict>)
-            expect(sent).toContainEqual({ type: "text", text: "Keep the investigation." })
-            expect(sent).toContainEqual(block.image_url || block.source ? NATIVE : { type: "text", text: UNAVAILABLE })
-          }
-        }).pipe(Effect.provide(agent_layer(h, srv.client)))
-      }),
-    { discard: true }
-  ))
+            yield* agent.start()
+            expect(yield* agent.submit("continue after restart")).toEqual(["replied", "accepted"])
+            expect(srv.requests.length).toBe(edited ? 4 : 3)
+            expect(meta(h).status).toBe("idle")
+            expect(parts(transcript(h))).toContainEqual(block)
+            expect(journal(h).filter((e) => e.kind === "image_strip" || e.kind === "transcript_revert")).toEqual([])
+            for (const request of srv.requests.slice(edited ? 1 : 0)) {
+              const sent = parts(request.messages as Array<Dict>)
+              expect(sent).toContainEqual({ type: "text", text: "Keep the investigation." })
+              expect(sent).toContainEqual(block.image_url || block.source ? NATIVE : { type: "text", text: UNAVAILABLE })
+            }
+          }).pipe(Effect.provide(agent_layer(h, srv.client)))
+        }))
+    }
+  }
+})
 
 it.effect("test_rejected_image_data_is_removed_even_when_transcript_uses_another_shape", () =>
   Effect.forEach(FORMS, ([, block]) =>

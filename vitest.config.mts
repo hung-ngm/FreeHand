@@ -1,3 +1,9 @@
 import { defineConfig } from "vitest/config"
 
-export default defineConfig({ test: { include: ["tests/**/test_*.ts"] } })
+export default defineConfig({
+  plugins: [{
+    name: "text-imports",
+    transform: (code, id) => id.endsWith(".md") ? `export default ${JSON.stringify(code)}` : undefined
+  }],
+  test: { include: ["tests/**/test_*.ts"] }
+})

@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -65,34 +65,39 @@ it.effect("test_empty_reply_after_a_tool_retries_the_same_context_and_keeps_usag
       }).pipe(Effect.provide(layer))
     }), { discard: true }))
 
-it.effect("test_three_empty_replies_fail_instead_of_reporting_success", () =>
-  Effect.forEach(UPSTREAMS.flatMap(([, empty]) => [[empty, false], [empty, true]] as const), ([empty, interactive]) =>
-    temporary((tmp_path) => {
-      const srv = new FakeChat([TOOL, empty, empty, empty, FINAL])
-      const [h, layer] = agent_for(tmp_path, srv, CONFIG)
-      return Effect.gen(function*() {
-        const agent = yield* runtime.Agent.make(h)
-        if (interactive) {
-          yield* agent.start()
-          const [exit] = yield* clocked(agent.submit("check this"))
-          const [status, summary] = ran(exit)
-          expect(status).toBe("error")
-          expect(summary).toContain("no final answer")
-        } else {
-          const [exit] = yield* clocked(agent.run())
-          expect(ran(exit)).toBe(1)
-        }
-        expect(srv.requests.length).toBe(4)
-        expect(context(srv.requests[1]!)).toEqual(context(srv.requests[2]!))
-        expect(context(srv.requests[2]!)).toEqual(context(srv.requests[3]!))
-        const saved = meta(h)
-        expect(saved.status).toBe("error")
-        expect(saved.finish_summary).toContain("3 consecutive responses")
-        expect(saved.bash_calls).toBe(1)
-        expect(saved.model_calls).toBe(4)
-        expect(JSON.stringify(transcript(h))).not.toContain("Finished.")
-      }).pipe(Effect.provide(layer))
-    }), { discard: true }))
+describe("test_three_empty_replies_fail_instead_of_reporting_success", () => {
+  for (const [upstream, empty] of UPSTREAMS) {
+    for (const interactive of [false, true]) {
+      it.effect(`${upstream} interactive=${interactive}`, () =>
+        temporary((tmp_path) => {
+          const srv = new FakeChat([TOOL, empty, empty, empty, FINAL])
+          const [h, layer] = agent_for(tmp_path, srv, CONFIG)
+          return Effect.gen(function*() {
+            const agent = yield* runtime.Agent.make(h)
+            if (interactive) {
+              yield* agent.start()
+              const [exit] = yield* clocked(agent.submit("check this"))
+              const [status, summary] = ran(exit)
+              expect(status).toBe("error")
+              expect(summary).toContain("no final answer")
+            } else {
+              const [exit] = yield* clocked(agent.run())
+              expect(ran(exit)).toBe(1)
+            }
+            expect(srv.requests.length).toBe(4)
+            expect(context(srv.requests[1]!)).toEqual(context(srv.requests[2]!))
+            expect(context(srv.requests[2]!)).toEqual(context(srv.requests[3]!))
+            const saved = meta(h)
+            expect(saved.status).toBe("error")
+            expect(saved.finish_summary).toContain("3 consecutive responses")
+            expect(saved.bash_calls).toBe(1)
+            expect(saved.model_calls).toBe(4)
+            expect(JSON.stringify(transcript(h))).not.toContain("Finished.")
+          }).pipe(Effect.provide(layer))
+      }))
+    }
+  }
+})
 
 it.effect("test_another_tool_resets_the_empty_reply_count", () =>
   temporary((tmp_path) => {

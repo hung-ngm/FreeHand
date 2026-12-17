@@ -8,7 +8,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import NamedTuple
@@ -22,6 +25,7 @@ SCENARIOS = Path(__file__).resolve().parent / "scenarios"
 RUNTIME = ROOT / "src" / "freehand" / "runtime"
 PROMPT = ROOT / "src" / "freehand" / "prompt.md"
 BINARY = ROOT / "build" / "freehand-runtime"
+EXECUTABLE = ROOT / "build" / "freehand"
 USER = "conformance"
 FAKES = {"anthropic": FakeAnthropic, "chat": FakeChat, "responses": FakeResponses}
 CLIENT_HEADERS = frozenset({"accept-encoding", "user-agent", "x-stainless-arch", "x-stainless-async",
@@ -53,6 +57,10 @@ ARCHIVE_ID = re.compile(r"(compaction-\d{4}-)[0-9a-f]{8}(?=\.json)")
 COMPACTION_ESTIMATES = re.compile(r'("kind": "compaction", "tokens_before": )\d+(, "estimated_tokens_after": )\d+')
 BLOB_HASH = re.compile(r"[0-9a-f]{64}")
 SENT = re.compile(r'"sha":"[0-9a-f]{64}","bytes":\d+')
+SESSION_DIR = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
+CREATED = re.compile(r'("created":\s*")[^"]*"')
+CONTEXT_OS = re.compile(r'(os: )[^"\n\\]+')
+CONTEXT_DATE = re.compile(r"(date: )\d{4}-\d\d-\d\d")
 
 
 class Binary(NamedTuple):
@@ -74,6 +82,91 @@ class Binary(NamedTuple):
 
 def names() -> list[str]:
     return sorted(path.parent.name for path in SCENARIOS.glob("*/scenario.json"))
+
+
+def headless(name: str) -> bool:
+    return "invocations" in json.loads((SCENARIOS / name / "scenario.json").read_text(encoding="utf-8"))
+
+
+class Child:
+    def __init__(self) -> None:
+        self.process: subprocess.Popen | None = None
+        self.released = threading.Event()
+
+    def interrupt(self, body: dict) -> list[dict]:
+        if self.process is not None:
+            self.process.send_signal(signal.SIGINT)
+        self.released.wait(10)
+        return []
+
+
+def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE) -> dict[str, str]:
+    spec = json.loads((SCENARIOS / name / "scenario.json").read_text(encoding="utf-8"))
+    child = Child()
+    server = FAKES[spec["provider"]]([child.interrupt if entry == "interrupt" else
+                                      tuple(entry) if isinstance(entry, list) else entry for entry in spec["script"]])
+    home, work = tmp / "home", tmp / "work"
+    freehand = home / ".freehand"
+    freehand.mkdir(parents=True)
+    work.mkdir()
+    settings = json.dumps(spec.get("settings", {})).replace("{api_base}", server.url)
+    (freehand / "config.json").write_text(settings + "\n", encoding="utf-8")
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "FREEHAND_HOME": str(freehand), "LOGNAME": USER,
+           "USER": USER, "TZ": "UTC", **spec.get("env", {})}
+    command = [sys.executable, "-m", "freehand"] if impl == "python" else [str(executable)]
+    observed: dict[str, str] = {}
+    try:
+        for n, invocation in enumerate(spec["invocations"], 1):
+            sessions = sorted(path.name for path in (freehand / "sessions").glob("*")) if (
+                freehand / "sessions").is_dir() else []
+            argv = [arg.replace("{session}", sessions[-1] if sessions else "") for arg in invocation["argv"]]
+            child.released.clear()
+            child.process = subprocess.Popen(command + argv, cwd=work, env=env, stdin=subprocess.PIPE,
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            out, err = child.process.communicate(invocation.get("stdin", "").encode("utf-8"), timeout=120)
+            child.released.set()
+            observed[f"runs/{n}/exit_code"] = f"{child.process.returncode}\n"
+            observed[f"runs/{n}/stdout"] = out.decode("utf-8", "backslashreplace")
+            observed[f"runs/{n}/stderr"] = err.decode("utf-8", "backslashreplace")
+    finally:
+        child.released.set()
+        server.close()
+    literals = {str(tmp): "<tmp>", str(tmp.resolve()): "<tmp>", server.url.split("//", 1)[1]: "<server>"}
+    ids: dict[str, str] = {}
+    for path in sorted((freehand / "sessions").glob("*")) if (freehand / "sessions").is_dir() else []:
+        ids[path.name] = f"<session {len(ids) + 1}>"
+        meta = path / ".state" / "meta.json"
+        found = SESSION_ID.search(meta.read_text(encoding="utf-8")) if meta.exists() else None
+        if found:
+            literals[found[1]] = literals[str(uuid.UUID(found[1]))] = f"<session_id {len(ids)}>"
+        transcript = path / "transcript.json"
+        if transcript.exists():
+            literals[hashlib.sha256(transcript.read_bytes()).hexdigest()] = "<sha256 of transcript.json>"
+    literals.update(ids)
+    files = {path.relative_to(freehand).as_posix() + ("/" if path.is_dir() else ""): path
+             for path in freehand.rglob("*") if path.name != "config.lock"}
+    observed["files"] = "".join(f"{SESSION_DIR.sub(lambda m: ids.get(m[0], m[0]), entry)}\n"
+                                for entry in sorted(files))
+    for n, (path, headers, raw) in enumerate(zip(server.paths, server.headers, server.raw_bodies), 1):
+        observed[f"requests/{n:03d}"] = request(path, headers, raw, frozenset())
+    for entry, path in files.items():
+        if path.is_file() and entry.startswith(("sessions/", "trace/")):
+            entry = SESSION_DIR.sub(lambda m: ids.get(m[0], m[0]), entry)
+            if entry.startswith("trace/"):
+                continue
+            observed[entry] = path.read_bytes().decode("utf-8", "backslashreplace")
+    for directory in sorted((freehand / "trace").glob("*")) if (freehand / "trace").is_dir() else []:
+        for entry, text in traced(directory).items():
+            observed[f"trace/{ids.get(directory.name, directory.name)}/{entry[6:]}"] = text
+    out = {}
+    for entry, text in observed.items():
+        text = normalise(entry, text, literals)
+        text = CREATED.sub(r'\1<created>"', SESSION_DIR.sub(lambda m: ids.get(m[0], m[0]), text))
+        text = CONTEXT_DATE.sub(r"\1<date>", CONTEXT_OS.sub(r"\1<os>", text))
+        if entry.startswith("runs/") or entry.endswith(".state/meta.json"):
+            text = META_VERSION.sub(r'\1<version>"', text)
+        out[ARCHIVE_ID.sub(r"\1xxxxxxxx", entry)] = text
+    return out
 
 
 def run(name: str, impl: str, tmp: Path, binary: Binary = Binary()) -> dict[str, str]:

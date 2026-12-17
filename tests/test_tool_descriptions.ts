@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -50,38 +50,41 @@ const fake = (provider: string, args: Dict): Fake => {
   return new FakeAnthropic([[tool_use("bash", 1, args)], [text("Done")], [tool_use("bash", 1, args)], [text("Done")]])
 }
 
-it.effect("test_descriptions_survive_all_providers_and_progress_toggle_without_extra_requests", () =>
-  Effect.forEach(["openai-responses", "openai-chat", "anthropic"], (provider) =>
-    Effect.forEach([false, true], (enabled) =>
-      temporary((tmp_path) => {
-        const args = { command: "printf actual-output", description: "检查回归测试" }
-        const srv = fake(provider, args)
-        const h = make_session(tmp_path, srv.url, { provider, status_line: false, progress_updates: enabled })
-        return Effect.gen(function*() {
-          const a = yield* runtime.Agent.make(h)
-          a.log_to_stderr = false
-          yield* a.start()
-          a.credentials = () => Effect.succeed(["test-key", "api_key"] as const)
-          const seen: Array<readonly [string, Dict]> = []
-          a.observer = (kind, data) => {
-            seen.push([kind, data])
-          }
-          expect(yield* a.submit("check")).toEqual(["replied", "Done"])
-          expect(srv.requests.length).toBe(2)
-          a.cfg.progress_updates = !enabled
-          yield* a.load_prompt()
-          expect(a.tools).toEqual(tool_specs(a.user))
-          expect(yield* a.submit("check again")).toEqual(["replied", "Done"])
-          expect(srv.requests.length).toBe(4)
-          for (const request of srv.requests) {
-            const first = (request.tools as Array<Dict>)[0]!
-            const tool = (first.function ?? first) as Dict
-            const schema = (tool.parameters ?? tool.input_schema) as Dict
-            expect(schema.required).toEqual(["command", "description"])
-            expect(((schema.properties as Dict).description as Dict).type).toBe("string")
-          }
-          expect(seen.find(([k]) => k === "tool_start")![1].args).toEqual(args)
-          expect(seen.find(([k]) => k === "tool_end")![1].result).toContain("actual-output")
-        }).pipe(Effect.provide(agent_layer(h, srv.client)))
-      })
-    )))
+describe("test_descriptions_survive_all_providers_and_progress_toggle_without_extra_requests", () => {
+  for (const provider of ["openai-responses", "openai-chat", "anthropic"]) {
+    for (const enabled of [false, true]) {
+      it.effect(`${provider} enabled=${enabled}`, () =>
+        temporary((tmp_path) => {
+          const args = { command: "printf actual-output", description: "检查回归测试" }
+          const srv = fake(provider, args)
+          const h = make_session(tmp_path, srv.url, { provider, status_line: false, progress_updates: enabled })
+          return Effect.gen(function*() {
+            const a = yield* runtime.Agent.make(h)
+            a.log_to_stderr = false
+            yield* a.start()
+            a.credentials = () => Effect.succeed(["test-key", "api_key"] as const)
+            const seen: Array<readonly [string, Dict]> = []
+            a.observer = (kind, data) => {
+              seen.push([kind, data])
+            }
+            expect(yield* a.submit("check")).toEqual(["replied", "Done"])
+            expect(srv.requests.length).toBe(2)
+            a.cfg.progress_updates = !enabled
+            yield* a.load_prompt()
+            expect(a.tools).toEqual(tool_specs(a.user))
+            expect(yield* a.submit("check again")).toEqual(["replied", "Done"])
+            expect(srv.requests.length).toBe(4)
+            for (const request of srv.requests) {
+              const first = (request.tools as Array<Dict>)[0]!
+              const tool = (first.function ?? first) as Dict
+              const schema = (tool.parameters ?? tool.input_schema) as Dict
+              expect(schema.required).toEqual(["command", "description"])
+              expect(((schema.properties as Dict).description as Dict).type).toBe("string")
+            }
+            expect(seen.find(([k]) => k === "tool_start")![1].args).toEqual(args)
+            expect(seen.find(([k]) => k === "tool_end")![1].result).toContain("actual-output")
+          }).pipe(Effect.provide(agent_layer(h, srv.client)))
+        }))
+    }
+  }
+})
