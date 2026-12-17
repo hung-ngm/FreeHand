@@ -519,9 +519,11 @@ export const inventory = (
     return [size, count, cut] as const
   })
 
-const config_problem: Effect.Effect<string | null, never, FileSystem.FileSystem> = Effect.map(
-  Effect.option(Effect.flip(session.read_settings)),
-  (found) => Option.isSome(found) ? found.value.message : null
+const config_problem: Effect.Effect<string | null, never, FileSystem.FileSystem> = Effect.suspend(() =>
+  Effect.map(
+    Effect.option(Effect.flip(session.read_settings)),
+    (found) => Option.isSome(found) ? found.value.message : null
+  )
 )
 
 export interface WorkbenchHub {
