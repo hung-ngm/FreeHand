@@ -984,7 +984,7 @@ Split into 32d and 32d2 because themes and the full screen do not fit one contex
 the terminal's background, syntax colours and the slam; 32d2 has the full screen's scrolling, search, selection,
 copy, `/mouse`, Ctrl-O and resizing while scrolled back.
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** dark and light palettes, the terminal's background asked for at every start and followed while
 `/theme` is auto (`/theme auto` asks again), syntax colours in code blocks, and the context-edit slam on its stage
@@ -1005,10 +1005,10 @@ between the activity line and the input.
 
 **Verify**
 
-- [ ] Translated tests of this part pass, and no ticket-32d exemption is left.
-- [ ] A pseudo-terminal check of the terminal's background (a light terminal at start, then `/theme auto` after it
+- [x] Translated tests of this part pass, and no ticket-32d exemption is left.
+- [x] A pseudo-terminal check of the terminal's background (a light terminal at start, then `/theme auto` after it
   turns dark, and a mode-2031 report) passes against `build/freehand` and against Python.
-- [ ] The existing pseudo-terminal checks still pass against `build/freehand`.
+- [x] The existing pseudo-terminal checks still pass against `build/freehand`.
 
 ### 32d2: Terminal interface: the full screen
 

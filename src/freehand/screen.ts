@@ -7,6 +7,7 @@ import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { Renderer, Subscription, UiSchema } from "effect/ui"
+import * as meter from "./meter.ts"
 import type { Dict } from "./runtime/pycompat.ts"
 import * as style from "./style.ts"
 import * as tui from "./tui.ts"
@@ -126,10 +127,12 @@ class Screen {
       )
     }
     const working = app.busy || app.running
-    const activity = app.running ? app.shell_lines() : app.busy ? app.activity() : []
-    const input = area.input_lines(width)
     const below = area.menu_visible() ? area.menu_lines(width) : area.help ? area.help_lines(width) : [area.footer()]
-    const fixed = 1 + (working ? activity.length + 1 : 0) + 1 + input.length + 1 + below.length
+    const stage = area.stage()
+    const activity = stage.length ? stage : app.running ? app.shell_lines() : app.busy ? app.activity() : []
+    const gap = !stage.length && working
+    const input = area.input_lines(width)
+    const fixed = 1 + activity.length + (gap ? 1 : 0) + 1 + input.length + 1 + below.length
     const rows = Math.max(model.height - fixed, 0)
     const shown = rows ? this.log.tail(rows) : []
     const rule: tui.Line = [[area.shell_mode() ? "rule.shell" : "rule", "─".repeat(width)]]
@@ -138,7 +141,8 @@ class Screen {
         shown.map((line, i) => this.row(h, `l${i}`, line))
       ),
       this.row(h, "busy", working ? [["rule", " ┆"]] : []),
-      ...(working ? [...activity.map((line, i) => this.row(h, `a${i}`, line)), this.row(h, "gap", [])] : []),
+      ...activity.map((line, i) => this.row(h, `a${i}`, line)),
+      ...(gap ? [this.row(h, "gap", [])] : []),
       this.row(h, "rule1", rule),
       ...input.map((line, i) => this.row(h, `i${i}`, line)),
       this.row(h, "rule2", rule),
@@ -171,7 +175,7 @@ const component = (screen: Screen, inbox: Queue.Queue<Msg>) =>
     view: (h, model) => screen.view(h, model) as never
   })
 
-const open_renderer = Effect.gen(function*() {
+const open_renderer = (reports: (sequence: string) => boolean = () => false) => Effect.gen(function*() {
   const done = yield* Deferred.make<void>()
   const renderer = yield* Effect.acquireRelease(
     Effect.promise(() =>
@@ -179,6 +183,7 @@ const open_renderer = Effect.gen(function*() {
         exitOnCtrlC: false,
         useMouse: false,
         targetFps: 30,
+        prependInputHandlers: [reports],
         onDestroy: () => Deferred.doneUnsafe(done, Exit.void)
       })
     ),
@@ -231,7 +236,7 @@ export const alone = <A>(
     const answer = yield* Deferred.make<A>()
     const question = make((value) => Deferred.doneUnsafe(answer, Exit.succeed(value)))
     const inbox = yield* Queue.unbounded<Msg>()
-    const [renderer, done] = yield* open_renderer
+    const [renderer, done] = yield* open_renderer()
     yield* Renderer.mount(alone_component(question, palette, inbox), {}, renderer.root).pipe(
       Effect.provide(OpenTuiHost.layerFromRenderer(renderer))
     )
@@ -268,19 +273,24 @@ export const run = (
 ): Effect.Effect<number, never, ui.InteractiveServices> =>
   Effect.scoped(Effect.gen(function*() {
     const log = new tui.ScreenLog(process.stdout.columns || 80, process.stdout.rows || 24)
-    const app = yield* ui.Interactive.make(session_dir, cwd, { ...options, console: log, log })
+    const write = (text: string) => {
+      process.stdout.write(text)
+    }
+    const app = yield* ui.Interactive.make(session_dir, cwd, { ...options, console: log, log, write })
     Object.assign(app.agent.cfg, options.applied ?? {})
     const inbox = yield* Queue.unbounded<Msg>()
     const screen = new Screen(app, log)
     log.on_change = () => screen.refresh()
-    const [renderer, done] = yield* open_renderer
+    const theme = app.terminal_theme
+    const [renderer, done] = yield* open_renderer((sequence) => theme.report(sequence))
+    if (theme.auto) yield* Deferred.await(theme.answered).pipe(Effect.timeoutOption(200))
     yield* Renderer.mount(component(screen, inbox), {}, renderer.root).pipe(
       Effect.provide(OpenTuiHost.layerFromRenderer(renderer))
     )
     yield* Effect.forkChild(Effect.forever(Effect.gen(function*() {
-      yield* Effect.sleep("80 millis")
+      yield* Effect.sleep(screen.area.slam ? 1000 / meter.REFRESH : 80)
       const flashing = Date.now() / 1000 < screen.area.flash_until + 0.1
-      if (screen.dirty || app.busy || app.running || screen.area.question || flashing) {
+      if (screen.dirty || app.busy || app.running || screen.area.question || screen.area.slam || flashing) {
         screen.dirty = false
         Queue.offerUnsafe(inbox, Msg.Tick())
       }

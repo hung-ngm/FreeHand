@@ -65,6 +65,7 @@ import {
 import * as session from "./session.ts"
 import { SnapshotConflict, type SnapshotError, Snapshots } from "./snapshots.ts"
 import * as style from "./style.ts"
+import { TerminalTheme } from "./terminal_theme.ts"
 import * as tui from "./tui.ts"
 import * as usercommands from "./usercommands.ts"
 
@@ -1676,6 +1677,7 @@ export interface InteractiveOptions {
   readonly overrides?: Dict
   readonly key_names?: ReadonlyArray<string>
   readonly sign_in?: SignIn | null
+  readonly write?: ((text: string) => void) | null
 }
 
 export type InteractiveServices = AgentServices
@@ -1725,6 +1727,9 @@ export class Interactive {
   setup_due = false
   first: string | null = null
   context_estimate: readonly [number, unknown] | null = null
+  held: Array<readonly [string, Dict]> | null = null
+  stage_closed: Deferred.Deferred<void> | null = null
+  terminal_theme!: TerminalTheme
   hidden_steps = 0
   last_snap: Deferred.Deferred<void> | null = null
   _said = ""
@@ -1759,6 +1764,8 @@ export class Interactive {
       const workers = yield* FiberSet.make()
       const app = new Interactive(cwd, options, renderer, workers)
       app.theme_setting = py_str(py_or(field(settings, "theme"), "auto"))
+      app.terminal_theme = new TerminalTheme(options.write ?? null, (name) => app.terminal_appearance(name))
+      app.terminal_theme.set_auto(!Object.hasOwn(style.PALETTES, app.theme_setting))
       app.home = (yield* getenv("HOME")) ?? ""
       app.context = yield* Effect.context<InteractiveServices>()
       app.spawn = yield* FiberSet.runtime(workers)<InteractiveServices>()
@@ -1805,18 +1812,60 @@ export class Interactive {
     } else if (["retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"].includes(kind)) {
       this._said = ""
     }
-    if (kind === "transcript_edit") this.context_edited(data)
+    if (kind === "transcript_edit" && this.held === null && this.context_edited(data)) return
+    if (kind === "transcript_edit") this.context_edited(data, false)
+    if (this.held !== null) {
+      this.held.push([kind, data])
+      return
+    }
     this.renderer.observe(kind, data)
     this.refresh()
   }
 
-  context_edited(data: Dict): void {
+  context_edited(data: Dict, play = true): boolean {
     const before = this.context_level()
     const window = field(this.agent.cfg, "context_window")
     const t1 = field(data, "tokens_after_est")
-    if (before === null || !truthy(window) || t1 === null) return
-    const used = field(this.agent.meta, "last_context_tokens")
-    this.context_estimate = [Math.min(1, py_float(t1) / py_float(window)), used]
+    if (before === null || !truthy(window) || t1 === null) return false
+    const after = Math.min(1, py_float(t1) / py_float(window))
+    this.context_estimate = [after, field(this.agent.meta, "last_context_tokens")]
+    if (!play || !this.area || truthy(field(data, "viewed")) || Math.abs(after - before) <= 0.005) return false
+    this.held = []
+    this.stage_closed = Deferred.makeUnsafe<void>()
+    this.area.play_slam(before, after, edit_note(data), field(data, "when") !== "between turns",
+      () => this.release(["transcript_edit", data]))
+    return true
+  }
+
+  release(first: readonly [string, Dict] | null = null): void {
+    const held = this.held ?? []
+    this.held = null
+    for (const [kind, data] of [...(first ? [first] : []), ...held]) this.renderer.observe(kind, data)
+    if (this.stage_closed) Deferred.doneUnsafe(this.stage_closed, Effect.void)
+    this.refresh()
+  }
+
+  wait_stage(): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function*() {
+      if (this.held === null) return
+      this.area.slam = null
+      if (this.stage_closed) {
+        yield* Deferred.await(this.stage_closed).pipe(Effect.timeoutOption((meter.TOTAL / meter.FPS + 1) * 1000))
+      }
+    })
+  }
+
+  apply_theme(name: string): void {
+    if (name === this.renderer.theme) return
+    this.renderer.set_theme(name)
+    this.logc?.reflow()
+    this.refresh()
+  }
+
+  terminal_appearance(name: string): void {
+    if (Object.hasOwn(style.PALETTES, this.theme_setting)) return
+    style.asked.splice(0, style.asked.length, name)
+    this.apply_theme(name)
   }
 
   context_level(): number | null {
@@ -2324,9 +2373,11 @@ export class Interactive {
         const worker = this.worker
         if (worker) yield* Fiber.await(worker).pipe(Effect.timeoutOption(30_000))
       }
+      yield* this.wait_stage()
+      this.release()
       if (this.logc === null) this.renderer.notice("Session saved · freehand -c resumes it here")
       return 0
-    })
+    }).pipe(Effect.ensuring(Effect.sync(() => this.terminal_theme.close())))
   }
 
   trusted(): boolean {
@@ -2494,7 +2545,7 @@ export class Interactive {
       if (cmd === "/undo") yield* this.undo()
       else if (cmd === "/fork") yield* this.fork()
       else if (cmd === "/resume") yield* this.resume()
-      else if (cmd === "/mouse") this.say(`${cmd} ${unported_note("32d")}.`, "warn")
+      else if (cmd === "/mouse") this.say(`${cmd} ${unported_note("32d2")}.`, "warn")
       else if (cmd === "/help") this.help()
       else if (cmd === "/model") yield* this.model(arg)
       else if (cmd === "/effort") {
@@ -2550,8 +2601,10 @@ export class Interactive {
         }
         if (names.includes(arg)) {
           this.theme_setting = arg
-          if (Object.hasOwn(style.PALETTES, arg)) this.renderer.set_theme(arg)
+          if (Object.hasOwn(style.PALETTES, arg)) this.apply_theme(arg)
           yield* session.save_setting("theme", arg)
+          this.terminal_theme.set_auto(arg === "auto")
+          if (arg === "auto") this.terminal_theme.refresh()
         } else if (arg) this.say(`/theme takes one of: ${names.join(", ")}`, "err")
         this.say(`Theme: ${names.includes(this.theme_setting) ? this.theme_setting : "auto"}`)
       } else if (cmd === "/vim") {
@@ -3688,6 +3741,7 @@ export class Interactive {
       if (Exit.isFailure(exit)) {
         if (Cause.hasInterruptsOnly(exit.cause)) {
           this._said = ""
+          yield* this.wait_stage()
           this.renderer.interrupted()
           this.return_pending()
           return false

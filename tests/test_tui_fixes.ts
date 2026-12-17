@@ -429,6 +429,21 @@ it.live("test_diff_all_covers_the_whole_session_and_says_which_range", () =>
     })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
   }))
 
+it.live("test_theme_auto_asks_the_terminal_at_every_start", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([])
+    return Effect.scoped(Effect.gen(function*() {
+      yield* Effect.acquireRelease(Effect.sync(() => style.asked.splice(0, style.asked.length, "light")),
+        () => Effect.sync(() => style.asked.splice(0, style.asked.length)))
+      const drv = yield* started(tmp_path, srv.url)
+      drv.send("/theme auto\r")
+      yield* drv.said("Theme: auto")
+      expect((yield* session.load_settings).theme).toBe("auto")
+      expect(drv.app.renderer.theme).toBe("light")
+      yield* drv.quit()
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
 it.live("test_undo_asks_with_keeping_the_files_first", () =>
   with_model([[call("bash", 1, { command: "echo x > made.txt" })], [say("made")]], (drv, _srv, tmp_path) =>
     Effect.gen(function*() {

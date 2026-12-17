@@ -3,7 +3,7 @@ import type Token from "markdown-it/lib/token.mjs"
 import * as Effect from "effect/Effect"
 import * as meter from "./meter.ts"
 import { round_ } from "./runtime/pycompat.ts"
-import type { Palette } from "./style.ts"
+import { type Palette, syntax } from "./style.ts"
 
 export type Span = readonly [style: string, text: string]
 export type Line = ReadonlyArray<Span>
@@ -400,10 +400,8 @@ const blocks_of = (tokens: ReadonlyArray<Token>, from: number, to: number): Arra
       const lexer = (token.info ?? "").trim().split(" ")[0] ?? ""
       const code = token.content.trimEnd()
       const plain_code = PLAIN_LEXERS.has(lexer)
-      out.push({
-        render: (width) => wrap([[plain_code ? "markdown.code" : "", code]], width, "default", plain_code ? 8 : 4),
-        new_line: true
-      })
+      const spans: Line = plain_code ? [["markdown.code", code]] : syntax(code, lexer)
+      out.push({ render: (width) => wrap(spans, width, "default", plain_code ? 8 : 4), new_line: true })
       i += 1
     } else if (type === "bullet_list_open" || type === "ordered_list_open") {
       const end = close_of(tokens, i)
@@ -848,6 +846,8 @@ export class InputArea {
   columns: number
   rows: number
   bar_kind: string = "wide"
+  slam: meter.Slam | null = null
+  bar_origin: readonly [number, number] = [0, 12]
   flash_text = ""
   flash_until = 0
   on_change: () => void = () => {}
@@ -1409,17 +1409,21 @@ export class InputArea {
       const label = n ? "context " : level !== null ? `${round_(level * 100, 0)}% context` : ""
       const right: Array<Span> = label ? [["dim", label]] : []
       if (n) {
-        for (const c of meter.footer(level ?? 0, n, this.host.palette, this.bar_kind)) right.push([c.style(), c.ch])
+        const cells = meter.footer(level ?? 0, n, this.host.palette, this.bar_kind)
+        if (this.slam) right.push(["", " ".repeat(cells.length)])
+        else for (const c of cells) right.push([c.style(), c.ch])
       }
       for (const t of [...(with_cost ? cost : []), ...(with_box ? box : [])]) {
         right.push(["dim", (right.length ? "   " : "") + t])
       }
       right.push(["", "  "])
       const left: Array<Span> = [["dim", "  " + model], ...(with_hint ? [["", "   "] as const, ...hint] : [])]
-      return [left, right, n] as const
+      return [left, right, n, label] as const
     }
     let left: Line = []
     let right: Line = []
+    let size = 0
+    let label = ""
     let done = false
     for (const [with_bar, with_cost, with_hint, with_box] of [
       [true, true, true, true],
@@ -1428,14 +1432,16 @@ export class InputArea {
       [false, false, flash, true],
       [false, false, flash, false]
     ] as const) {
-      let [l, r, n] = build(with_bar ? nominal : 0, with_cost, with_hint, with_box)
+      let [l, r, n, lab] = build(with_bar ? nominal : 0, with_cost, with_hint, with_box)
       let over = line_len(l) + line_len(r) + 2 - width
       if (over > 0 && n - over >= BAR_MIN) {
-        ;[l, r, n] = build(n - over, with_cost, with_hint, with_box)
+        ;[l, r, n, lab] = build(n - over, with_cost, with_hint, with_box)
         over = 0
       }
       left = l
       right = r
+      size = n
+      label = lab
       if (over <= 0) {
         done = true
         break
@@ -1445,7 +1451,29 @@ export class InputArea {
       left = flash ? [["", "  "], ...hint] : [["dim", "  " + fit(model, Math.max(width - 4, 1))]]
       right = []
     }
+    this.bar_origin = [Math.max(0, width - line_len(right)) + cell_len(label), size || 12]
     return [...left, ["", " ".repeat(Math.max(0, width - line_len(left) - line_len(right)))], ...right]
+  }
+
+  stage(): Lines {
+    if (!this.slam) return []
+    return meter.stage(this.slam, this.columns, this.host.palette, this.bar_origin, null, this.bar_kind)
+      .map((row) => row.map((c): Span => [c.style(), c.ch]))
+  }
+
+  play_slam(before: number, after: number, note = "", by_model = true, on_done: (() => void) | null = null): void {
+    const slam = new meter.Slam(before, after, note, null, by_model)
+    this.slam = slam
+    const tick: Effect.Effect<void> = Effect.suspend(() =>
+      this.slam === slam && !slam.done()
+        ? Effect.andThen(Effect.sync(() => this.on_change()), Effect.andThen(Effect.sleep(1000 / meter.REFRESH), tick))
+        : Effect.void
+    )
+    this.fork(tick.pipe(Effect.ensuring(Effect.sync(() => {
+      on_done?.()
+      if (this.slam === slam) this.slam = null
+      this.on_change()
+    }))))
   }
 }
 

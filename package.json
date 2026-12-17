@@ -26,6 +26,7 @@
     "@opentui/core": "0.9.17",
     "effect": "4.2.1",
     "google-auth-library": "11.4.1",
+    "highlight.js": "11.13.0",
     "markdown-it": "14.1.0"
   },
   "devDependencies": {
