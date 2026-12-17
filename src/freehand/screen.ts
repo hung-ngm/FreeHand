@@ -1,5 +1,5 @@
 import { OpenTui, OpenTuiCommand, OpenTuiHost, OpenTuiSubscription } from "@effect/ui-opentui"
-import { createCliRenderer } from "@opentui/core"
+import { type CliRenderer, createCliRenderer, type MouseEvent } from "@opentui/core"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -68,9 +68,11 @@ const span = (h: any, [name, text]: tui.Span, palette: style.Palette): unknown =
   return h.span.style(props).children(text)
 }
 
-const row = (h: any, key: string, line: tui.Line, palette: style.Palette): unknown =>
-  h.text.key(key).style({ wrapMode: "none", height: 1 })
-    .children(line.length ? line.map((s) => span(h, s, palette)) : [h.span.children(" ")])
+const row = (h: any, key: string, line: tui.Line, palette: style.Palette): unknown => {
+  const spans = line.filter(([, text]) => text.length)
+  return h.text.key(key).style({ wrapMode: "none", height: 1, selectable: false })
+    .children(spans.length ? spans.map((s) => span(h, s, palette)) : [h.span.children(" ")])
+}
 
 class Screen {
   readonly app: ui.Interactive
@@ -86,6 +88,16 @@ class Screen {
 
   refresh(): void {
     this.dirty = true
+  }
+
+  mouse(event: MouseEvent): void {
+    const log = this.log
+    if (event.type === "scroll") log.scroll(event.scroll?.direction === "up" ? 3 : -3)
+    else if (event.type === "down" && event.button === 0 && event.y < log.pane) log.press(event.y, event.x)
+    else if (event.type === "drag" && event.button === 0) log.drag(event.y, event.x)
+    else if (event.type === "up" && log.sel !== null) log.release()
+    else return
+    this.refresh()
   }
 
   resize(width: number, height: number): void {
@@ -117,7 +129,7 @@ class Screen {
     const question = area.question
     if (question) {
       const body = question.lines(width, Math.max(model.height - 2, 4)).slice(-Math.max(model.height - 1, 1))
-      const shown = this.log.tail(Math.max(model.height - 1 - body.length, 0))
+      const shown = this.log.view(Math.max(model.height - 1 - body.length, 0))
       return h.box.style({ flexDirection: "column", width: "100%", height: "100%" }).children(
         h.box.key("log").style({ flexDirection: "column", flexGrow: 1, overflow: "hidden" }).children(
           shown.map((line, i) => this.row(h, `l${i}`, line))
@@ -134,7 +146,7 @@ class Screen {
     const input = area.input_lines(width)
     const fixed = 1 + activity.length + (gap ? 1 : 0) + 1 + input.length + 1 + below.length
     const rows = Math.max(model.height - fixed, 0)
-    const shown = rows ? this.log.tail(rows) : []
+    const shown = this.log.view(rows)
     const rule: tui.Line = [[area.shell_mode() ? "rule.shell" : "rule", "─".repeat(width)]]
     return h.box.style({ flexDirection: "column", width: "100%", height: "100%" }).children(
       h.box.key("log").style({ flexDirection: "column", flexGrow: 1, overflow: "hidden" }).children(
@@ -175,13 +187,13 @@ const component = (screen: Screen, inbox: Queue.Queue<Msg>) =>
     view: (h, model) => screen.view(h, model) as never
   })
 
-const open_renderer = (reports: (sequence: string) => boolean = () => false) => Effect.gen(function*() {
+const open_renderer = (reports: (sequence: string) => boolean = () => false, mouse = false) => Effect.gen(function*() {
   const done = yield* Deferred.make<void>()
   const renderer = yield* Effect.acquireRelease(
     Effect.promise(() =>
       createCliRenderer({
         exitOnCtrlC: false,
-        useMouse: false,
+        useMouse: mouse,
         targetFps: 30,
         prependInputHandlers: [reports],
         onDestroy: () => Deferred.doneUnsafe(done, Exit.void)
@@ -258,6 +270,10 @@ export const select = (
   options: tui.SelectOptions = {}
 ): Effect.Effect<tui.Picked> => alone(palette, (done) => new tui.Select(title, rows, options, done))
 
+const follow_mouse = (renderer: CliRenderer): void => {
+  if (!renderer.isDestroyed && renderer.useMouse !== tui.mouse_capture[0]) renderer.useMouse = tui.mouse_capture[0]!
+}
+
 export interface TerminalOptions {
   readonly first?: string | null
   readonly overrides?: Dict
@@ -282,13 +298,15 @@ export const run = (
     const screen = new Screen(app, log)
     log.on_change = () => screen.refresh()
     const theme = app.terminal_theme
-    const [renderer, done] = yield* open_renderer((sequence) => theme.report(sequence))
+    const [renderer, done] = yield* open_renderer((sequence) => theme.report(sequence), tui.mouse_capture[0])
+    renderer.root.onMouse = (event) => screen.mouse(event)
     if (theme.auto) yield* Deferred.await(theme.answered).pipe(Effect.timeoutOption(200))
     yield* Renderer.mount(component(screen, inbox), {}, renderer.root).pipe(
       Effect.provide(OpenTuiHost.layerFromRenderer(renderer))
     )
     yield* Effect.forkChild(Effect.forever(Effect.gen(function*() {
       yield* Effect.sleep(screen.area.slam ? 1000 / meter.REFRESH : 80)
+      follow_mouse(renderer)
       const flashing = Date.now() / 1000 < screen.area.flash_until + 0.1
       if (screen.dirty || app.busy || app.running || screen.area.question || screen.area.slam || flashing) {
         screen.dirty = false

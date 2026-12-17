@@ -79,6 +79,12 @@ export const line_len = (line: Line): number => line.reduce((n, [, text]) => n +
 
 export const styled = (style: string, text: string): Line => [[style, text]]
 
+export const MARK_START = "mark.start"
+export const MARK_SPACE = "mark.space"
+export const MARK_JOIN = "mark.join"
+
+export const is_mark = (style: string): boolean => /(^|\s)mark\./.test(style)
+
 const CJK = "\u2e80-\u2fff\u3040-\u30ff\u3100-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff"
 const OPEN = "（「『【《〈〔［｛“‘"
 const CLOSE = "，。、；：！？）」』】》〉〕］｝”’…—·％"
@@ -141,13 +147,18 @@ export const divide_line = (text: string, width: number): Array<number> => {
 
 export const slice_line = (line: Line, start: number, end: number): Line => {
   const out: Array<Span> = []
+  const total = line.reduce((n, [, text]) => n + text.length, 0)
   let at = 0
   for (const [style, text] of line) {
+    if (!text.length) {
+      if (is_mark(style) && at >= start && (at < end || at === total)) out.push([style, text])
+      continue
+    }
+    if (at >= end) break
     const from = Math.max(start - at, 0)
     const to = Math.min(end - at, text.length)
     if (from < to) out.push([style, text.slice(from, to)])
     at += text.length
-    if (at >= end) break
   }
   return out
 }
@@ -175,7 +186,7 @@ export const split_lines = (line: Line): Lines => {
     const parts = text.split("\n")
     parts.forEach((part, i) => {
       if (i) out.push([])
-      if (part) (out[out.length - 1] as Array<Span>).push([style, part])
+      if (part || is_mark(style)) (out[out.length - 1] as Array<Span>).push([style, part])
     })
   }
   return out
@@ -186,6 +197,11 @@ export const crop = (line: Line, width: number): Line => {
   const out: Array<Span> = []
   let used = 0
   for (const [style, text] of line) {
+    if (!text.length) {
+      if (is_mark(style)) out.push([style, text])
+      continue
+    }
+    if (used >= width) break
     let kept = ""
     for (const ch of text) {
       const w = char_width(ch)
@@ -194,7 +210,6 @@ export const crop = (line: Line, width: number): Line => {
       used += w
     }
     if (kept) out.push([style, kept])
-    if (used >= width) break
   }
   return out
 }
@@ -215,6 +230,10 @@ export const wrap = (line: Line, width: number, justify: Justify = "default", ta
         if (trailing) part = slice_line(part, 0, length - Math.min(trailing[0].length, length - width))
       }
       if (justify === "left" || justify === "center") part = rstrip(part)
+      const next = offsets[i + 1]!
+      if (i + 2 < offsets.length && text.slice(offsets[i]!, next).trim() && text.slice(next, offsets[i + 2]).trim()) {
+        part = [...part, [/\s/.test(text[next - 1]!) ? MARK_SPACE : MARK_JOIN, ""]]
+      }
       if (justify === "center") {
         const excess = Math.max(width - line_len(part), 0)
         const left = Math.floor(excess / 2)
@@ -230,8 +249,13 @@ export const shaded = (style: string): boolean => /(^|\s)(band|on\s|bg:)/.test(s
 
 export const rstrip = (line: Line): Line => {
   const out = [...line]
+  const marks: Array<Span> = []
   while (out.length) {
     const [style, text] = out[out.length - 1]!
+    if (!text.length && is_mark(style)) {
+      marks.unshift(out.pop()!)
+      continue
+    }
     if (shaded(style)) break
     const trimmed = text.trimEnd()
     if (trimmed) {
@@ -240,7 +264,7 @@ export const rstrip = (line: Line): Line => {
     }
     out.pop()
   }
-  return out
+  return [...out, ...marks]
 }
 
 export const text = (style: string, value: string): Renderable => (width) => wrap([[style, value]], width)
@@ -250,7 +274,7 @@ export const gutter = (width: number, mark: Line, body: Renderable, rest?: Line)
   const rows = body(Math.max(width - line_len(mark), 10)).map(rstrip)
   while (rows.length && !rows[0]!.length) rows.shift()
   while (rows.length && !rows[rows.length - 1]!.length) rows.pop()
-  return rows.map((row, i) => [...(i === 0 ? mark : lead), ...row])
+  return rows.map((row, i) => [...(i === 0 ? mark : lead), [MARK_START, ""], ...row])
 }
 
 const md_parser = new MarkdownIt()
@@ -503,13 +527,85 @@ export interface LogMarks {
   mark(): number
   drop_from(n: number): void
   reflow(): void
+  repaint(): void
+}
+
+export type Pos = readonly [line: number, cell: number]
+
+const GUTTER = /^ (?:[├╰]─ |│ {0,2}|› )/
+const LEAD = /^\s*[^\p{L}\p{N}_\s]*\s*/u
+const SELECTABLE = /[\p{L}\p{N}_./~:@%+=-]+/gu
+const DOUBLE_CLICK = 0.4
+
+export const mouse_capture = [true]
+
+const before = (a: Pos, b: Pos): boolean => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1])
+
+const same = (a: Pos | null, b: Pos | null): boolean => a !== null && b !== null && a[0] === b[0] && a[1] === b[1]
+
+const in_cells = (text: string, start: number, end: number): string => {
+  let out = ""
+  let col = 0
+  for (const ch of text) {
+    if (start <= col && col < end) out += ch
+    col += char_width(ch)
+  }
+  return out
+}
+
+export const highlight = (line: Line, start: number, end: number, mark = " reverse"): Line => {
+  const out: Array<Span> = []
+  let col = 0
+  const put = (style: string, text: string) => {
+    const last = out.at(-1)
+    if (last && last[0] === style && !is_mark(style)) out[out.length - 1] = [style, last[1] + text]
+    else out.push([style, text])
+  }
+  for (const [style, text] of line) {
+    if (!text.length) {
+      out.push([style, text])
+      continue
+    }
+    for (const ch of text) {
+      put(start <= col && col < end ? style + mark : style, ch)
+      col += char_width(ch)
+    }
+  }
+  return out
+}
+
+const dedent = (lines: ReadonlyArray<string>): Array<string> => {
+  const indents = lines.filter((l) => l.trim()).map((l) => /^[ \t]*/.exec(l)![0])
+  let common = indents[0] ?? ""
+  for (const indent of indents) {
+    while (!indent.startsWith(common)) common = common.slice(0, -1)
+  }
+  return lines.map((l) => (l.trim() ? l.slice(common.length) : ""))
+}
+
+interface Entry {
+  readonly block: Block
+  lines: Lines | null
 }
 
 export class ScreenLog implements Console, LogMarks {
   width: number
   height: number
   on_change: () => void
-  readonly entries: Array<{ readonly block: Block; lines: Lines | null }> = []
+  on_copy: (text: string) => void = () => {}
+  readonly entries: Array<Entry> = []
+  offset = 0
+  page = 10
+  top = 0
+  pane = 0
+  sel: readonly [Pos, Pos] | null = null
+  word = false
+  query = ""
+  found: Pos | null = null
+  private starts: Array<number> = []
+  private cache: Lines | null = null
+  private seen = 0
+  private pressed: readonly [number, Pos] = [0, [-1, -1]]
 
   constructor(width = 80, height = 24, on_change: () => void = () => {}) {
     this.width = width
@@ -518,12 +614,14 @@ export class ScreenLog implements Console, LogMarks {
   }
 
   print(block: Block): void {
-    const entry: { readonly block: Block; lines: Lines | null } = { block, lines: null }
+    const entry: Entry = { block, lines: null }
     block.redraw = () => {
       entry.lines = null
+      this.cache = null
       this.on_change()
     }
     this.entries.push(entry)
+    this.cache = null
     this.on_change()
   }
 
@@ -533,41 +631,288 @@ export class ScreenLog implements Console, LogMarks {
 
   drop_from(n: number): void {
     for (const entry of this.entries.splice(n)) entry.block.redraw = null
+    this.cache = null
+    if (n === 0) this.whole()
     this.on_change()
   }
 
   reflow(): void {
-    for (const entry of this.entries) entry.lines = null
+    this.invalidate()
+    this.whole()
+    this.on_change()
+  }
+
+  repaint(): void {
+    this.invalidate()
     this.on_change()
   }
 
   resize(width: number, height: number): void {
-    if (width !== this.width) for (const entry of this.entries) entry.lines = null
-    this.width = width
     this.height = height
+    if (width === this.width) return
+    let anchor: readonly [number, number] | null = null
+    if (this.offset) {
+      this.sync()
+      let n = 0
+      this.starts.forEach((start, i) => {
+        if (start <= this.top) n = i
+      })
+      if (this.starts.length) anchor = [n, this.top - this.starts[n]!]
+    }
+    this.width = width
+    this.invalidate()
+    this.whole()
+    if (anchor === null) return
+    const [n, within] = anchor
+    const count = this.layout().length
+    const end = this.starts[n + 1] ?? count
+    this.show_line(Math.min(this.starts[n]! + within, Math.max(end - 1, this.starts[n]!)))
   }
 
   lines(): Lines {
-    const out: Lines = []
-    for (const entry of this.entries) {
-      entry.lines ??= entry.block.build(this.width)
-      out.push(...entry.lines)
-    }
-    return out
-  }
-
-  tail(rows: number): Lines {
-    const out: Lines = []
-    for (let i = this.entries.length - 1; i >= 0 && out.length < rows; i--) {
-      const entry = this.entries[i]!
-      entry.lines ??= entry.block.build(this.width)
-      out.unshift(...entry.lines)
-    }
-    return out.slice(-rows)
+    return this.layout()
   }
 
   text(): Array<string> {
     return this.lines().map(plain)
+  }
+
+  plain(n: number): string {
+    return plain(this.layout()[n] ?? [])
+  }
+
+  scroll(lines: number): void {
+    this.sync()
+    this.offset = Math.max(0, this.offset + lines)
+    this.on_change()
+  }
+
+  view(height: number): Lines {
+    const lines = this.sync()
+    this.page = Math.max(height - 2, 1)
+    this.pane = height
+    this.offset = Math.min(this.offset, Math.max(lines.length - height, 0))
+    const end = lines.length - this.offset
+    this.top = Math.max(end - height, 0)
+    const sel = this.ordered()
+    const query = this.query.toLowerCase()
+    const out: Lines = []
+    for (let n = this.top; n < end; n++) {
+      let line = lines[n]!
+      if (query) {
+        const text = plain(line).toLowerCase()
+        for (let at = text.indexOf(query); at >= 0; at = text.indexOf(query, at + query.length)) {
+          const start = cell_len(text.slice(0, at))
+          const current = same(this.found, [n, start])
+          line = highlight(line, start, start + cell_len(query), current ? " search.current" : " search")
+        }
+      }
+      if (sel && sel[0][0] <= n && n <= sel[1][0]) {
+        const [lo, hi] = this.bounds(n)
+        line = highlight(line, Math.max(n === sel[0][0] ? sel[0][1] : 0, lo),
+          Math.min(n === sel[1][0] ? sel[1][1] : Infinity, hi))
+      }
+      out.push(line)
+    }
+    if (this.offset && out.length) {
+      out[out.length - 1] = [["dim", `  ↓ ${this.offset} newer lines · scroll down, PgDn or End`]]
+    }
+    return out
+  }
+
+  show_line(line: number, row = 0): void {
+    const count = this.sync().length
+    this.offset = Math.max(0, count - (line - row) - (this.pane || 20))
+    this.on_change()
+  }
+
+  bottom(): void {
+    this.offset = 0
+    this.on_change()
+  }
+
+  search(query: string, step = 0): readonly [number, number] {
+    const lines = this.sync()
+    this.query = query
+    const q = query.toLowerCase()
+    const hits: Array<Pos> = []
+    if (q) {
+      lines.forEach((line, n) => {
+        const text = plain(line).toLowerCase()
+        for (let at = text.indexOf(q); at >= 0; at = text.indexOf(q, at + q.length)) {
+          hits.push([n, cell_len(text.slice(0, at))])
+        }
+      })
+    }
+    if (!hits.length) {
+      this.found = null
+      this.on_change()
+      return [0, 0]
+    }
+    const here: Pos = this.found ?? [lines.length, 0]
+    let pick: number
+    const at = hits.findIndex((h) => same(h, here))
+    if (step === 0 && at >= 0) pick = at
+    else if (step <= 0) {
+      const earlier = hits.map((h, i) => [h, i] as const).filter(([h]) => before(h, here))
+      pick = earlier.length ? earlier.at(-1)![1] : hits.length - 1
+    } else {
+      const later = hits.findIndex((h) => before(here, h))
+      pick = later >= 0 ? later : 0
+    }
+    this.found = hits[pick]!
+    this.show_line(this.found[0], Math.max(Math.floor((this.pane || 20) / 2) - 1, 0))
+    return [pick + 1, hits.length]
+  }
+
+  end_search(): void {
+    this.query = ""
+    this.found = null
+    this.on_change()
+  }
+
+  marks(): Array<number> {
+    this.sync()
+    return this.entries.flatMap((entry, i) => (entry.block.tag === "user" ? [this.starts[i]!] : []))
+  }
+
+  to_mark(step: number): boolean {
+    const marks = this.marks()
+    const top = this.top
+    const ahead = step < 0 ? marks.filter((m) => m < top) : marks.filter((m) => m > top)
+    if (!ahead.length) {
+      if (step > 0 && this.offset) {
+        this.bottom()
+        return true
+      }
+      return false
+    }
+    this.show_line(step < 0 ? ahead.at(-1)! : ahead[0]!)
+    return true
+  }
+
+  read(n: number): readonly [text: string, start: number, join: string | null] {
+    const line = this.layout()[n] ?? []
+    let start: number | null = null
+    let join: string | null = null
+    let col = 0
+    for (const [style, text] of line) {
+      if (text.length) col += cell_len(text)
+      else if (style.split(" ").includes(MARK_START)) start = col
+      else if (style.split(" ").includes(MARK_SPACE)) join = " "
+      else if (style.split(" ").includes(MARK_JOIN)) join = ""
+    }
+    const text = plain(line)
+    if (start === null) {
+      const m = GUTTER.exec(text)
+      start = m ? cell_len(m[0]) : 0
+    }
+    return [text, start, join]
+  }
+
+  bounds(n: number): readonly [number, number] {
+    const [text, start] = this.read(n)
+    return [start, cell_len(text.trimEnd())]
+  }
+
+  ordered(): readonly [Pos, Pos] | null {
+    if (!this.sel || (same(this.sel[0], this.sel[1]) && !this.word)) return null
+    const [a, b] = this.sel
+    const [first, last] = before(b, a) ? [b, a] : [a, b]
+    return [first, [last[0], last[1] + 1]]
+  }
+
+  press(row: number, col: number): void {
+    this.sync()
+    const at: Pos = [this.top + row, col]
+    const now = Date.now() / 1000
+    const last = this.pressed
+    this.pressed = [now, at]
+    this.sel = [at, at]
+    this.word = false
+    if (now - last[0] < DOUBLE_CLICK && same(last[1], at) && at[0] < this.layout().length) {
+      const text = this.plain(at[0])
+      for (const m of text.matchAll(SELECTABLE)) {
+        const start = cell_len(text.slice(0, m.index))
+        const end = start + cell_len(m[0])
+        if (start <= col && col < end) {
+          this.sel = [[at[0], start], [at[0], end - 1]]
+          this.word = true
+          break
+        }
+      }
+    }
+    this.on_change()
+  }
+
+  drag(row: number, col: number): void {
+    if (this.sel === null) return
+    this.sync()
+    if (row <= 0 && this.top > 0) this.offset += 1
+    else if (row >= this.pane - 1 && this.offset) this.offset -= 1
+    this.sel = [this.sel[0], [this.top + Math.max(0, Math.min(row, this.pane - 1)), col]]
+    this.on_change()
+  }
+
+  release(): void {
+    const text = this.selected()
+    if (text) this.on_copy(text)
+    else this.sel = null
+    this.on_change()
+  }
+
+  selected(): string {
+    this.sync()
+    const sel = this.ordered()
+    if (!sel) return ""
+    const out: Array<string> = []
+    let join: string | null = null
+    let lead = ""
+    for (let n = sel[0][0]; n <= sel[1][0]; n++) {
+      const [whole, first, wrapped] = this.read(n)
+      const start = Math.max(n === sel[0][0] ? sel[0][1] : 0, first)
+      let text = in_cells(whole, start, n === sel[1][0] ? sel[1][1] : Infinity).trimEnd()
+      if (join !== null && out.length) {
+        if (lead.trim() && text.startsWith(lead)) text = text.slice(lead.length)
+        out[out.length - 1] = out.at(-1) ? out.at(-1)! + join + text.trimStart() : text.trimStart()
+      } else {
+        out.push(text)
+        lead = LEAD.exec(text)![0]
+      }
+      join = wrapped
+    }
+    return (out.length > 1 ? dedent(out) : out).join("\n")
+  }
+
+  private layout(): Lines {
+    if (this.cache !== null) return this.cache
+    const out: Lines = []
+    this.starts = []
+    for (const entry of this.entries) {
+      this.starts.push(out.length)
+      entry.lines ??= entry.block.build(this.width)
+      out.push(...entry.lines)
+    }
+    this.cache = out
+    return out
+  }
+
+  private sync(): Lines {
+    const lines = this.layout()
+    if (this.offset) this.offset = Math.max(0, this.offset + lines.length - this.seen)
+    this.seen = lines.length
+    return lines
+  }
+
+  private invalidate(): void {
+    for (const entry of this.entries) entry.lines = null
+    this.cache = null
+  }
+
+  private whole(): void {
+    this.offset = 0
+    this.sel = null
+    this.seen = this.layout().length
   }
 }
 
@@ -837,6 +1182,7 @@ export interface InputOptions {
   readonly needs_arg?: ReadonlySet<string>
   readonly vim?: boolean
   readonly rows?: number
+  readonly log?: ScreenLog | null
 }
 
 type MenuRow = readonly [insert: string, label: string, description: string]
@@ -878,6 +1224,11 @@ export class InputArea {
   waiting = false
   question: Question | null = null
   readonly backlog: Array<() => void> = []
+  readonly log: ScreenLog | null
+  readonly find = new InputBuffer()
+  finding: "typing" | "moving" | null = null
+  found: readonly [number, number] = [0, 0]
+  on_expand: () => void = () => {}
 
   constructor(host: InputHost, columns = 80, options: InputOptions = {}) {
     this.host = host
@@ -888,6 +1239,77 @@ export class InputArea {
     this.needs_arg = options.needs_arg ?? new Set()
     this.vim = options.vim ?? false
     this.buffer = new InputBuffer("", 0, options.history)
+    this.log = options.log ?? null
+  }
+
+  start_find(): void {
+    if (this.log === null) {
+      this.flash("Search works on the full screen; scroll the terminal back instead", 2.0)
+      return
+    }
+    this.finding = "typing"
+    this.find.reset()
+    this.found = [0, 0]
+  }
+
+  find_changed(): void {
+    if (this.finding && this.log !== null) {
+      this.finding = "typing"
+      this.found = this.log.search(this.find.text)
+    }
+  }
+
+  step_find(step: number): void {
+    if (this.log !== null && this.find.text) this.found = this.log.search(this.find.text, step)
+  }
+
+  end_find(): void {
+    this.finding = null
+    this.log?.end_search()
+  }
+
+  find_key(k: Key): void {
+    const f = this.find
+    const name = k.name
+    const moving = this.finding === "moving"
+    if (name === "escape" || (k.ctrl && name === "c")) return this.end_find()
+    if ((k.ctrl && (name === "f" || name === "p")) || name === "return" || name === "up" ||
+      (moving && !k.ctrl && !k.meta && k.sequence === "n")) {
+      this.finding = "moving"
+      return this.step_find(-1)
+    }
+    if ((k.ctrl && name === "n") || name === "down" || (moving && !k.ctrl && !k.meta && k.sequence === "N")) {
+      this.finding = "moving"
+      return this.step_find(1)
+    }
+    if (name === "backspace") f.delete_before_cursor(point_before(f.text, f.cursor))
+    else if (name === "delete") f.delete(point_after(f.text, f.cursor))
+    else if (name === "left") f.cursor -= point_before(f.text, f.cursor)
+    else if (name === "right") f.cursor += point_after(f.text, f.cursor)
+    else if (name === "home" || (k.ctrl && name === "a")) f.cursor = 0
+    else if (name === "end" || (k.ctrl && name === "e")) f.cursor = f.text.length
+    else if (k.ctrl || k.meta) return
+    else {
+      const text = name === "space" ? " " : k.sequence
+      if (!text || Array.from(text).some((ch) => ch.charCodeAt(0) < 32 || ch === "\u007f")) return
+      f.insert_text(text)
+    }
+    this.find_changed()
+  }
+
+  screen_key(k: Key): boolean {
+    const name = k.name
+    const log = this.log
+    if (k.ctrl && name === "o") this.on_expand()
+    else if ((name === "pageup" || name === "pagedown") && !this.help && log !== null) {
+      log.scroll(name === "pageup" ? log.page : -log.page)
+    } else if (name === "end" && log !== null && log.offset > 0) log.bottom()
+    else if (name === "up" && (k.ctrl || k.meta)) {
+      if (log !== null && !log.to_mark(-1)) this.flash("No earlier message of yours", 1.5)
+    } else if (name === "down" && (k.ctrl || k.meta)) log?.to_mark(1)
+    else if (k.ctrl && name === "f" && !this.finding) this.start_find()
+    else return false
+    return true
   }
 
   set_vim(on: boolean): void {
@@ -971,6 +1393,10 @@ export class InputArea {
   }
 
   pasted(data: string): void {
+    if (this.finding) {
+      this.find.insert_text(data.replaceAll("\n", " "))
+      return this.find_changed()
+    }
     const on_paste = this.host.on_paste
     if (on_paste) this.later(on_paste.call(this.host, data), (token) => this.buffer.insert_text(token))
     else this.buffer.insert_text(data)
@@ -1028,6 +1454,7 @@ export class InputArea {
     }
     this.buffer.reset()
     this.vi_mode = "insert"
+    this.log?.bottom()
     this.on_submit(text)
   }
 
@@ -1058,6 +1485,8 @@ export class InputArea {
     const undoing = (vi_nav && plain && name === "u") || (k.ctrl && (name === "_" || (vi_nav && name === "r")))
     if (!undoing) b.save_to_undo_stack()
     if (ctrl_x && k.ctrl && name === "e") return this.edit()
+    if (this.screen_key(k)) return
+    if (this.finding) return this.find_key(k)
     if ((name === "return" && (k.meta || k.shift)) || name === "linefeed" || (k.ctrl && name === "j")) {
       return this.newline()
     }
@@ -1298,6 +1727,11 @@ export class InputArea {
   }
 
   hints(): Line {
+    if (this.finding) {
+      const [which, count] = this.found
+      const got = this.find.text ? (count ? `${which} of ${count}` : "no match") : "type to search"
+      return [["accent", got], ["dim", " · enter/n older · N newer · esc close"]]
+    }
     if (this.vim && this.vi_mode === "navigation") return [["accent", "-- NORMAL --"], ["dim", " · i or a to type"]]
     if (this.shell_mode()) {
       return [["prompt.shell", "! shell"], ["dim", " · the model sees the output · !! keeps it private"]]
@@ -1306,13 +1740,20 @@ export class InputArea {
   }
 
   input_lines(width: number = this.columns, most = INPUT_ROWS): Lines {
+    if (this.finding) {
+      const f = this.find
+      const head: Line = [["accent.bold", "⌕ "], ["dim", "search: "]]
+      const after = f.text.slice(f.cursor)
+      const at = after ? Array.from(after)[0]! : " "
+      return [crop([...head, ["", f.text.slice(0, f.cursor)], ["reverse", at], ["", after.slice(at.length)]], width)]
+    }
     const b = this.buffer
     const room = Math.max(width - 2, 1)
     const rows: Array<Array<Span>> = []
     let cursor_row = 0
     if (!b.text) {
-      const hint = fit(this.placeholder(), Math.max(room - 1, 1))
-      return [[["accent.bold", "› "], ["reverse", " "], ["placeholder", hint]]]
+      const [first = " ", ...rest] = Array.from(fit(this.placeholder(), room))
+      return [[["accent.bold", "› "], ["placeholder reverse", first], ["placeholder", rest.join("")]]]
     }
     const shell = b.text.startsWith("!") ? (b.text.startsWith("!!") ? 2 : 1) : 0
     let row: Array<Span> = shell ? [["prompt.shell", "!".repeat(shell) + " "]] : [["accent.bold", "› "]]
@@ -1399,8 +1840,9 @@ export class InputArea {
   footer(): Line {
     const width = this.columns
     const [model, level, tail] = this.host.footer_parts()
-    const flash = Date.now() / 1000 < this.flash_until
-    const hint: Line = flash ? [["flash", this.flash_text]] : this.hints()
+    const flashing = Date.now() / 1000 < this.flash_until
+    const hint: Line = flashing && !this.finding ? [["flash", this.flash_text]] : this.hints()
+    const flash = flashing || this.finding !== null
     const pieces = tail.split(" · ").filter(Boolean)
     const cost = pieces.filter((t) => t.includes("$"))
     const box = pieces.filter((t) => !t.includes("$"))

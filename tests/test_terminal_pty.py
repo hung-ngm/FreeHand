@@ -1,9 +1,11 @@
 """The full screen as a person sees it: the first message, a reply in Markdown, a run of commands, stopping a turn,
 a message typed while the model works, shell commands, the first-start sign-in, the model picker, the question
-whether to trust a folder, resuming a session and following the terminal's background.
+whether to trust a folder, resuming a session, following the terminal's background, and scrolling back, search,
+ctrl+o, a resize and copying a drag on the full screen.
 With --terminal-binary these run the compiled executable instead of `python -m freehand`."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -14,6 +16,7 @@ import pytest
 from fakes import FakeResponses, call, say
 from freehand import session
 from freehand.runtime import auth
+import pty_driver
 from pty_driver import Pty, environment
 
 LIGHT_DIM, DARK_DIM = "38;2;102;102;107", "38;2;156;156;161"
@@ -55,7 +58,7 @@ def terminal(tmp_path, isolated_home):
     opened = []
 
     def start(script, cols=100, rows=30, models=None, trusted=True, key="sk-test", local=True, args=(),
-              theme="dark", background=None):
+              theme="dark", background=None, extra=None):
         work = tmp_path / "work"
         work.mkdir(exist_ok=True)
         (work / "a.txt").write_text("alpha\n")
@@ -67,6 +70,7 @@ def terminal(tmp_path, isolated_home):
         if trusted:
             session.set_trust(work, True)
         keys = {"OPENAI_API_KEY": key} if key else {}
+        keys.update(extra or {})
         if background:
             keys.update(COLORTERM="truecolor", PROMPT_TOOLKIT_COLOR_DEPTH="DEPTH_24_BIT")
         env = environment(tmp_path, isolated_home, **keys)
@@ -323,3 +327,136 @@ def test_an_explicit_theme_keeps_its_palette_whatever_the_terminal_says(terminal
     term.send("\x15")
     quit_cleanly(term)
     assert "997;" not in term.text
+
+
+def rows_reply(count, marked):
+    body = "\n".join(f"row {i}" + (" needle" if i == marked else "") for i in range(count))
+    return f"```\n{body}\n```"
+
+
+def test_the_full_screen_scrolls_back_searches_and_keeps_its_place_through_a_resize(terminal):
+    term, _ = terminal([[say(rows_reply(80, 7))]], rows=20)
+    term.wait_shown("Ask anything")
+    term.send("show rows\r")
+    term.wait_shown("Worked for")
+    term.wait_shown("? for shortcuts")
+    assert "row 79" in term.shown and "row 7 needle" not in term.shown
+    term.send("\x1b[5~")
+    term.wait_shown("newer lines")
+    assert "row 79" not in term.shown
+    term.send("\x1b[F")
+    wait_gone(term, "newer lines")
+    term.wait_shown("row 79")
+    term.send("\x06")
+    term.wait_shown("type to search")
+    term.send("needle")
+    term.wait_shown("1 of 1")
+    term.wait_shown("row 7 needle")
+    term.send("\x1b")
+    wait_gone(term, "1 of 1")
+    assert "row 7 needle" in term.shown and "newer lines" in term.shown
+    term.resize(70, 20)
+    term.wait_shown("─" * 70)
+    wait_gone(term, "─" * 71)
+    assert "row 7 needle" in term.shown and "newer lines" in term.shown
+    term.send("\x1b[F")
+    term.wait_shown("row 79")
+    quit_cleanly(term)
+
+
+def test_ctrl_o_opens_every_command_and_folds_them_again(terminal):
+    term, _ = terminal([[call("bash", 1, command="cat a.txt")], [say("Read it.")]])
+    term.wait_shown("Ask anything")
+    term.send("read it\r")
+    term.wait_shown("Worked for")
+    term.wait_shown("? for shortcuts")
+    assert "Read 1 file" in term.shown and "alpha" not in term.shown
+    term.send("\x0f")
+    term.wait_shown("Showing every command and its output")
+    term.wait_shown("alpha")
+    assert "$ cat a.txt" in term.shown
+    term.send("\x0f")
+    term.wait_shown("Commands folded")
+    wait_gone(term, "alpha")
+    quit_cleanly(term)
+
+
+def wait_copied(term, text, timeout=20.0):
+    wanted = "\x1b]52;c;" + base64.b64encode(text.encode()).decode()
+    end = time.time() + timeout
+    while time.time() < end:
+        if wanted in term.raw:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"{text!r} was not copied; the screen shows:\n{term.shown}")
+
+
+def test_a_drag_copies_what_it_covers_and_mouse_hands_the_mouse_back(terminal):
+    term, _ = terminal([[say("Copy this phrase please.")]], extra={"SSH_CONNECTION": "1"})
+    term.wait_shown("Ask anything")
+    term.send("say it\r")
+    term.wait_shown("Worked for")
+    term.wait_shown("? for shortcuts")
+    y = next(i for i, line in enumerate(term.screen.lines) if "Copy this phrase" in line)
+    x = term.screen.lines[y].index("phrase")
+    term.send(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<32;{x + 6};{y + 1}M\x1b[<0;{x + 6};{y + 1}m")
+    wait_copied(term, "phrase")
+    term.wait_shown("Copied 6 characters")
+    term.send("/mouse\r")
+    term.wait_shown("Mouse off")
+    term.send("/mouse\r")
+    term.wait_shown("Mouse on")
+    quit_cleanly(term)
+
+
+def settled(term, words, quiet=0.4, timeout=20.0):
+    term.wait_shown(words)
+    end = time.time() + timeout
+    last, since = term.shown, time.time()
+    while time.time() < end:
+        time.sleep(0.05)
+        if term.shown != last:
+            last, since = term.shown, time.time()
+        elif time.time() - since >= quiet and words in last:
+            return re.sub(r"Freehand  v[0-9.]+", "Freehand  v-", last)
+    raise AssertionError(f"the screen did not settle; it shows:\n{term.shown}")
+
+
+def scripted_screens(tmp_path, home, command, name):
+    root = tmp_path / name
+    work = root / "work"
+    work.mkdir(parents=True)
+    (work / "a.txt").write_text("alpha\n")
+    srv = FakeResponses([[call("bash", 1, command="cat a.txt")],
+                         [say("# Plan\nSome **bold** text.\n\n- one\n- two\n\n" + rows_reply(30, 4))]])
+    session.save_setting("api_base", srv.url)
+    session.save_setting("session_titles", "off")
+    session.save_setting("theme", "dark")
+    session.set_trust(work, True)
+    term = Pty([], work, environment(root, home, OPENAI_API_KEY="sk-test"), cols=90, rows=24, command=command)
+    shots = []
+    try:
+        shots.append(settled(term, "Give the model a freehand!"))
+        term.send("read it\r")
+        shots.append(settled(term, "? for shortcuts"))
+        term.send("\x0f")
+        shots.append(settled(term, "Showing every command"))
+        term.send("\x1b[5~")
+        shots.append(settled(term, "newer lines"))
+        term.send("\x06needle")
+        shots.append(settled(term, "1 of 1"))
+        term.send("\x1b")
+        shots.append(settled(term, "? for shortcuts"))
+    finally:
+        term.close()
+        srv.close()
+    return shots
+
+
+def test_both_implementations_draw_the_same_screens(tmp_path, isolated_home):
+    if pty_driver.EXECUTABLE is None:
+        pytest.skip("compares against the executable given with --terminal-binary")
+    python = scripted_screens(tmp_path, isolated_home, pty_driver.PYTHON, "python")
+    binary = scripted_screens(tmp_path, isolated_home, pty_driver.EXECUTABLE, "binary")
+    for step, (want, got) in enumerate(zip(python, binary)):
+        assert got.splitlines() == want.splitlines(), f"screen {step} differs"
