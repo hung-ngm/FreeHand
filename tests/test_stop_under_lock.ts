@@ -46,7 +46,8 @@ it.effect("test_submit_tidies_a_stopped_turn_before_it_lets_the_lock_go", () =>
       }
       const tidy = agent.interrupted.bind(agent)
       const was_free: Array<boolean> = []
-      agent.interrupted = () => Effect.flatMap(free(h), (f) => Effect.andThen(Effect.sync(() => was_free.push(f)), tidy()))
+      agent.interrupted = () =>
+        Effect.flatMap(free(h), (f) => Effect.andThen(Effect.sync(() => was_free.push(f)), tidy()))
       turn = yield* Effect.forkChild(agent.submit("run a command"))
       const exit = yield* Fiber.await(turn)
       expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)

@@ -31,9 +31,8 @@ it("test_tool_protocol_always_requires_description_and_returns_fresh_specs", () 
   expect(params.required).toEqual(["command", "description"])
   const description = properties.description as Dict
   expect(description.type).toBe("string")
-  for (const guidance of ["active voice", "person's language", "Do not echo", "5–10", "pipes", "Discard all local changes"]) {
-    expect(description.description).toContain(guidance)
-  }
+  const guidance = ["active voice", "person's language", "Do not echo", "5–10", "pipes", "Discard all local changes"]
+  for (const words of guidance) expect(description.description).toContain(words)
   delete properties.description
   const required = params.required as Array<string>
   required.splice(required.indexOf("description"), 1)

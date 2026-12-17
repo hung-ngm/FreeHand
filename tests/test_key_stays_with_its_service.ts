@@ -29,7 +29,8 @@ it.effect("test_a_chat_address_set_by_hand_is_not_sent_the_openai_key", () =>
       const h = make_session(tmp_path, srv.url, { provider: "openai-chat", model: "some-model", api_key_env: null })
       const home = join(tmp_path, "home")
       mkdirSync(home, { recursive: true })
-      if (where === "saved") writeFileSync(join(home, "auth.json"), JSON.stringify({ api_keys: { OPENAI_API_KEY: OPENAI } }))
+      const saved = JSON.stringify({ api_keys: { OPENAI_API_KEY: OPENAI } })
+      if (where === "saved") writeFileSync(join(home, "auth.json"), saved)
       const env: Record<string, string> = where === "environment" ? { OPENAI_API_KEY: OPENAI } : {}
       return Effect.gen(function*() {
         const agent = yield* runtime.Agent.make(h)

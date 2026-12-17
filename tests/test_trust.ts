@@ -19,7 +19,8 @@ const outputs = (h: string) => transcript(h).filter((i) => i.type === "function_
 it.effect("test_the_tool_is_bash_with_a_command_description_and_timeout", () =>
   temporary((tmp_path) => {
     const bash = runtime.tool_specs("root")[0]!
-    expect(Object.keys((bash.parameters as Dict).properties as Dict).sort()).toEqual(["command", "description", "timeout_s"])
+    const properties = (bash.parameters as Dict).properties as Dict
+    expect(Object.keys(properties).sort()).toEqual(["command", "description", "timeout_s"])
     expect(runtime.tool_specs("root")).toEqual(runtime.TOOLS)
     const h = make_session(tmp_path, "http://127.0.0.1:1", { sandbox: "workspace-write", approval: "on-request" })
     const srv = new FakeResponses([])

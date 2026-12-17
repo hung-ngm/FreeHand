@@ -31,6 +31,8 @@ interface Fake {
   respond(request: HttpClientRequest.HttpClientRequest, url: URL): Response
 }
 
+const no_stream = () => Effect.die("no stream")
+
 const refused_by_gateway = (agent: string | null) => agent === null || agent.startsWith("Bun/")
 
 const gateway_for = (srv: Fake) => async (request: Request) => {
@@ -111,7 +113,7 @@ it.effect("test_post_user_agent_preserves_explicit_headers_and_uses_running_vers
         const agent = yield* runtime.Agent.make(h).pipe(Effect.provide(agent_layer(h, client)))
         agent.meta.version = "0.0.0"
         const body = { model: "fake", stream: false }
-        const out = yield* providers._post(agent, `http://127.0.0.1:${server.port}`, headers, body, () => Effect.die("no stream"))
+        const out = yield* providers._post(agent, `http://127.0.0.1:${server.port}`, headers, body, no_stream)
           .pipe(Effect.provideService(HttpClient.HttpClient, client))
         expect(out).toEqual({ ok: true })
         expect(received).toEqual([expected])
@@ -133,7 +135,7 @@ it.effect("test_post_user_agent_does_not_hide_unrelated_forbidden_errors", () =>
       const h = join(tmp_path, "session")
       const client = yield* fetch_client
       const agent = yield* runtime.Agent.make(h).pipe(Effect.provide(agent_layer(h, client)))
-      const exit = yield* providers._post(agent, `http://127.0.0.1:${server.port}`, {}, {}, () => Effect.die("no stream"))
+      const exit = yield* providers._post(agent, `http://127.0.0.1:${server.port}`, {}, {}, no_stream)
         .pipe(Effect.provideService(HttpClient.HttpClient, client), Effect.exit)
       expect(Exit.isFailure(exit)).toBe(true)
       const error = Exit.isFailure(exit) ? exit.cause.reasons[0] : undefined
@@ -202,7 +204,9 @@ it.effect("test_model_list_and_sign_in_requests_pass_the_gateway_check", () =>
   Effect.scoped(Effect.gen(function*() {
     const [url, seen] = yield* gateway()
     const client = yield* fetch_client
-    const listed = yield* auth.get_json(`${url}/v1/models`, "key").pipe(Effect.provideService(HttpClient.HttpClient, client))
+    const listed = yield* auth.get_json(`${url}/v1/models`, "key").pipe(
+      Effect.provideService(HttpClient.HttpClient, client)
+    )
     expect(listed).toEqual({ data: [{ id: "m1" }] })
     const signed = yield* auth.post_form(`${url}/oauth/token`, { grant_type: "refresh_token" }).pipe(
       Effect.provideService(HttpClient.HttpClient, client)
