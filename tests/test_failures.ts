@@ -7,7 +7,9 @@ import * as Exit from "effect/Exit"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
-import { agent_layer, clocked, fetch_client, make_session, meta, serve } from "./fakes.ts"
+import * as tui from "../src/freehand/tui.ts"
+import * as ui from "../src/freehand/ui.ts"
+import { agent_layer, clocked, fetch_client, make_session, meta, say, send_sse, serve, stream_events } from "./fakes.ts"
 import { cli_layer, in_tmp, run_cli } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
@@ -123,6 +125,43 @@ it.effect("test_no_answer_at_all_says_so_without_a_python_repr", () =>
       expect(summary).toContain("connection was refused")
       expect(summary).not.toContain("Error(")
     })
+  ))
+
+it.effect("test_a_reply_cut_off_and_retried_is_on_the_screen_once", () =>
+  temporary((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const hits: Array<number> = []
+      const server = yield* serve(async (request) => {
+        await request.arrayBuffer()
+        hits.push(1)
+        const reply = {
+          id: "r1",
+          status: "completed",
+          model: "fake",
+          usage: { input_tokens: 1, output_tokens: 1 },
+          output: [say("Hello there, the first paragraph.\n\nAnd the second one.")]
+        }
+        const events = stream_events(reply)
+        return send_sse(hits.length === 1 ? events.slice(0, -2) : events)
+      })
+      const log = new tui.ScreenLog(80)
+      const renderer = new ui.Renderer(log, { live: true })
+      renderer.logc = log
+      const h = make_session(tmp_path, `http://127.0.0.1:${server.port}`)
+      const client = yield* fetch_client
+      const run = Effect.gen(function*() {
+        const agent = yield* runtime.Agent.make(h)
+        agent.observer = (kind, data) => renderer.observe(kind, data)
+        return yield* agent.run()
+      }).pipe(Effect.provide(agent_layer(h, client)))
+      const [exit] = yield* clocked(run)
+      expect(Exit.isSuccess(exit) && exit.value).toBe(0)
+      renderer.close_line()
+      const shown = log.text().join("\n")
+      expect(hits.length).toBe(2)
+      expect(shown.split("Hello there").length - 1).toBe(1)
+      expect(renderer.retrying).toBe(null)
+    }))
   ))
 
 it.effect("test_a_message_that_ends_with_a_link_gets_no_full_stop_after_it", () =>

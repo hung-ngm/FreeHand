@@ -870,7 +870,7 @@ build/freehand` and against Python without it.
 
 ### 32a: Terminal interface: the prompt, one turn, streaming, markdown and tool activity
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** `freehand` with no arguments in a terminal opens the terminal interface on the alternate screen: the
 welcome, the log above the input, the input with its rules and footer, one message sent and its turn shown as it
@@ -898,10 +898,10 @@ the terminal on leaving.
 
 **Verify**
 
-- [ ] Translated tests of this part pass, and `bun run check:tests` reports no ticket-32a exemption left.
-- [ ] Pseudo-terminal checks of a first message, a streamed Markdown reply and a run of commands pass against
+- [x] Translated tests of this part pass, and `bun run check:tests` reports no ticket-32a exemption left.
+- [x] Pseudo-terminal checks of a first message, a streamed Markdown reply and a run of commands pass against
   `build/freehand` and against Python.
-- [ ] `bun run check:deps` passes and `build/freehand` compiles for all six targets with the terminal toolkit in it.
+- [x] `bun run check:deps` passes and `build/freehand` compiles for all six targets with the terminal toolkit in it.
 
 ### 32b: Terminal interface: interrupt, queued messages and shell commands
 
@@ -917,7 +917,7 @@ it back; `!` and `!!` shell commands; pasted text and images as placeholders; im
 1. Port the rest of `tui.InputArea`'s editing: paste placeholders, history, the `/` and `@` menus, shell mode,
    Ctrl-G, vim keys, and the queued-message lines of the activity display.
 2. Port `ui.Interactive` interrupt, `shell`, `compose`, `take_back` and `return_pending`.
-3. Port the tests of this part: the 8 exemptions that name ticket 32b; create `tests/test_tui.ts`,
+3. Port the tests of this part: the 9 exemptions that name ticket 32b; create `tests/test_tui.ts`,
    `tests/test_tui_audit.ts` and `tests/test_tui_details.ts`, exempting what 32c and 32d own.
 
 **Verify**
@@ -939,8 +939,8 @@ first-start sign-in and the trust question, `/model`, `/effort`, `/login`, `/log
 **Instructions**
 
 1. Port the pickers of `tui` and the commands of `ui.Interactive`, and `cli.pick_session` and `cli.ask_trust`.
-2. Port the tests of this part: the 11 exemptions that name ticket 32c, the tests of `tests/test_terminal.ts`
-   exempted for 32c, `tests/test_snapshot_repository_terminal.py`, and create `tests/test_tui_fixes.ts`, exempting
+2. Port the tests of this part: the 27 exemptions that name ticket 32c (16 of them in `tests/test_terminal.ts`),
+   `tests/test_snapshot_repository_terminal.py`, and create `tests/test_tui_fixes.ts`, exempting
    what 32d owns.
 
 **Verify**
@@ -961,7 +961,7 @@ blocks, the context-edit slam, and the full screen's scrolling, search, selectio
 **Instructions**
 
 1. Port `style`, `terminal_theme`, the rest of `meter` (the slam and its stage) and the full screen of `tui`
-   (`ScreenLog`, `LogConsole`).
+   (`ScreenLog`, `LogConsole`); 32a has the log, tail and resize parts of `ScreenLog` in `src/freehand/tui.ts`.
 2. Port `meter` and `brand` with `tests/test_meter.py`; ticket 27 left them because only the terminal draws them,
    and 32a ported only the parts the welcome and the footer draw.
 3. Port the tests of this part: `tests/test_terminal_theme.py`, `tests/test_meter.py`, and the tests of

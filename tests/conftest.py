@@ -28,6 +28,8 @@ def pytest_addoption(parser):
                      help="The compiled runtime --impl=binary runs (default: build/freehand-runtime)")
     parser.addoption("--web-binary", type=Path, default=None,
                      help="Serve the browser tests' workbench client from this executable's `web` command")
+    parser.addoption("--terminal-binary", type=Path, default=None,
+                     help="Start this executable in the pseudo-terminal tests instead of `python -m freehand`")
     parser.addoption("--container", metavar="IMAGE", default=None,
                      help="Run the compiled runtime inside this Docker image instead of on the host")
     parser.addoption("--update-expected", action="store_true",
@@ -35,6 +37,10 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    binary = config.getoption("--terminal-binary")
+    if binary is not None:
+        import pty_driver
+        pty_driver.EXECUTABLE = [str(binary.resolve())]
     if config.getoption("--update-expected") and config.getoption("--impl") != "python":
         raise pytest.UsageError("--update-expected records the Python runtime; use it with --impl=python")
 

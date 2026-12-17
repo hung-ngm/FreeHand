@@ -8,6 +8,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
+import * as ui from "../src/freehand/ui.ts"
 import {
   agent_layer,
   call,
@@ -114,6 +115,17 @@ it.effect("test_apple_fm_overflow_is_context_full_and_not_retried", () =>
         expect(posts.length).toBe(1)
       })
     ), { discard: true }))
+
+it.effect("test_status_bar_shows_used_over_window", () =>
+  temporary((tmp_path) => {
+    const h = make_session(tmp_path, "http://127.0.0.1:1", { context_window: 500000, model: "gpt-6.1-sol" })
+    return Effect.gen(function*() {
+      const agent = yield* runtime.Agent.make(h)
+      yield* agent.start()
+      agent.meta.last_context_tokens = 450000
+      expect(ui.status_text(agent)).toContain("context 450.0K/500.0K (90%)")
+    }).pipe(Effect.provide(agent_layer(h, new FakeResponses([]).client)))
+  }))
 
 it("test_every_claude_or_gpt_model_with_a_window_has_a_price", () => {
   const missing = Object.keys(session.CONTEXT_WINDOWS).filter((m) =>

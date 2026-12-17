@@ -204,6 +204,8 @@ jobs:
           uv run --no-sync pytest -q tests/conformance --impl=compare
       - name: The compiled command line passes the ACP SDK smoke check
         run: uv run --no-sync --with agent-client-protocol==0.8.1 python tests/acp_sdk_smoke.py build/freehand
+      - name: The compiled command line passes the terminal interface checks in a pseudo-terminal
+        run: uv run --no-sync pytest -q tests/test_terminal_pty.py --terminal-binary build/freehand
 
   delivery:
     name: Container delivery
@@ -214,8 +216,9 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --os='*' --cpu='*' --libc='*'
       - run: bun run build:runtimes
+      - run: bun run build linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl darwin-arm64 darwin-x64
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked --extra dev --python 3.10
       - run: docker run --privileged --rm tonistiigi/binfmt --install arm64
@@ -229,6 +232,14 @@ jobs:
               docker run --rm freehand-$libc:$arch sh -c \
                 'uname -m; for p in python3 python node bun; do if command -v $p; then exit 1; fi; done'
             done
+          done
+      - name: Each Linux command line starts in its container
+        run: |
+          version=$(bun --print 'require("./package.json").version')
+          for target in x64:amd64:glibc: arm64:arm64:glibc: x64:amd64:musl:-musl arm64:arm64:musl:-musl; do
+            IFS=: read -r arch platform libc suffix <<< "$target"
+            shown=$(docker run --rm -v "$PWD/build:/b" freehand-$libc:$platform /b/freehand-linux-$arch$suffix --version)
+            test "$shown" = "freehand $version"
           done
       - name: Each Linux runtime runs the text-only scenario in its container
         run: |
