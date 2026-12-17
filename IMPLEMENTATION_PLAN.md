@@ -539,7 +539,7 @@ Node or Bun, on glibc and on musl.
 
 ### 21: Maintainer review of model-visible sentences about the runtime source
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** every sentence the model sees that described the Python runtime source is accurate for the binary, each
 approved by the maintainer.
@@ -554,8 +554,8 @@ approved by the maintainer.
 
 **Verify**
 
-- [ ] Every changed sentence has a recorded approval.
-- [ ] The byte-identity check passes with exactly those exceptions and fails if any other model-visible text differs.
+- [x] Every changed sentence has a recorded approval.
+- [x] The byte-identity check passes with exactly those exceptions and fails if any other model-visible text differs.
 
 ### 22: Milestone 1 gate
 
