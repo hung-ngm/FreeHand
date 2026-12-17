@@ -22,6 +22,7 @@ import * as exporter from "./export.ts"
 import { Agent, type AgentServices, base_model, DEFAULT_CONFIG, descriptor } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
 import { validate } from "./runtime/compaction.ts"
+import * as copilot from "./runtime/copilot.ts"
 import * as providers from "./runtime/providers.ts"
 import {
   type Dict,
@@ -52,7 +53,6 @@ import {
   rstrip,
   truthy,
   type_name,
-  unported,
   utf8_decode,
   utf8_error,
   which
@@ -497,7 +497,10 @@ export const credentials_problem = (cfg: Dict): Effect.Effect<string | null, nev
   Effect.gen(function*() {
     const name = py_str(py_or(field(cfg, "provider"), providers.RESPONSES))
     const prov = providers.get(name)
-    if (name === providers.COPILOT) return unported(31, "the GitHub Copilot sign-in check")
+    if (name === providers.COPILOT) {
+      if (!(yield* copilot.available)) return copilot.INSTALL
+      return (yield* copilot.ready) ? null : "Not signed in with GitHub Copilot. Run `freehand login copilot`."
+    }
     const mode = py_str(py_or(field(cfg, "auth"), "auto"))
     const env = py_str(py_or(providers.key_env(cfg, prov), ""))
     if (mode === "google") return yield* auth.google_problem

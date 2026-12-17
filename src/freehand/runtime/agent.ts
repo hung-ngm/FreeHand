@@ -1244,6 +1244,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       dict_set(this.cfg, "model", model)
       dict_set(this.cfg, "provider", provider)
       dict_update(this.cfg, settings)
+      if (this.provider.close) yield* this.provider.close
       this.provider = _providers.get(provider)
       yield* this.load_prompt()
       this.request_ends = []
@@ -2057,6 +2058,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       const resumed = yield* this.load_state()
       this.state_loaded = true
       yield* this.load_config()
+      if (this.provider.close) yield* this.provider.close
       this.provider = _providers.get(field(this.cfg, "provider"))
       yield* this.load_prompt()
       const fs = yield* FileSystem.FileSystem

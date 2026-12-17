@@ -823,7 +823,7 @@ through the daemon. Servers are still reached from bash and never become model t
 
 ### 31: Copilot
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** Copilot works as a provider without Python installed.
 
@@ -840,8 +840,8 @@ through the daemon. Servers are still reached from bash and never become model t
 
 **Verify**
 
-- [ ] Translated Copilot tests and the SDK contract test pass.
-- [ ] `bun run check:deps` passes: the SDK is not imported from the runtime.
+- [x] Translated Copilot tests and the SDK contract test pass.
+- [x] `bun run check:deps` passes: the SDK is not imported from the runtime.
 
 ### 32: Terminal interface
 
