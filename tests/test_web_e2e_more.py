@@ -33,15 +33,20 @@ def page(chrome_binary):
         p.close()
 
 
-def serve(tmp_path, url, page, before=None):
+def serve(tmp_path, url, page, before=None, request=None):
     """The page of a server on *tmp_path*, its model at *url*; *before*: a script run in the page before its own."""
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
     session.save_setting("api_base", url)
     session.set_trust(tmp_path, True)
+    if request is not None and request.config.getoption("--web-binary"):
+        address, httpd = e2e._serve(tmp_path, request)
+        hub = None
+    else:
+        httpd, hub = server.make_server(tmp_path, 0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        address = server.address(httpd, hub)
     if before:
         page.call("Page.addScriptToEvaluateOnNewDocument", {"source": before})
-    page.navigate(server.address(httpd, hub))
+    page.navigate(address)
     page.wait_for("typeof view !== 'undefined' && Boolean(view.overview)"
                   " && Boolean(document.querySelector('#log .welcome'))"
                   " && [...document.querySelectorAll('#log .welcome img')].filter(i => i.checkVisibility())"
@@ -355,9 +360,10 @@ class Stalls:
         self.httpd.server_close()
 
 
-def test_a_reply_stopped_midway_stays_and_the_model_goes_on_from_it(tmp_path, isolated_home, page):
+def test_a_reply_stopped_midway_stays_and_the_model_goes_on_from_it(tmp_path, isolated_home, page,
+                                                                    request):
     srv = Stalls()
-    httpd, hub = serve(tmp_path, srv.url, page)
+    httpd, hub = serve(tmp_path, srv.url, page, request=request)
     try:
         send(page, "tell me")
         page.wait_for("document.body.innerText.includes('Half of a reply')")
@@ -695,7 +701,8 @@ def test_a_message_sent_while_a_chosen_project_loads_goes_there_and_its_conversa
         stop(httpd, srv)
 
 
-def test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered(tmp_path, isolated_home, page):
+def test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered(tmp_path, isolated_home, page,
+                                                                      request):
     entered, release = threading.Event(), threading.Event()
 
     def held(body):
@@ -704,7 +711,7 @@ def test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered(tmp_path, 
         return [call("bash", 1, command="echo hi")]
 
     srv = FakeResponses([held, [say("Saw the screenshot.")]])
-    httpd, hub = serve(tmp_path, srv.url, page)
+    httpd, hub = serve(tmp_path, srv.url, page, request=request)
     try:
         send(page, "start")
         assert entered.wait(10)
@@ -733,9 +740,10 @@ def test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered(tmp_path, 
         stop(httpd, srv)
 
 
-def test_stopping_returns_a_queued_image_to_the_composer(tmp_path, isolated_home, page):
+def test_stopping_returns_a_queued_image_to_the_composer(tmp_path, isolated_home, page,
+                                                         request):
     srv = FakeResponses([[call("bash", 1, command="echo begun; sleep 30")]])
-    httpd, hub = serve(tmp_path, srv.url, page)
+    httpd, hub = serve(tmp_path, srv.url, page, request=request)
     try:
         send(page, "wait")
         page.wait_for("Boolean(document.querySelector('[data-kind=tool].running'))")

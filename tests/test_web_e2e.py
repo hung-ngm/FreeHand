@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,6 +27,7 @@ from browser_ui import review_screenshots
 from fakes import FakeResponses, call, say
 from freehand import server, session
 from freehand.runtime import providers, wsclient
+from test_server import BinaryClient
 
 
 def _find_chrome() -> str | None:
@@ -655,14 +657,24 @@ def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isola
         httpd.server_close()
 
 
-def test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed(tmp_path, isolated_home, chrome_page):
-    srv = FakeResponses([[call("bash", 1, command="sleep 30")]])
+def _serve(tmp_path, request):
+    binary = request.config.getoption("--web-binary")
+    if binary:
+        session.save_setting("session_titles", "off")
+        c = BinaryClient(tmp_path, binary.resolve())
+        return c.address(), SimpleNamespace(shutdown=c.close, server_close=lambda: None)
     httpd, hub = server.make_server(tmp_path, 0)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return server.address(httpd, hub), httpd
+
+
+def test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed(tmp_path, isolated_home, chrome_page,
+                                                                          request):
+    srv = FakeResponses([[call("bash", 1, command="sleep 30")]])
+    address, httpd = _serve(tmp_path, request)
     try:
         session.save_setting("api_base", srv.url)
         session.set_trust(tmp_path, True)
-        address = server.address(httpd, hub)
         chrome_page.navigate(address)
         chrome_page.wait_for("Boolean(view.overview && view.overview.version)")
         chrome_page.eval("""(() => {
@@ -737,12 +749,16 @@ def _type(page, text):
     page.call("Input.insertText", {"text": text})
 
 
-def _serve_page(tmp_path, srv, chrome_page):
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+def _serve_page(tmp_path, srv, chrome_page, request=None):
     session.save_setting("api_base", srv.url)
     session.set_trust(tmp_path, True)
-    chrome_page.navigate(server.address(httpd, hub))
+    if request is not None:
+        address, httpd = _serve(tmp_path, request)
+    else:
+        httpd, hub = server.make_server(tmp_path, 0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        address = server.address(httpd, hub)
+    chrome_page.navigate(address)
     chrome_page.wait_for("Boolean(view.overview && view.overview.version)")
     return httpd
 
@@ -852,9 +868,10 @@ def test_web_e2e_unsent_and_rewound_messages_come_back_without_replacing_the_inp
         srv.close()
 
 
-def test_web_e2e_a_queued_message_is_taken_back_before_the_model_reads_it(tmp_path, isolated_home, chrome_page):
+def test_web_e2e_a_queued_message_is_taken_back_before_the_model_reads_it(tmp_path, isolated_home, chrome_page,
+                                                                         request):
     srv = FakeResponses([[call("bash", 1, command="sleep 6")], [say("done")]])
-    httpd = _serve_page(tmp_path, srv, chrome_page)
+    httpd = _serve_page(tmp_path, srv, chrome_page, request)
     try:
         _type(chrome_page, "wait a while")
         _press(chrome_page, "Enter", 13)
