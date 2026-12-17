@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest"
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { type Dirent, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import * as Effect from "effect/Effect"
@@ -198,10 +198,15 @@ live("test_a_nested_repository_with_no_commit_yet_is_left_out_and_undo_stays_on"
 const objects_in = (git_dir: string): number => {
   let n = 0
   const walk = (dir: string) => {
-    for (const name of readdirSync(dir)) {
-      const path = join(dir, name)
-      if (statSync(path).isDirectory()) walk(path)
-      else if (basename(dir).length === 2) n += 1
+    let entries: Array<Dirent> = []
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) walk(join(dir, entry.name))
+      else if (entry.isFile() && basename(dir).length === 2) n += 1
     }
   }
   walk(join(git_dir, "objects"))
