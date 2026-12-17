@@ -1,0 +1,4 @@
+<session 1> · 1 requests (0 failed) · 0 context edits · trace <size> MB
+   #  turn  items   new  outcome
+   1     1      1     1  ok · 1,000 in, 50 out
+freehand trace ID --request N prints a request exactly as sent; --verify checks them all.

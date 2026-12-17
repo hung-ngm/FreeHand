@@ -1,0 +1,4 @@
+usage: freehand sessions [-h] [--all] [--limit LIMIT] [-o OUTPUT] [--html]
+                         [-y]
+                         [{list,export,rm}] [id]
+freehand sessions: error: argument action: invalid choice: 'nope' (choose from 'list', 'export', 'rm')

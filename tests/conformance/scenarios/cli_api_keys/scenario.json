@@ -1,0 +1,83 @@
+{
+ "provider": "responses",
+ "settings": {},
+ "script": [],
+ "invocations": [
+  {
+   "argv": [
+    "status"
+   ]
+  },
+  {
+   "argv": [
+    "login",
+    "openai"
+   ],
+   "stdin": "sk-conformance-openai\n"
+  },
+  {
+   "argv": [
+    "status"
+   ]
+  },
+  {
+   "argv": [
+    "login",
+    "anthropic"
+   ],
+   "stdin": "sk-conformance-anthropic\n"
+  },
+  {
+   "argv": [
+    "logout",
+    "anthropic"
+   ]
+  },
+  {
+   "argv": [
+    "logout",
+    "anthropic"
+   ]
+  },
+  {
+   "argv": [
+    "login",
+    "--key-env",
+    "CUSTOM_KEY"
+   ],
+   "stdin": "custom-value\n"
+  },
+  {
+   "argv": [
+    "logout",
+    "--key-env",
+    "CUSTOM_KEY"
+   ]
+  },
+  {
+   "argv": [
+    "login",
+    "deepseek"
+   ],
+   "stdin": ""
+  },
+  {
+   "argv": [
+    "status"
+   ]
+  },
+  {
+   "argv": [
+    "login",
+    "anthropic",
+    "--default"
+   ],
+   "stdin": "sk-conformance-anthropic\n"
+  },
+  {
+   "argv": [
+    "status"
+   ]
+  }
+ ]
+}

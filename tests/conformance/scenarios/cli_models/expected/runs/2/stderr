@@ -1,0 +1,2 @@
+No Anthropic API key. Save one with `freehand login anthropic`, or set ANTHROPIC_API_KEY.
+(Claude subscriptions cannot be used; Claude models need an API key.)

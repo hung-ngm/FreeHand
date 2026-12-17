@@ -1,0 +1,2 @@
+Saved in <tmp>/home/.freehand/auth.json (only your account can read it). It is used when ANTHROPIC_API_KEY is not set in the environment.
+Use it with `freehand --provider anthropic`, or make it the default: `freehand login anthropic --default`.

@@ -1,0 +1,9 @@
+Freehand <version> check: openai-responses at http://<server>
+  ✓ 2 models listed (sample: gpt-6.1-sol, gpt-6-astra)
+  model for the run: gpt-6.1-sol (reasoning effort low)
+  ✓ agent run: status done after 2 model calls
+  ✓ streaming: 2 completed responses, 13 events
+  ✓ function tool call (bash) accepted and executed
+  ✓ multi-turn tool + status round trip accepted (2 model calls)
+  tokens: input 2,001 (cached 1,800), output 100
+All checks passed.

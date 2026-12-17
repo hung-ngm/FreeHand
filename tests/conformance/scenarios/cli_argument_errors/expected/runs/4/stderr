@@ -1,0 +1,2 @@
+usage: freehand gc [-h] [--days DAYS] [--dry-run]
+freehand gc: error: argument --days: invalid float value: 'x'

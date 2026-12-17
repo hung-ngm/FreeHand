@@ -1,0 +1,2 @@
+Saved in <tmp>/home/.freehand/auth.json (only your account can read it). It is used when CUSTOM_KEY is not set in the environment.
+Name it in the settings that use it: "api_key_env": "CUSTOM_KEY".

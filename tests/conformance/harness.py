@@ -60,7 +60,15 @@ SENT = re.compile(r'"sha":"[0-9a-f]{64}","bytes":\d+')
 SESSION_DIR = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
 CREATED = re.compile(r'("created":\s*")[^"]*"')
 CONTEXT_OS = re.compile(r'(os: )[^"\n\\]+')
+CHECK_DIR = re.compile(r"/(?:private/)?tmp/freehand-check-[^/\\\"]+")
 CONTEXT_DATE = re.compile(r"(date: )\d{4}-\d\d-\d\d")
+UNSEEN_SESSION = re.compile(r'(session_id: |"prompt_cache_key": ")(?:[0-9a-f]{32}|[0-9a-f-]{36})')
+CHECK_VERSION = re.compile(r"^(Freehand )\S+( check: )", re.M)
+DOCTOR_RUNTIME = re.compile(r"^(Freehand )\S+( doctor \()[a-z0-9]+, (?:Python|Bun) [^)]+\)", re.M)
+DOCTOR_HOST = re.compile(r"^(  [✓!] (?:git|shell) +).*$|(clipboard=)[^,]*(, node=)\w+", re.M)
+LOCAL_TIME = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?")
+TOKEN_MINUTES = re.compile(r"(Access token: valid for )\d+( min)")
+TRACE_SIZE = re.compile(r"(trace )\d+\.\d( MB)")
 
 
 class Binary(NamedTuple):
@@ -104,7 +112,8 @@ def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE)
     spec = json.loads((SCENARIOS / name / "scenario.json").read_text(encoding="utf-8"))
     child = Child()
     server = FAKES[spec["provider"]]([child.interrupt if entry == "interrupt" else
-                                      tuple(entry) if isinstance(entry, list) else entry for entry in spec["script"]])
+                                      tuple(entry) if isinstance(entry, list) else entry for entry in spec["script"]],
+                                     **({"models": spec["models"]} if "models" in spec else {}))
     home, work = tmp / "home", tmp / "work"
     freehand = home / ".freehand"
     freehand.mkdir(parents=True)
@@ -113,8 +122,13 @@ def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE)
     (freehand / "config.json").write_text(settings + "\n", encoding="utf-8")
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "FREEHAND_HOME": str(freehand), "LOGNAME": USER,
            "USER": USER, "TZ": "UTC", **spec.get("env", {})}
+    auth = FakeAuth() if "sign_in" in spec else None
+    if auth:
+        signed_in_store(freehand, **spec["sign_in"])
+        env["FREEHAND_AUTH_BASE"] = auth.url
     command = [sys.executable, "-m", "freehand"] if impl == "python" else [str(executable)]
     observed: dict[str, str] = {}
+    seen: dict[str, str | None] = {}
     try:
         for n, invocation in enumerate(spec["invocations"], 1):
             sessions = sorted(path.name for path in (freehand / "sessions").glob("*")) if (
@@ -128,23 +142,35 @@ def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE)
             observed[f"runs/{n}/exit_code"] = f"{child.process.returncode}\n"
             observed[f"runs/{n}/stdout"] = out.decode("utf-8", "backslashreplace")
             observed[f"runs/{n}/stderr"] = err.decode("utf-8", "backslashreplace")
+            for path in sorted((freehand / "sessions").glob("*")) if (freehand / "sessions").is_dir() else []:
+                meta = path / ".state" / "meta.json"
+                found = SESSION_ID.search(meta.read_text(encoding="utf-8")) if meta.exists() else None
+                seen[path.name] = found[1] if found else seen.get(path.name)
     finally:
         child.released.set()
         server.close()
+        if auth:
+            auth.close()
     literals = {str(tmp): "<tmp>", str(tmp.resolve()): "<tmp>", server.url.split("//", 1)[1]: "<server>"}
+    if auth:
+        literals[auth.url.split("//", 1)[1]] = "<auth>"
+        for n, form in enumerate(auth.forms + auth.revoked, 1):
+            observed[f"auth/{n:03d}"] = json.dumps(form, indent=1, sort_keys=True) + "\n"
     ids: dict[str, str] = {}
-    for path in sorted((freehand / "sessions").glob("*")) if (freehand / "sessions").is_dir() else []:
+    for name, sid in seen.items():
+        path = freehand / "sessions" / name
         ids[path.name] = f"<session {len(ids) + 1}>"
         meta = path / ".state" / "meta.json"
         found = SESSION_ID.search(meta.read_text(encoding="utf-8")) if meta.exists() else None
-        if found:
-            literals[found[1]] = literals[str(uuid.UUID(found[1]))] = f"<session_id {len(ids)}>"
+        sid = found[1] if found else sid
+        if sid:
+            literals[sid] = literals[str(uuid.UUID(sid))] = f"<session_id {len(ids)}>"
         transcript = path / "transcript.json"
         if transcript.exists():
             literals[hashlib.sha256(transcript.read_bytes()).hexdigest()] = "<sha256 of transcript.json>"
     literals.update(ids)
     files = {path.relative_to(freehand).as_posix() + ("/" if path.is_dir() else ""): path
-             for path in freehand.rglob("*") if path.name != "config.lock"}
+             for path in freehand.rglob("*") if path.name not in ("config.lock", "auth.lock")}
     observed["files"] = "".join(f"{SESSION_DIR.sub(lambda m: ids.get(m[0], m[0]), entry)}\n"
                                 for entry in sorted(files))
     for n, (path, headers, raw) in enumerate(zip(server.paths, server.headers, server.raw_bodies), 1):
@@ -165,6 +191,13 @@ def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE)
         text = CONTEXT_DATE.sub(r"\1<date>", CONTEXT_OS.sub(r"\1<os>", text))
         if entry.startswith("runs/") or entry.endswith(".state/meta.json"):
             text = META_VERSION.sub(r'\1<version>"', text)
+        if entry.startswith("requests/"):
+            text = UNSEEN_SESSION.sub(r"\1<another session>", text)
+        if entry.startswith("runs/"):
+            text = CHECK_VERSION.sub(r"\1<version>\2", text)
+            text = DOCTOR_RUNTIME.sub(r"\1<version>\2<platform>, <runtime>)", text)
+            text = DOCTOR_HOST.sub(lambda m: f"{m[1]}<host>" if m[1] else f"{m[2]}<host>{m[3]}<host>", text)
+            text = TOKEN_MINUTES.sub(r"\1<minutes>\2", TRACE_SIZE.sub(r"\1<size>\2", LOCAL_TIME.sub("<time>", text)))
         out[ARCHIVE_ID.sub(r"\1xxxxxxxx", entry)] = text
     return out
 
@@ -326,6 +359,7 @@ def normalise(entry: str, text: str, literals: dict[str, str]) -> str:
     text = ARCHIVE_ID.sub(r"\1xxxxxxxx", text)
     text = COMPACTION_ESTIMATES.sub(r"\1<estimate>\2<estimate>", text)
     if entry.startswith("requests/"):
+        text = CHECK_DIR.sub("<check>", text)
         text = FETCH_ACCEPT.sub("", USER_AGENT.sub(r"\1<version>", text))
     if entry == "session/.state/meta.json":
         text = META_VERSION.sub(r'\1<version>"', text)
