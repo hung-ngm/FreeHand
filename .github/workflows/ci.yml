@@ -179,7 +179,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
+        os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -190,6 +190,21 @@ jobs:
       - run: bun run test
       - run: bun run check:deps
       - run: bun run check:tests
+
+  typescript-binary:
+    name: TypeScript executable (${{ matrix.os }})
+    needs: [scope, quality]
+    if: needs.scope.outputs.full == 'true'
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - run: bun install --frozen-lockfile
       - run: bun run build:runtime
       - run: bun run build
       - name: The compiled command line prints the manifest version
@@ -292,7 +307,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [scope, quality, core, browser, runtime-python39, typescript, delivery, install-script, desktop-dependencies]
+    needs: [scope, quality, core, browser, runtime-python39, typescript, typescript-binary, delivery, install-script, desktop-dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

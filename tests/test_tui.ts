@@ -3,6 +3,8 @@ import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import * as exporter from "../src/freehand/export.ts"
+import { Agent } from "../src/freehand/runtime/agent.ts"
+import { dumps } from "../src/freehand/runtime/pycompat.ts"
 import * as inputs from "../src/freehand/inputs.ts"
 import * as session from "../src/freehand/session.ts"
 import * as tui from "../src/freehand/tui.ts"
@@ -100,6 +102,40 @@ it.live("test_html_export_has_messages_commands_output_and_images", () =>
       expect(page).toContain("data:image/png;base64,")
       expect(page).toContain("Model calls")
     })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+it.live("test_replay_keeps_long_replies_and_pasted_context_tags", () =>
+  in_tmp((tmp_path) => {
+    const long_reply = "很长的回答。".repeat(400)
+    const pasted = "这啥\n{\"input\": \"<context>x</context>\\n\\n本机有个项目\"}"
+    const srv = new FakeResponses([[say(long_reply)], [say("ok")]])
+    return Effect.gen(function*() {
+      yield* session.save_setting("api_base", srv.url)
+      const d = yield* session.create(tmp_path, { interactive: true })
+      const agent = yield* Agent.make(d)
+      yield* agent.start()
+      yield* agent.submit("first")
+      yield* agent.submit(pasted)
+      const entries = yield* exporter.timeline(d)
+      expect(entries.filter((e) => e.kind === "assistant").map((e) => e.text)[0]).toBe(long_reply)
+      expect(entries.filter((e) => e.kind === "user").map((e) => e.text).at(-1)).toBe(pasted)
+      const old = dumps({ kind: "tool_call", tool: "finish", args: dumps({ summary: long_reply }).slice(0, 3000), ts: 0,
+        turn: 1 })
+      writeFileSync(join(d, "log", "journal.jsonl"), old + "\n")
+      writeFileSync(join(d, "transcript.json"), dumps({ items: [{ type: "function_call", call_id: "c1", name: "finish",
+        arguments: dumps({ summary: long_reply }) }] }))
+      const restored = (yield* exporter.timeline(d)).filter((e) => e.kind === "finish")[0]!
+      expect(restored.summary).toBe(long_reply)
+      expect(restored.partial).toBeFalsy()
+      writeFileSync(join(d, "transcript.json"), "{\"items\": []}")
+      const cut = (yield* exporter.timeline(d)).filter((e) => e.kind === "finish")[0]!
+      expect(cut.partial).toBeTruthy()
+      expect(long_reply.startsWith(cut.summary as string)).toBe(true)
+      expect((cut.summary as string).length).toBeGreaterThan(400)
+      const [c, out] = text_console(100)
+      yield* new ui.Renderer(c).replay(cut)
+      expect(out.text).toContain("not kept in the log")
+    }).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
   }))
 
 const pick = (raw: string, rows: ReadonlyArray<readonly [string, string]>, options: tui.SelectOptions = {}) => {

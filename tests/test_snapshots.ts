@@ -8,7 +8,8 @@ import { type Dict } from "../src/freehand/runtime/pycompat.ts"
 import { ignores_case, SnapshotConflict, Snapshots } from "../src/freehand/snapshots.ts"
 import { Controller } from "../src/freehand/control.ts"
 import * as session from "../src/freehand/session.ts"
-import { call as tool_call, FakeResponses, say } from "./fakes.ts"
+import { call as tool_call, developer_texts, FakeResponses, say } from "./fakes.ts"
+import { started } from "./repl_driver.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
 import { wait_until } from "./web.ts"
 
@@ -138,6 +139,62 @@ live("test_undo_is_off_in_the_home_directory", (tmp_path) =>
     expect(snaps.disabled).toBeTruthy()
     expect(yield* snaps.checkpoint("x")).toBeNull()
   }).pipe(Effect.provide(layer(tmp_path))))
+
+live("test_undo_command_in_the_repl_restores_files_and_tells_the_model", (tmp_path) => {
+  const work = join(tmp_path, "project")
+  mkdirSync(work)
+  writeFileSync(join(work, "keep.txt"), "original")
+  const srv = new FakeResponses([[tool_call("bash", 1, { command: "echo changed > keep.txt && echo new > added.txt" })],
+    [say("Done.")], [say("Understood.")]])
+  return Effect.scoped(Effect.gen(function*() {
+    const drv = yield* started(work, srv.url)
+    yield* drv.turn("change the files")
+    expect(read(join(work, "keep.txt"))).toBe("changed\n")
+    drv.send("/undo\r")
+    yield* drv.asked("Undo these changes?")
+    expect(drv.out).toContain("Restore the files")
+    drv.send("\x1b[B\r")
+    yield* drv.said("Undone: 2 files restored")
+    yield* drv.turn("what now?")
+    yield* drv.quit()
+    expect(read(join(work, "keep.txt"))).toBe("original")
+    expect(existsSync(join(work, "added.txt"))).toBe(false)
+    expect(drv.out).toMatch(/remove \(added\) +added\.txt/)
+    expect(drv.out).toMatch(/restore +keep\.txt/)
+    const notes = developer_texts(srv.requests[2]!.input as Array<Dict>)
+    expect(notes.some((t) => t.includes("the user undid the file changes") && t.includes("keep.txt"))).toBe(true)
+  })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+})
+
+live("test_undo_in_the_repl_asks_before_overwriting_an_edit_and_the_next_undo_puts_it_back", (tmp_path) => {
+  const work = join(tmp_path, "project")
+  mkdirSync(work)
+  writeFileSync(join(work, "keep.txt"), "original\n")
+  const srv = new FakeResponses([[tool_call("bash", 1, { command: "echo changed > keep.txt" })], [say("Done.")],
+    [say("Understood.")]])
+  return Effect.scoped(Effect.gen(function*() {
+    const drv = yield* started(work, srv.url)
+    yield* drv.turn("change the file")
+    writeFileSync(join(work, "keep.txt"), "mine\n")
+    drv.send("/undo\r")
+    yield* drv.asked("Undo these changes?")
+    drv.send("\x1b[B\r")
+    yield* drv.asked("Overwrite those changes too?")
+    expect(drv.out).toContain("keep.txt changed after the agent edited it, in the same places")
+    drv.send("\x1b[B\r")
+    yield* drv.said("Undone: 1 file restored")
+    expect(read(join(work, "keep.txt"))).toBe("original\n")
+    drv.send("/undo\r")
+    yield* drv.asked("Put back your changes to keep.txt that the rewind replaced?")
+    drv.send("\x1b[B\r")
+    yield* drv.said("Put back 1 file")
+    yield* drv.turn("what now?")
+    yield* drv.quit()
+    expect(read(join(work, "keep.txt"))).toBe("mine\n")
+    const notes = developer_texts(srv.requests[2]!.input as Array<Dict>)
+    expect(notes.some((t) => t.includes("put back their own changes to these files: keep.txt"))).toBe(true)
+  })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+})
 
 live("test_large_files_and_what_can_be_made_again_are_left_out_and_stay_out", (tmp_path) =>
   Effect.gen(function*() {

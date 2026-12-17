@@ -1,28 +1,13 @@
 import { describe, expect } from "@effect/vitest"
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import type { Controller } from "../src/freehand/control.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
-import { advance, contents, conversation, message, repository } from "./repositories.ts"
-import { call, live_project as live, post, type Served } from "./web.ts"
+import { contents, nested_turn } from "./repositories.ts"
+import { call, live_project as live, post } from "./web.ts"
 
 const sid_of = (c: Controller) => c.dir.slice(c.dir.lastIndexOf("/") + 1)
-
-const nested_turn = (s: Served) =>
-  Effect.gen(function*() {
-    const c = yield* conversation(s)
-    writeFileSync(join(c.cwd, "homepage.html"), "<h1>Original homepage</h1>\n")
-    repository(join(c.cwd, "tools", "helper"))
-    const commit = yield* message(c, "Update the homepage and commit changes in tools/helper")
-    writeFileSync(join(c.cwd, "homepage.html"), "<h1>Updated homepage</h1>\n")
-    advance(join(c.cwd, "tools", "helper"))
-    const changes = yield* c.snaps.diff(commit, null, 0)
-    yield* c.snaps.finish(commit, String(changes.to))
-    yield* c.agent.journal("changes", { files: changes.files, commit, to: changes.to })
-    yield* c.mine()
-    return c
-  })
 
 describe("test_restore_api_reports_the_protected_path_without_partial_changes", () => {
   const cases: Array<readonly [string, Dict]> = [

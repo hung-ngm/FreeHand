@@ -10,6 +10,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
+import * as exporter from "../src/freehand/export.ts"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
 import * as progress from "../src/freehand/runtime/progress.ts"
@@ -452,6 +453,35 @@ it("test_replies_render_as_markdown_blocks", () => {
   expect(text.indexOf("x = 1")).toBeLessThan(text.indexOf("y = 2"))
   expect(text.indexOf("y = 2")).toBeLessThan(text.indexOf("after"))
 })
+
+it.live("test_esc_esc_rewinds_the_conversation_and_the_files_to_before_a_message", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[say("one")], [call("bash", 1, { command: "echo hi > made.txt" })], [say("two")]])
+    const work = join(tmp_path, "work")
+    mkdirSync(work)
+    return Effect.scoped(Effect.gen(function*() {
+      const drv = yield* started_terminal(work, srv.url)
+      const d = drv.app.dir
+      yield* drv.turn("first message")
+      yield* drv.turn("second message")
+      expect(existsSync(join(work, "made.txt"))).toBe(true)
+      drv.send("\x1b\x1b")
+      yield* drv.asked("Rewind")
+      drv.send("\r")
+      yield* drv.asked("Rewind to before “second message”")
+      drv.send("\r")
+      yield* wait_until(() => drv.app.reading && drv.input.text === "second message", "the message back in the input")
+      const texts = drv.app.agent.items.map(ui.user_item_text)
+      drv.send("\x15")
+      expect(yield* drv.quit()).toBe(0)
+      expect(existsSync(join(work, "made.txt"))).toBe(false)
+      expect(texts.some((t) => t.includes("first message"))).toBe(true)
+      expect(texts.some((t) => t.includes("second message"))).toBe(false)
+      const users = (yield* exporter.timeline(d)).filter((e) => e.kind === "user").map((e) => e.text)
+      expect(users).toEqual(["first message"])
+      expect(drv.out).toContain("Rewound to before “second message”")
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
 
 it.live("test_the_terminal_names_a_session_after_its_first_exchange", () =>
   in_tmp((tmp_path) => {

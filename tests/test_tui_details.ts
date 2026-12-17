@@ -161,6 +161,26 @@ it.live("test_up_on_an_empty_input_takes_back_a_queued_message_before_the_model_
     })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
   }))
 
+it.live("test_ctrl_r_searches_what_was_sent_and_puts_the_pick_in_the_input", () =>
+  with_model([[say("one")], [say("two")]], (drv) =>
+    Effect.gen(function*() {
+      yield* drv.turn("fix the parser")
+      yield* drv.turn("write the docs")
+      drv.send("half typed")
+      yield* wait_until(() => drv.input.text === "half typed", "the typing")
+      drv.send("\x12")
+      yield* drv.asked("Search what you sent")
+      drv.send("pars\r")
+      yield* wait_until(() => drv.app.reading && drv.input.text === "fix the parser", "the pick")
+      expect(drv.app.area.buffer.history.strings()).toContain("half typed")
+      drv.send("\x12")
+      yield* drv.asked("Search what you sent")
+      drv.send("\x1b")
+      yield* wait_until(() => drv.app.reading && drv.input.text === "fix the parser", "the input back")
+      yield* clear(drv)
+      yield* drv.quit()
+    })))
+
 it.live("test_ctrl_g_writes_the_message_in_the_editor_and_shift_enter_is_a_new_line", () =>
   with_model([], (drv) =>
     Effect.gen(function*() {

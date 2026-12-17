@@ -1,6 +1,6 @@
 """The full screen as a person sees it: the first message, a reply in Markdown, a run of commands, stopping a turn,
-a message typed while the model works, shell commands, the first-start sign-in, the model picker and the question
-whether to trust a folder.
+a message typed while the model works, shell commands, the first-start sign-in, the model picker, the question
+whether to trust a folder and resuming a session.
 With --terminal-binary these run the compiled executable instead of `python -m freehand`."""
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from pty_driver import Pty, environment
 def terminal(tmp_path, isolated_home):
     opened = []
 
-    def start(script, cols=100, rows=30, models=None, trusted=True, key="sk-test", local=True):
+    def start(script, cols=100, rows=30, models=None, trusted=True, key="sk-test", local=True, args=()):
         work = tmp_path / "work"
         work.mkdir(exist_ok=True)
         (work / "a.txt").write_text("alpha\n")
@@ -31,7 +31,7 @@ def terminal(tmp_path, isolated_home):
         if trusted:
             session.set_trust(work, True)
         keys = {"OPENAI_API_KEY": key} if key else {}
-        term = Pty([], work, environment(tmp_path, isolated_home, **keys), cols=cols, rows=rows)
+        term = Pty(list(args), work, environment(tmp_path, isolated_home, **keys), cols=cols, rows=rows)
         opened.append((term, srv))
         return term, srv
 
@@ -209,3 +209,32 @@ def test_esc_at_the_trust_question_leaves_without_a_session(terminal, tmp_path, 
     assert term.wait_exit() == 0
     assert session.trust(tmp_path / "work") is None
     assert not list((isolated_home / "sessions").glob("*"))
+
+
+def test_continue_replays_the_last_session_and_resume_switches_to_an_earlier_one(terminal):
+    servers = {}
+    for fruit, later in (("apples", "Back to apples."), ("pears", "unused")):
+        term, servers[fruit] = terminal([[say(f"Reply about {fruit}.")], [say(later)]])
+        term.wait_shown("Ask anything")
+        term.send(f"tell me about {fruit}\r")
+        term.wait_shown(f"Reply about {fruit}.")
+        quit_cleanly(term)
+    term, _ = terminal([], args=["-c"])
+    term.wait_shown("Reply about pears.")
+    term.wait_shown("Resumed ·")
+    shown = term.shown
+    assert "› tell me about pears" in shown and "apples" not in shown
+    term.wait_shown("? for shortcuts")
+    term.send("/resume\r")
+    term.wait_shown("Resume a session")
+    term.wait_shown("❯ tell me about apples  just now · 1 call")
+    assert "pears  just now" not in term.shown
+    term.send("\r")
+    term.wait_shown("Reply about apples.")
+    term.wait_shown("? for shortcuts")
+    term.send("and now?\r")
+    term.wait_shown("Back to apples.")
+    quit_cleanly(term)
+    sent = json.dumps(servers["apples"].requests[1]["input"])
+    assert "tell me about apples" in sent and "and now?" in sent and "pears" not in sent
+    assert len(servers["pears"].requests) == 1
