@@ -41,6 +41,7 @@ class FakeResponsesWS:
     def __init__(self, script, refuse=None):
         self.script = list(script)
         self.creates: list[dict] = []          # every response.create body
+        self.raw_creates: list[bytes] = []
         self.steers: list[dict] = []
         self.http: list[dict] = []             # bodies POSTed over HTTP (the fallback)
         self.holding = threading.Event()       # a held response is waiting for a steer
@@ -89,7 +90,10 @@ class FakeResponsesWS:
                             if op == 8:
                                 break
                             if op == 1:
-                                inbox.put(json.loads(data))
+                                msg = json.loads(data)
+                                if isinstance(msg, dict) and msg.get("type") == "response.create":
+                                    srv.raw_creates.append(data)
+                                inbox.put(msg)
                     except Exception:  # noqa: BLE001
                         inbox.put(None)
                 threading.Thread(target=reader, daemon=True).start()
