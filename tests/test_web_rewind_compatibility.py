@@ -4,8 +4,7 @@ from __future__ import annotations
 import pytest
 
 from browser_ui import click
-from test_rewind_preview import conversation, message
-from test_server import project as project_fixture
+from test_rewind_preview import conversation, message, project as project_fixture
 from test_web_workbench import start
 import test_web_e2e as e2e
 

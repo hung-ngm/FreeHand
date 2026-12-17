@@ -1,14 +1,50 @@
 """The confirmation previews only the files that the existing ownership-checked rewind can restore."""
+import json
+from pathlib import Path
 import threading
 
-from freehand import session
-from test_server import project as project_fixture
+import pytest
 
-project = project_fixture
+from freehand import session
+from freehand.runtime.agent import Agent
+from freehand.snapshots import Snapshots
+from test_server import BinaryClient, Client
+
+
+@pytest.fixture()
+def project(tmp_path, request):
+    binary = request.config.getoption("--web-binary")
+    c = BinaryClient(tmp_path / "project", binary.resolve()) if binary else Client(tmp_path / "project")
+    yield c
+    c.close()
+
+
+class OpenedLater:
+    def __init__(self, client):
+        self.dir = session.create(client.hub.cwd, interactive=True, web=True)
+        self.cwd = Path(session.info(self.dir)["cwd"])
+        self.agent = Agent(self.dir)
+        self.agent.log_to_stderr = False
+        self.agent.start()
+        self.snaps = Snapshots(self.dir, self.cwd)
+
+    def messages(self):
+        try:
+            return json.loads((self.dir / "messages.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return []
+
+    def save_messages(self, records):
+        session._atomic_write_json(self.dir / "messages.json", records)
+
+    def mine(self):
+        self.agent.save_meta()
 
 
 def conversation(client):
     session.set_trust(client.hub.cwd, True)
+    if isinstance(client, BinaryClient):
+        return OpenedLater(client)
     sid = client.request('/api/sessions', {})[1]['id']
     return client.hub.controller(sid)
 

@@ -708,7 +708,7 @@ watch its output, and see session titles and suggestions appear.
 
 ### 26: Snapshots, undo, rewind, branch and the workbench
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** file snapshots are taken around tool calls, and undo, rewind and branch restore files as today; the
 workbench and its Git operations work.
@@ -726,8 +726,8 @@ workbench and its Git operations work.
 
 **Verify**
 
-- [ ] Translated snapshot, Git flow and workbench tests pass.
-- [ ] The real-browser tests for rewind, snapshot repositories, the branch picker and the workbench pass.
+- [x] Translated snapshot, Git flow and workbench tests pass.
+- [x] The real-browser tests for rewind, snapshot repositories, the branch picker and the workbench pass.
 
 ### 27: Command line: sign-in, models and maintenance commands
 
@@ -748,6 +748,10 @@ and `check` work as today, including Google sign-in.
 4. Port the parts of the sign-in module that only these commands use: the browser sign-in, sign-out, model listing,
    the host ID, saving an API key, and the Google sign-in checks (`google_problem` and the files it reads). Port
    with them the tests of `tests/test_auth.py` and `tests/test_vertex.py` that ticket 13 left exempt.
+5. Port the workbench's Service health, usage, tasks, workspaces, trash, advanced settings, skills and saved API key
+   routes, which ticket 26 left as `unported(27)`, and drop the `--deselect` of
+   `test_web_workbench.py::test_context_settings_are_opt_in` and `test_web_workbench.py::test_activity_shows_what_runs`
+   from Browser shard 1.
 
 **Verify**
 
@@ -771,6 +775,9 @@ previews, usage, and model and connection settings.
 2. Choose the image library to replace Pillow: prefer pure JavaScript or WebAssembly. Confirm it compiles into the
    executable on all six targets and reproduces today's output dimensions and formats. Record the choice in a short
    ADR.
+3. Drop the `--deselect` of `test_web_workbench.py::test_workbench_panels_file_csv_git` and
+   `test_web_workbench.py::test_terminal_does_not_send_model_messages` from Browser shard 1; they need the file
+   preview and terminals, and the panels test also needs ticket 27's routes.
 
 **Verify**
 

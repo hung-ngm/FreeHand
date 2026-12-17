@@ -141,7 +141,12 @@ jobs:
             "tests/test_web_e2e_more.py::test_a_reply_stopped_midway_stays_and_the_model_goes_on_from_it" \
             "tests/test_web_e2e_more.py::test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered" \
             "tests/test_web_e2e_more.py::test_stopping_returns_a_queued_image_to_the_composer" \
-            --deselect "tests/test_web_notices.py::test_rewind_refreshes_stale_busy_state_after_stop" \
+            tests/test_web_rewind_compatibility.py tests/test_web_snapshot_repositories.py \
+            tests/test_web_branch_picker.py tests/test_web_workbench.py \
+            --deselect "tests/test_web_workbench.py::test_workbench_panels_file_csv_git" \
+            --deselect "tests/test_web_workbench.py::test_terminal_does_not_send_model_messages" \
+            --deselect "tests/test_web_workbench.py::test_context_settings_are_opt_in" \
+            --deselect "tests/test_web_workbench.py::test_activity_shows_what_runs" \
             --require-browser --web-binary build/freehand -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
