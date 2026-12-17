@@ -852,10 +852,8 @@ it.live("test_a_model_that_another_api_serves_is_picked_through_the_gateway", ()
   in_tmp((tmp_path) => {
     const gpt = new FakeResponses([[say("GPT here.")]])
     const claude = new FakeAnthropic([[anthropic_text("Claude here.")]])
-    const claude2 = new FakeAnthropic([[anthropic_text("Opus in a fresh session.")]])
-    let anthropic = claude
     const client = HttpClient.make((request, url) =>
-      url.pathname.endsWith("/messages") ? anthropic.client.execute(request) : gpt.client.execute(request)
+      url.pathname.endsWith("/messages") ? claude.client.execute(request) : gpt.client.execute(request)
     )
     return Effect.scoped(Effect.gen(function*() {
       yield* session.save_setting("session_titles", "off")
@@ -884,8 +882,20 @@ it.live("test_a_model_that_another_api_serves_is_picked_through_the_gateway", ()
       const dir = join(yield* session.sessions_dir, sid)
       const saved = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as Dict
       expect([saved.provider, saved.api_base]).toEqual(["anthropic", claude.url])
+    })).pipe(Effect.provide(cli_layer(tmp_path, client, { GW_KEY: "k" })))
+  }))
 
-      anthropic = claude2
+it.live("test_a_model_that_another_api_serves_is_picked_through_the_gateway_in_a_fresh_session", () =>
+  in_tmp((tmp_path) => {
+    const gpt = new FakeResponses([])
+    const claude2 = new FakeAnthropic([[anthropic_text("Opus in a fresh session.")]])
+    const client = HttpClient.make((request, url) =>
+      url.pathname.endsWith("/messages") ? claude2.client.execute(request) : gpt.client.execute(request)
+    )
+    return Effect.scoped(Effect.gen(function*() {
+      yield* session.save_setting("session_titles", "off")
+      yield* session.set_trust(tmp_path, true)
+      const s = yield* start(tmp_path)
       yield* session.save_setting("gateway", {
         api_base: "http://127.0.0.1:18765/v1",
         api_key_env: "GW_KEY",
