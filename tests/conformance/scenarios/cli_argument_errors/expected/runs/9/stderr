@@ -1,4 +1,4 @@
 usage: freehand models [-h]
                        [--provider {openai-responses,openai-chat,anthropic,copilot}]
                        [--sync] [--catalog-url CATALOG_URL]
-freehand models: error: argument --provider: invalid choice: 'nope' (choose from 'openai-responses', 'openai-chat', 'anthropic', 'copilot')
+freehand models: error: argument --provider: invalid choice: 'nope' (choose from openai-responses, openai-chat, anthropic, copilot)

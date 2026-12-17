@@ -3,4 +3,4 @@ usage: freehand check [-h]
                       [--api-base API_BASE] [--api-key-env API_KEY_ENV]
                       [--model MODEL] [--effort {low,medium,high}]
                       [{openai,anthropic,openrouter,gemini,deepseek,kimi,kimi-cn,qwen,qwen-cn,zai,zhipu,minimax,minimax-cn,xai,groq,mistral,bedrock,bedrock-openai,azure,azure-claude}]
-freehand check: error: argument --effort: invalid choice: 'max' (choose from 'low', 'medium', 'high')
+freehand check: error: argument --effort: invalid choice: 'max' (choose from low, medium, high)

@@ -69,6 +69,8 @@ DOCTOR_HOST = re.compile(r"^(  [✓!] (?:git|shell) +).*$|(clipboard=)[^,]*(, no
 LOCAL_TIME = re.compile(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?")
 TOKEN_MINUTES = re.compile(r"(Access token: valid for )\d+( min)")
 TRACE_SIZE = re.compile(r"(trace )\d+\.\d( MB)")
+CHOICES = re.compile(r"(\(choose from )([^)]*)\)")
+WRAPPED_ELLIPSIS = re.compile(r"\n +\.\.\.$", re.M)
 
 
 class Binary(NamedTuple):
@@ -198,6 +200,7 @@ def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE)
             text = DOCTOR_RUNTIME.sub(r"\1<version>\2<platform>, <runtime>)", text)
             text = DOCTOR_HOST.sub(lambda m: f"{m[1]}<host>" if m[1] else f"{m[2]}<host>{m[3]}<host>", text)
             text = TOKEN_MINUTES.sub(r"\1<minutes>\2", TRACE_SIZE.sub(r"\1<size>\2", LOCAL_TIME.sub("<time>", text)))
+            text = CHOICES.sub(lambda m: m[1] + m[2].replace("'", "") + ")", WRAPPED_ELLIPSIS.sub(" ...", text))
         out[ARCHIVE_ID.sub(r"\1xxxxxxxx", entry)] = text
     return out
 
