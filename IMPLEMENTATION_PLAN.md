@@ -939,9 +939,11 @@ first-start sign-in and the trust question, `/model`, `/effort`, `/login`, `/log
 **Instructions**
 
 1. Port the pickers of `tui` and the commands of `ui.Interactive`, and `cli.pick_session` and `cli.ask_trust`.
-2. Port the tests of this part: the 27 exemptions that name ticket 32c (16 of them in `tests/test_terminal.ts`),
+2. Port the tests of this part: the 35 exemptions that name ticket 32c (16 of them in `tests/test_terminal.ts`),
    `tests/test_snapshot_repository_terminal.py`, and create `tests/test_tui_fixes.ts`, exempting
-   what 32d owns.
+   what 32d owns. Add the `picker=True` cases (a `/theme` picker open when the request fails) to
+   `test_a_failed_request_returns_all_pending_messages_before_the_draft_and_clears_the_inbox` in
+   `tests/test_tui_audit.ts`.
 
 **Verify**
 
