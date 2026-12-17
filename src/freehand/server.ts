@@ -1,9 +1,13 @@
 import { timingSafeEqual } from "node:crypto"
-import { homedir } from "node:os"
+import { accessSync, constants } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { BunHttpServer } from "@effect/platform-bun"
 import * as Cause from "effect/Cause"
 import * as Clock from "effect/Clock"
+import * as Context from "effect/Context"
 import * as Data from "effect/Data"
+import * as Deferred from "effect/Deferred"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpServerRequest from "effect/http/HttpServerRequest"
@@ -13,8 +17,12 @@ import * as Queue from "effect/Queue"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as attachments from "./attachments.ts"
-import { ControlError, Controller, history, IMAGES_MAX } from "./control.ts"
+import { ControlError, Controller, history, ImageRefused, IMAGES_MAX } from "./control.ts"
+import * as export_ from "./export.ts"
+import { HTML_FILES, HTMLPreviews, quote, suffix_of } from "./html_preview.ts"
+import { capture, walk } from "./inputs.ts"
 import * as gitflow from "./gitflow.ts"
 import * as mcp from "./mcp.ts"
 import * as modelicons from "./modelicons.ts"
@@ -32,12 +40,18 @@ import {
   loads,
   path_join,
   py_int,
+  py_len,
+  py_eq,
   py_or,
+  py_repr,
   py_split,
   py_str,
+  py_strip,
   rstrip,
   truthy,
   unported,
+  unquote,
+  urlsplit,
   utf8_decode,
   utf8_encode
 } from "./runtime/pycompat.ts"
@@ -46,7 +60,7 @@ import * as session from "./session.ts"
 import * as ui from "./ui.ts"
 import * as usercommands from "./usercommands.ts"
 import { web_files } from "./web_assets.ts" with { type: "macro" }
-import { Workbench, WorkbenchError } from "./workbench.ts"
+import { csv_rows, CsvError, in_related_worktree, Workbench, WorkbenchError } from "./workbench.ts"
 import * as workbench_state from "./workbench_state.ts"
 
 export type ServerServices = AgentServices | session.Services
@@ -76,6 +90,7 @@ export const TICKET_TTL_S = 1800.0
 export const TICKET_ROUTES = new Set(["images", "queued-images", "file", "pdf", "events"])
 export const BODY_MAX = 64_000_000
 export const IMAGE_MAX = attachments.OUTPUT_MAX
+export const FILES_MAX = 20000
 export const MAX_LISTED = 60
 export const PICTURE = /^\d{4}\.(png|jpg|gif|webp)$/
 export const PAGE_COMMANDS = ["new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export",
@@ -96,6 +111,7 @@ export const KEYS: Record<string, readonly [string, string, string]> = Object.fr
 
 export class ApiError extends Data.TaggedError("ApiError")<{
   readonly status: number
+  readonly message: string
   readonly payload: Dict
 }> {}
 
@@ -106,7 +122,216 @@ const discovered = <A, R>(effect: Effect.Effect<A, ui.ModelsFailure, R>): Effect
   })
 
 const api_error = (status: number, message: string, code = "error", extra: Dict = {}): ApiError =>
-  new ApiError({ status, payload: { error: message, code, ...extra } })
+  new ApiError({ status, message, payload: { error: message, code, ...extra } })
+
+export const PREVIEW_FILES = new Set([".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff", ".bmp",
+  ".heic"])
+export const OPEN_FILES = new Set([...PREVIEW_FILES, ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".rtf", ".docx",
+  ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".svg"])
+export const EDITOR_FILES = new Set([".txt", ".md", ".markdown", ".json", ".jsonl", ".log", ".csv", ".tsv", ".yaml",
+  ".yml", ".toml", ".ini", ".cfg", ".xml", ".svg", ".css", ".scss", ".less", ".js", ".mjs", ".cjs", ".jsx", ".ts",
+  ".tsx", ".py", ".pyi", ".rb", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".swift", ".kt", ".sh",
+  ".bash", ".zsh", ".sql", ".r", ".vue", ".svelte", ...HTML_FILES])
+export const DOWNLOAD_MAX = 100_000_000
+export const TEXT_PREVIEW_MAX = 2_000_000
+
+export interface Opener {
+  readonly platform: string
+  readonly run: (args: ReadonlyArray<string>) => Effect.Effect<number | null, never, ChildProcessSpawner.ChildProcessSpawner>
+  readonly startfile: (target: string) => Effect.Effect<boolean, never, ChildProcessSpawner.ChildProcessSpawner>
+}
+
+export const Opener = Context.Reference<Opener>("freehand/server/Opener", {
+  defaultValue: () => ({
+    platform: process.platform,
+    run: (args) => Effect.map(capture(args, undefined, 10), (out) => out === null ? null : out.code),
+    startfile: (target) =>
+      Effect.map(capture(["cmd.exe", "/c", "start", "", target], undefined, 10), (out) => out !== null)
+  })
+})
+
+const control_char = (text: string): boolean => [...text].some((ch) => ch.charCodeAt(0) < 32)
+
+const name_of = (path: string): string => path.slice(path.lastIndexOf("/") + 1)
+
+const under = (path: string, root: string): boolean =>
+  path === root || path.startsWith(root.endsWith("/") ? root : root + "/")
+
+export const linked_file = (c: Controller, raw: unknown): Effect.Effect<string, ApiError, AgentServices> =>
+  Effect.gen(function*() {
+    const not_local = api_error(400, "That is not a local file path.")
+    if (typeof raw !== "string" || !raw || control_char(raw)) return yield* Effect.fail(not_local)
+    const windows = process.platform === "win32"
+    let text = raw
+    if (text.toLowerCase().startsWith("file:")) {
+      let url: ReturnType<typeof urlsplit>
+      try {
+        url = urlsplit(text)
+      } catch {
+        return yield* Effect.fail(not_local)
+      }
+      if (!(url.netloc === "" || url.netloc === "localhost") || !url.path.startsWith("/")) {
+        return yield* Effect.fail(not_local)
+      }
+      text = url.path
+      if (windows && /^\/[a-zA-Z]:\//.test(text)) text = text.slice(1)
+    } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(text) && !(windows && /^[a-zA-Z]:[/\\]/.test(text))) {
+      return yield* Effect.fail(not_local)
+    }
+    text = unquote(text)
+    if (text.startsWith("//") || text.startsWith("\\") || control_char(text)) return yield* Effect.fail(not_local)
+    const workdir = yield* c.workdir()
+    const roots = [workdir, yield* session.resolve(c.dir), yield* session.resolve(tmpdir()),
+      yield* session.resolve("/tmp")]
+    const given = yield* expanduser(text)
+    const path = yield* session.resolve(given.startsWith("/") ? given : path_join(workdir, given))
+    if (!roots.some((r) => under(path, r)) && !(yield* in_related_worktree(workdir, path))) {
+      return yield* Effect.fail(api_error(404, "This file is outside the session's working directory, its Git " +
+        "worktrees, and the session or temporary directories."))
+    }
+    const fs = yield* FileSystem.FileSystem
+    const info = yield* Effect.option(fs.stat(path))
+    if (Option.isNone(info) || info.value.type !== "File") {
+      return yield* Effect.fail(api_error(404, "This file no longer exists, or is not a regular file."))
+    }
+    return path
+  })
+
+const executable = (path: string): boolean => {
+  try {
+    accessSync(path, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export const linked_file_info = (path: string): Effect.Effect<Dict> =>
+  Effect.gen(function*() {
+    const opener = yield* Opener
+    const suffix = suffix_of(path).toLowerCase()
+    const name = name_of(path)
+    const can_open = OPEN_FILES.has(suffix) && (process.platform === "win32" || !executable(path))
+    return {
+      path,
+      name,
+      can_open,
+      can_browse: HTML_FILES.has(suffix),
+      can_edit: EDITOR_FILES.has(suffix) || name === "Makefile" || name === "Dockerfile",
+      can_preview: can_open && opener.platform === "darwin" && PREVIEW_FILES.has(suffix),
+      reveal_label: opener.platform === "darwin" ? "Show in Finder" : "Show in folder"
+    }
+  })
+
+const read_most = (path: string, most: number): Effect.Effect<Uint8Array | null, never, FileSystem.FileSystem> =>
+  Effect.scoped(Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const file = yield* fs.open(path, { flag: "r" })
+    return Option.getOrElse(yield* file.readAlloc(most), () => new Uint8Array(0))
+  })).pipe(Effect.orElseSucceed(() => null))
+
+export const file_preview = (path: string): Effect.Effect<Dict, ApiError, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const info = yield* linked_file_info(path)
+    const suffix = suffix_of(path).toLowerCase()
+    const image = [".png", ".jpg", ".jpeg", ".gif", ".webp"].includes(suffix)
+    const refuse = (status: number, message: string) => Effect.fail(api_error(status, message, "error", { file: info }))
+    if ([".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip"].includes(suffix)) {
+      return yield* refuse(415, "This document type has no inline preview. Download it or open it with an app instead.")
+    }
+    const fs = yield* FileSystem.FileSystem
+    const stat = yield* Effect.option(fs.stat(path))
+    if (Option.isNone(stat)) return yield* Effect.fail(api_error(404, "This file could not be found or read."))
+    const size = Number(stat.value.size)
+    if (suffix === ".pdf") {
+      if (size > 30_000_000) return yield* refuse(413, "PDF preview is limited to 30 MB. Use Download or Open in app.")
+      const head = yield* read_most(path, 5)
+      if (head === null) return yield* Effect.fail(api_error(404, "This file could not be found or read."))
+      if (String.fromCharCode(...head) !== "%PDF-") return yield* refuse(415, "This file does not look like a PDF.")
+      return { ...info, kind: "pdf", size }
+    }
+    const limit = image ? IMAGE_MAX : TEXT_PREVIEW_MAX
+    if (size > limit) {
+      return yield* refuse(413, `This file is too large to preview (limit ${Math.floor(limit / 1_000_000)} MB). ` +
+        "Download it or open it with an app instead.")
+    }
+    if (image) return { ...info, kind: "image", size }
+    const data = yield* read_most(path, limit + 1)
+    if (data === null) return yield* Effect.fail(api_error(404, "This file could not be found or read."))
+    if (data.length > limit) return yield* refuse(413, "This file grew beyond the preview limit. Download it instead.")
+    let text: string
+    try {
+      text = utf8_decode(data, "strict").replace(/^\uFEFF/, "")
+    } catch {
+      text = "\u0000"
+    }
+    if ([...text].some((ch) => ch.charCodeAt(0) < 32 && !"\n\r\t\f".includes(ch))) {
+      return yield* refuse(415, "This is a binary file or not UTF-8 text. Download it or open it with an app instead.")
+    }
+    if (suffix === ".csv" || suffix === ".tsv") {
+      let rows: Array<Array<string>>
+      try {
+        rows = csv_rows(text, suffix === ".tsv" ? "\t" : ",")
+      } catch (error) {
+        if (error instanceof CsvError) return yield* refuse(415, "The CSV could not be parsed.")
+        throw error
+      }
+      return { ...info, kind: "csv", size: data.length, rows: rows.slice(0, 1000), cut: rows.length > 1000 }
+    }
+    return { ...info, kind: info.can_browse ? "html" : "text", size: data.length, text }
+  })
+
+const EDITORS: Record<string, string> = { code: "Visual Studio Code", cursor: "Cursor", windsurf: "Windsurf", zed: "Zed" }
+
+export const linked_file_action = (
+  path: string,
+  action: string,
+  browser_url = "",
+  editor = "code"
+): Effect.Effect<void, ApiError, ChildProcessSpawner.ChildProcessSpawner> =>
+  Effect.gen(function*() {
+    const info = yield* linked_file_info(path)
+    const opener = yield* Opener
+    if (!["open", "reveal", "preview", "browser", "editor"].includes(action)) {
+      return yield* Effect.fail(api_error(400, "Unknown file action."))
+    }
+    if (action === "open" && !info.can_open) {
+      return yield* Effect.fail(api_error(415,
+        "This type of file is not opened automatically. Use Show in folder or Download instead."))
+    }
+    if (action === "preview" && !info.can_preview) {
+      return yield* Effect.fail(api_error(415, "Preview is available for PDFs and images on macOS."))
+    }
+    if (action === "browser" && (!info.can_browse || !browser_url)) {
+      return yield* Effect.fail(api_error(415, "Open in browser is available for HTML pages."))
+    }
+    if (action === "editor" && (!info.can_edit || !Object.hasOwn(EDITORS, editor))) {
+      return yield* Effect.fail(api_error(415, "Choose a supported editor and a text or code file."))
+    }
+    const target = action === "browser" ? browser_url : path
+    let args: Array<string>
+    if (action === "editor") {
+      args = opener.platform === "darwin" ? ["/usr/bin/open", "-a", EDITORS[editor]!, path] : [editor, path]
+    } else if (opener.platform === "darwin") {
+      const extra: Record<string, Array<string>> = { reveal: ["-R"], preview: ["-a", "Preview"] }
+      args = ["/usr/bin/open", ...(extra[action] ?? []), target]
+    } else if (opener.platform === "win32") {
+      args = ["explorer.exe", "/select,", path]
+    } else {
+      args = ["xdg-open", action === "reveal" ? path.slice(0, path.lastIndexOf("/")) || "/" : target]
+    }
+    const failed = api_error(409, "The system could not open this file. Use Download or Copy path instead.")
+    if (opener.platform === "win32" && (action === "open" || action === "browser")) {
+      if (!(yield* opener.startfile(target))) return yield* Effect.fail(failed)
+      return
+    }
+    const code = yield* opener.run(args)
+    if (code === null) return yield* Effect.fail(failed)
+    if (code) {
+      return yield* Effect.fail(api_error(409,
+        "The system could not open this file. Check that a suitable application is installed."))
+    }
+  })
 
 export const themed = (page: Uint8Array): Effect.Effect<Uint8Array, never, FileSystem.FileSystem> =>
   Effect.map(session.load_settings, (settings) => {
@@ -150,7 +375,8 @@ export class Hub {
   readonly controllers = new Map<string, Controller>()
   readonly opening = Semaphore.makeUnsafe(1)
   readonly workbench: Workbench
-  readonly signin: Dict = {}
+  readonly html_previews = new HTMLPreviews()
+  signin: Dict = {}
   build = ""
   active = 0
 
@@ -186,6 +412,200 @@ export class Hub {
 
   busy(): boolean {
     return [...this.controllers.values()].some((c) => c.busy)
+  }
+
+  idle_for(): Effect.Effect<number> {
+    return Effect.map(now_s, (now) => {
+      const watched = [...this.controllers.values()].some((c) => c.listeners.length > 0)
+      if (this.busy() || watched || this.workbench.terminals_running()) {
+        this.active = now
+        return 0
+      }
+      return now - this.active
+    })
+  }
+
+  flag(sid: string, name: string, on: boolean): Effect.Effect<void, ApiError, ServerServices> {
+    return Effect.gen({ self: this }, function*() {
+      const c = yield* this.controller(sid)
+      const fs = yield* FileSystem.FileSystem
+      const path = path_join(c.dir, "session.json")
+      const data = loads(utf8_decode(yield* fs.readFile(path).pipe(Effect.orDie))) as Dict
+      if (on) data[name] = true
+      else delete data[name]
+      if (name === "archived" && on) delete data.pinned
+      yield* session._atomic_write_json(path, data)
+      c.emit({ type: "flags", state: yield* c.state() })
+    })
+  }
+
+  search(q: string, limit = 40): Effect.Effect<Array<Dict>, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const needle = py_strip(q).toLowerCase()
+      if (!needle) return []
+      const fs = yield* FileSystem.FileSystem
+      const hits: Array<Dict> = []
+      for (const s of yield* session.all_sessions) {
+        if (!(truthy(field(s, "interactive")) && truthy(field(s, "cwd")))) continue
+        const title = py_str(py_or(field(s, "title"), ""))
+        let line = ""
+        const project = py_str(this.row(s).project)
+        if (!title.toLowerCase().includes(needle) && !project.toLowerCase().includes(needle)) {
+          const d = path_join(yield* session.sessions_dir, py_str(s.id))
+          const raw = yield* Effect.option(fs.readFile(path_join(d, "log/journal.jsonl")))
+          if (Option.isNone(raw)) continue
+          if (!utf8_decode(raw.value).toLowerCase().includes(needle)) continue
+          const said = (yield* export_.timeline(d)).filter((e) => e.kind === "user" || e.kind === "assistant")
+            .map((e) => py_str(py_or(field(e, "text"), "")))
+          line = ""
+          for (const text of said) {
+            const found = session.splitlines(text).find((ln) => ln.toLowerCase().includes(needle))
+            if (found !== undefined) {
+              line = py_strip(found)
+              break
+            }
+          }
+          if (!line) continue
+          const chars = Array.from(line)
+          const at = Array.from(line.toLowerCase().slice(0, line.toLowerCase().indexOf(needle))).length
+          line = (at > 40 ? "\u2026" : "") + chars.slice(Math.max(0, at - 40), at + 80).join("")
+        }
+        hits.push({ ...this.row(s), line })
+        if (hits.length >= limit) break
+      }
+      return hits
+    })
+  }
+
+  found_projects(q: string, cwd: string | null): Effect.Effect<Array<Dict>, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const needle = py_strip(q).toLowerCase()
+      if (!needle) return []
+      return (yield* this.projects(cwd, 10 ** 6))
+        .filter((p) => py_str(p.name).toLowerCase().includes(needle) && !p.missing)
+        .map((p) => ({ path: p.path, name: p.name, count: p.count })).slice(0, 10)
+    })
+  }
+
+  save_key(service: string, key: string, make_default = false): Effect.Effect<void, ApiError, ServerServices> {
+    return Effect.gen({ self: this }, function*() {
+      if (!Object.hasOwn(KEYS, service) || !py_strip(key)) return yield* Effect.fail(api_error(400, "No key was given."))
+      const [, provider, env] = KEYS[service]!
+      const store = yield* auth.Store.make()
+      let others = (yield* Effect.orDie(store.has_login())) || (yield* connections.copilot_ready)
+      for (const [, , name] of Object.values(KEYS)) if (!others && (yield* providers.api_key(name))) others = true
+      const preset = make_default || !others ? yield* Hub.preset(service) : null
+      yield* Effect.orDie(store.set_api_key(env, py_strip(key)))
+      if (preset !== null) yield* Effect.orDie(session.set_default_provider(provider, preset))
+    })
+  }
+
+  use_service(service: string): Effect.Effect<void, ApiError, ServerServices> {
+    return Effect.gen(function*() {
+      if (service === "copilot") {
+        yield* Effect.orDie(session.set_default_provider(providers.COPILOT))
+        return
+      }
+      if (service === "chatgpt") {
+        yield* Effect.orDie(session.set_default_provider(providers.RESPONSES, yield* Hub.preset(service)))
+        return
+      }
+      if (!Object.hasOwn(KEYS, service)) {
+        return yield* Effect.fail(api_error(400, `Unknown service ${py_repr(service)}.`))
+      }
+      yield* Effect.orDie(session.set_default_provider(KEYS[service]![1], yield* Hub.preset(service)))
+    })
+  }
+
+  static preset(service: string): Effect.Effect<Dict, ApiError> {
+    if (service === "chatgpt") return Effect.succeed({ auth: "auto" })
+    if (service === "openai") return Effect.succeed({ auth: "api_key" })
+    return session.service_settings(service).pipe(
+      Effect.mapError((error) => api_error(400, `${error.message} Add it in Settings \u2192 Models.`))
+    )
+  }
+
+  sign_out(service: string): Effect.Effect<void, ApiError, ServerServices> {
+    return Effect.gen(function*() {
+      const store = yield* auth.Store.make()
+      if (Object.hasOwn(KEYS, service)) yield* Effect.orDie(store.set_api_key(KEYS[service]![2], null))
+      else if (service === "copilot") return unported(31, "the Copilot sign-out")
+      else if (service === "chatgpt") yield* auth.logout(store)
+      else return yield* Effect.fail(api_error(400, "There is no such credential."))
+    })
+  }
+
+  sign_in(): Effect.Effect<Dict, never, ServerServices> {
+    return Effect.gen({ self: this }, function*() {
+      const state: Dict = { url: null, error: null, done: false }
+      const ready = yield* Deferred.make<void>()
+      const store = yield* auth.Store.make()
+      this.signin = state
+      yield* Effect.forkDetach(auth.login(store, {
+        open_browser: (url) => Effect.andThen(Effect.sync(() => { state.url = url }), Deferred.succeed(ready, undefined)),
+        notify: () => undefined
+      }).pipe(
+        Effect.andThen(Effect.sync(() => { state.done = true })),
+        Effect.catchCause((cause) => Effect.sync(() => {
+          const error = Cause.squash(cause)
+          state.error = error instanceof Error && error.message ? error.message
+            : error instanceof Error ? error.constructor.name : py_str(error)
+        })),
+        Effect.andThen(Deferred.succeed(ready, undefined))
+      ))
+      yield* Deferred.await(ready).pipe(Effect.timeoutOption(Duration.seconds(20)))
+      const out: Dict = {}
+      for (const k of ["url", "error", "done", "code", "service"]) out[k] = field(state, k)
+      return out
+    })
+  }
+
+  remove(sid: string): Effect.Effect<void, unknown, ServerServices> {
+    return Effect.gen({ self: this }, function*() {
+      const c = yield* this.controller(sid)
+      yield* c.idle()
+      if (yield* c.locked_elsewhere()) {
+        return yield* Effect.fail(api_error(409,
+          "This session is working in another process. Stop it before deleting it."))
+      }
+      const owned = [...this.workbench.terminals.values()].filter((t) => t.owner === sid)
+      if (owned.some((t) => t.poll() === null)) {
+        return yield* Effect.fail(api_error(409, "Close this conversation's integrated terminals before deleting it."))
+      }
+      for (const t of owned) this.workbench.terminals.delete(t.id)
+      c.emit({ type: "deleted" })
+      yield* c.close()
+      this.controllers.delete(sid)
+      const fs = yield* FileSystem.FileSystem
+      const trash = path_join(yield* auth.home, "trash")
+      yield* fs.makeDirectory(trash, { recursive: true }).pipe(Effect.orDie)
+      let target = path_join(trash, sid)
+      if (yield* fs.exists(target).pipe(Effect.orElseSucceed(() => false))) {
+        target = path_join(trash, `${sid}-${Math.floor(yield* now_s)}`)
+      }
+      yield* fs.writeFile(path_join(c.dir, session.TRASHED_AT), new Uint8Array()).pipe(Effect.orDie)
+      yield* fs.rename(c.dir, target).pipe(
+        Effect.catch(() => Effect.andThen(fs.copy(c.dir, target), fs.remove(c.dir, { recursive: true }))),
+        Effect.orDie
+      )
+    })
+  }
+
+  files(cwd: string, q: string): Effect.Effect<Array<string>, never, session.Services> {
+    return Effect.gen(function*() {
+      const out = yield* capture([...session.GIT, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd, 10)
+      let names = out !== null && out.code === 0 ? utf8_decode(out.stdout).split("\0").filter((n) => n) : null
+      if (names === null) {
+        names = yield* walk(cwd, (d) => d.startsWith(".") || d === "node_modules" || d === "__pycache__",
+          FILES_MAX + 1)
+      }
+      const needle = q.toLowerCase()
+      const base = (n: string) => n.slice(n.lastIndexOf("/") + 1).toLowerCase()
+      return names.slice(0, FILES_MAX).filter((n) => n.toLowerCase().includes(needle))
+        .map((n) => [n, Number(!base(n).includes(needle)), Number(!base(n).startsWith(needle)), py_len(n)] as const)
+        .sort((a, b) => a[1] - b[1] || a[2] - b[2] || a[3] - b[3]).map(([n]) => n).slice(0, 30)
+    })
   }
 
   folder(raw: unknown): Effect.Effect<string, ApiError, FileSystem.FileSystem> {
@@ -595,7 +1015,11 @@ export class Hub {
   }
 
   close(): Effect.Effect<void, never, FileSystem.FileSystem> {
-    return Effect.forEach([...this.controllers.values()], (c) => c.close(), { discard: true })
+    return Effect.gen({ self: this }, function*() {
+      yield* Effect.forEach([...this.controllers.values()], (c) => c.close(), { discard: true })
+      yield* this.workbench.close()
+      this.html_previews.close()
+    })
   }
 }
 
@@ -689,10 +1113,16 @@ export const handler = (hub: Hub, port: number): Effect.Effect<
         return json({ error: "This request did not come from Freehand's own page.", code: "forbidden" }, 403)
           .pipe(HttpServerResponse.setHeader("connection", "close"))
       }
-      return yield* recover(Effect.gen(function*() {
+      let refused = false
+      const answer = yield* recover(Effect.gen(function*() {
         const data = yield* body(request)
         return json(yield* post(hub, url.pathname.split("/").filter((p) => p), data))
-      }))
+      }).pipe(Effect.tapError((error) =>
+        Effect.sync(() => {
+          refused = error instanceof ApiError && (error.status === 400 || error.status === 413)
+        })
+      )))
+      return refused ? answer.pipe(HttpServerResponse.setHeader("connection", "close")) : answer
     }
     if (!host_ok) return plain(403, "Not this server's host.\n")
     if (url.pathname.startsWith("/api/model-icons/") && url.pathname.endsWith(".svg")) {
@@ -735,14 +1165,17 @@ const body = (request: HttpServerRequest.HttpServerRequest): Effect.Effect<Dict,
     return data
   })
 
-const LATER_SESSION_GET: Record<string, number> = {
-  "pdf": 28,
-  "file-info": 28,
-  "file-preview": 28,
-  "download": 28,
-  "context": 28,
-  "export": 27
+const strip_ends = (text: string, chars: string): string => {
+  let start = 0
+  let end = text.length
+  while (start < end && chars.includes(text[start]!)) start++
+  while (end > start && chars.includes(text[end - 1]!)) end--
+  return text.slice(start, end)
 }
+
+const read_upto = (path: string, most: number): Effect.Effect<Uint8Array, ApiError, FileSystem.FileSystem> =>
+  Effect.flatMap(read_most(path, most), (data) =>
+    data === null ? Effect.fail(api_error(404, "This file could not be found or read.")) : Effect.succeed(data))
 
 const get = (
   hub: Hub,
@@ -769,7 +1202,12 @@ const get = (
       return json(yield* hub.workbench.get(parts[2]!, query))
     }
     if (at("api", "ping")) {
-      return json({ build: hub.build, version: VERSION, busy: hub.busy(), pid: process.pid })
+      return json({
+        build: hub.build,
+        version: VERSION,
+        busy: hub.busy() || hub.workbench.terminals_running(),
+        pid: process.pid
+      })
     }
     if (at("api", "state")) {
       const limit = /^\d+$/.test(query.projects ?? "") ? Number(query.projects) : MAX_LISTED
@@ -790,7 +1228,33 @@ const get = (
       return json({ commands: yield* hub.commands(yield* hub.location(query), c) })
     }
     if (at("api", "settings")) return json(yield* hub.settings(yield* hub.location(query)))
-    if (at("api", "archived") || at("api", "search") || at("api", "files")) return unported(28, path)
+    if (at("api", "archived")) {
+      const project = query.no_project === "1" ? null : py_str(py_or(query.path, ""))
+      return json({
+        hits: (yield* session.all_sessions).filter((s) =>
+          truthy(field(s, "archived")) && truthy(field(s, "interactive")) && session.project_path(s) === project
+        ).map((s) => hub.row(s))
+      })
+    }
+    if (at("api", "search")) {
+      const q = Array.from(py_str(py_or(query.q, ""))).slice(0, 200).join("")
+      return json({ hits: yield* hub.search(q), projects: yield* hub.found_projects(q, yield* hub.location(query)) })
+    }
+    if (at("api", "files")) {
+      const cwd = yield* hub.location(query)
+      return json({ files: cwd ? yield* hub.files(cwd, query.q ?? "") : [] })
+    }
+    if (session_route && parts[3] === "pdf") {
+      const file = yield* linked_file(yield* hub.controller(parts[2]!), query.path ?? "")
+      const info = yield* file_preview(file)
+      if (info.kind !== "pdf") return yield* Effect.fail(api_error(415, "Not a PDF."))
+      const data = yield* read_upto(file, 30_000_001)
+      if (data.length > 30_000_000) return yield* Effect.fail(api_error(413, "PDF is too large."))
+      return reply(200, data, "application/pdf", {
+        "Content-Disposition": "inline",
+        "Content-Security-Policy": "sandbox; frame-ancestors 'self'"
+      })
+    }
     if (parts.length === 4 && parts[0] === "api" && parts[1] === "mcp" && parts[3] === "tools") {
       return unported(29, "listing an MCP server's tools")
     }
@@ -817,17 +1281,50 @@ const get = (
         "Cache-Control": "private, max-age=86400"
       })
     }
-    if (parts.length === 5 && parts[0] === "api" && parts[1] === "sessions" && parts[3]! in LATER_SESSION_GET) {
-      return unported(LATER_SESSION_GET[parts[3]]!, path)
-    }
-    if (session_route && parts[3]! in LATER_SESSION_GET) return unported(LATER_SESSION_GET[parts[3]!]!, path)
     if (session_route && parts[3] === "file") {
       const c = yield* hub.controller(parts[2]!)
       const found = yield* c.image_file(query.path ?? "").pipe(
-        Effect.catch(() => Effect.fail(api_error(413, "This image is too large to show here.")))
+        Effect.mapError((error: ImageRefused) => api_error(error.status, error.message))
       )
-      if (found === null) return yield* Effect.fail(api_error(404, "No such image."))
       return reply(200, found[0], found[1], { "Cache-Control": "no-store" })
+    }
+    if (session_route && ["file-info", "file-preview", "download"].includes(parts[3]!)) {
+      const file = yield* linked_file(yield* hub.controller(parts[2]!), query.path ?? "")
+      if (parts[3] === "file-info") return json(yield* linked_file_info(file))
+      if (parts[3] === "file-preview") {
+        const info = yield* file_preview(file)
+        if (info.kind === "html") info.preview_url = hub.html_previews.url(file)
+        return json(info)
+      }
+      const fs = yield* FileSystem.FileSystem
+      const too_large = api_error(413, "This file is too large to download here. Use Show in folder instead.")
+      const stat = yield* Effect.option(fs.stat(file))
+      if (Option.isNone(stat)) return yield* Effect.fail(api_error(404, "This file could not be found or read."))
+      if (Number(stat.value.size) > DOWNLOAD_MAX) return yield* Effect.fail(too_large)
+      const data = yield* read_upto(file, DOWNLOAD_MAX + 1)
+      if (data.length > DOWNLOAD_MAX) return yield* Effect.fail(too_large)
+      return reply(200, data, "application/octet-stream", {
+        "Content-Disposition": "attachment; filename=download; filename*=UTF-8''" + quote(name_of(file)),
+        "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'"
+      })
+    }
+    if (session_route && parts[3] === "context") return json((yield* hub.controller(parts[2]!)).context())
+    if (session_route && parts[3] === "export") {
+      const c = yield* hub.controller(parts[2]!)
+      const md = query.format === "md"
+      const text = md ? yield* session.export_markdown(c.dir) : yield* export_.export_html(c.dir)
+      const ext = md ? "md" : "html"
+      const raw_title = py_str(py_or(field(yield* session.info(c.dir), "title"), ""))
+      const cleaned = Array.from(raw_title).filter((ch) => !'\\/:*?"<>|'.includes(ch) && ch.charCodeAt(0) >= 32)
+        .join("").replace(/[\s.]+/g, "-")
+      const title = Array.from(strip_ends(cleaned, "-_")).slice(0, 80).join("")
+      const sid = name_of(c.dir)
+      const plain_name = strip_ends(title.replace(/[^A-Za-z0-9_-]+/g, ""), "-_") || sid
+      const wide = quote(`freehand-${title || sid}.${ext}`)
+      return reply(200, utf8_encode(text), md ? "text/markdown; charset=utf-8" : "text/html; charset=utf-8", {
+        "Content-Disposition": `attachment; filename="freehand-${plain_name}.${ext}"; filename*=UTF-8''${wide}`,
+        "Content-Security-Policy": "sandbox"
+      })
     }
     if (session_route && parts[3] === "changes") {
       const c = yield* hub.controller(parts[2]!)
@@ -917,9 +1414,38 @@ const post = (hub: Hub, parts: Array<string>, data: Dict): Effect.Effect<unknown
       const c = yield* hub.create(yield* hub.location(data), field(data, "worktree"))
       return { id: base_name(c.dir) }
     }
-    if (at("api", "projects") || at("api", "settings") || at("api", "login") || at("api", "provider") ||
-      at("api", "logout")) {
-      return unported(28, parts.join("/"))
+    if (at("api", "projects")) return { path: yield* hub.list_project(field(data, "path"), !truthy(field(data, "remove"))) }
+    if (at("api", "settings")) {
+      const key = py_str(field(data, "key"))
+      const value = field(data, "value")
+      if (!Object.hasOwn(SETTINGS, key) || !SETTINGS[key]!.some((v) => py_eq(v, value)) ||
+        ((key === "progress_updates" || key === "next_question") && value !== null && value !== undefined &&
+          typeof value !== "boolean")) {
+        return yield* Effect.fail(api_error(400, `${key} cannot be set to that here.`))
+      }
+      if (value === null || value === undefined) {
+        const kept = yield* session.read_settings
+        delete kept[key]
+        yield* session.write_settings(kept)
+      } else {
+        yield* session.save_setting(key, value)
+      }
+      return yield* hub.settings(yield* hub.location(data))
+    }
+    if (at("api", "login")) {
+      if (field(data, "service") === "chatgpt") return { signin: yield* hub.sign_in() }
+      if (field(data, "service") === "copilot") return unported(31, "the Copilot sign-in")
+      yield* hub.save_key(py_str(field(data, "service")), py_str(py_or(field(data, "key"), "")),
+        truthy(field(data, "default")))
+      return yield* hub.settings(yield* hub.location(data))
+    }
+    if (at("api", "provider")) {
+      yield* hub.use_service(py_str(py_or(field(data, "service"), "")))
+      return yield* hub.settings(yield* hub.location(data))
+    }
+    if (at("api", "logout")) {
+      yield* hub.sign_out(py_str(field(data, "service")))
+      return yield* hub.settings(yield* hub.location(data))
     }
     if (at("api", "mcp")) return unported(29, "adding an MCP server")
     if (parts.length === 4 && parts[0] === "api" && parts[1] === "sessions") {
@@ -1002,7 +1528,27 @@ const post = (hub: Hub, parts: Array<string>, data: Dict): Effect.Effect<unknown
       if (action === "branch") {
         return { id: base_name(yield* c.branch(py_int(field(data, "n", -1)))) }
       }
-      if (["file-action", "flag", "delete"].includes(action)) return unported(28, `the session action ${action}`)
+      if (action === "file-action") {
+        const file = yield* linked_file(c, field(data, "path", ""))
+        const wanted = py_str(field(data, "action", ""))
+        const url = wanted === "browser" && HTML_FILES.has(suffix_of(file).toLowerCase())
+          ? hub.html_previews.url(file)
+          : ""
+        yield* linked_file_action(file, wanted, url, py_str(field(data, "editor", "code")))
+        return { ok: true }
+      }
+      if (action === "flag") {
+        const name = py_str(field(data, "name"))
+        if (name !== "pinned" && name !== "archived") {
+          return yield* Effect.fail(api_error(400, "A session is pinned or archived."))
+        }
+        yield* hub.flag(parts[2]!, name, truthy(field(data, "on")))
+        return { state: yield* c.state() }
+      }
+      if (action === "delete") {
+        yield* hub.remove(parts[2]!)
+        return { ok: true }
+      }
     }
     return yield* Effect.fail(api_error(404, "Not found."))
   })

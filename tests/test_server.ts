@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { connect } from "node:net"
 import { basename, join } from "node:path"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -10,7 +11,9 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as control from "../src/freehand/control.ts"
 import type { Controller } from "../src/freehand/control.ts"
 import { Agent } from "../src/freehand/runtime/agent.ts"
+import * as auth from "../src/freehand/runtime/auth.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import * as server from "../src/freehand/server.ts"
 import * as session from "../src/freehand/session.ts"
 import { FakeAnthropic, FakeChat, text as anthropic_text } from "./fake_providers.ts"
 import { call as tool_call, FakeResponses, group_alive, say } from "./fakes.ts"
@@ -911,3 +914,567 @@ it.live("test_a_model_that_another_api_serves_is_picked_through_the_gateway", ()
       expect(JSON.stringify(first.messages)).not.toContain("was converted to")
     })).pipe(Effect.provide(cli_layer(tmp_path, client, { GW_KEY: "k" })))
   }))
+
+const DOT = new Uint8Array(Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"))
+
+const fetched = (url: string, init: RequestInit = {}) =>
+  Effect.promise(async () => {
+    const resp = await fetch(url, init)
+    return { status: resp.status, headers: resp.headers, body: new Uint8Array(await resp.arrayBuffer()) }
+  })
+
+const later = (s: Served, seconds: number) => {
+  for (const [ticket, [scope, until]] of s.hub.tickets) s.hub.tickets.set(ticket, [scope, until - seconds])
+}
+
+const served = (tmp_path: string, body: (s: Served) => Effect.Effect<void, unknown, server.ServerServices>) =>
+  Effect.scoped(Effect.gen(function*() {
+    yield* session.save_setting("session_titles", "off")
+    yield* body(yield* start(tmp_path))
+  })).pipe(Effect.provide(cli_layer(tmp_path)))
+
+const with_dot = (s: Served) =>
+  Effect.gen(function*() {
+    yield* session.set_trust(s.hub.cwd, true)
+    writeFileSync(join(s.hub.cwd, "dot.png"), DOT)
+    const made = yield* post(s, "/api/sessions")
+    expect(made.status).toBe(200)
+    return String(made.data.id)
+  })
+
+it.live("test_only_the_page_that_holds_the_token_is_answered", () =>
+  in_tmp((tmp_path) =>
+    served(tmp_path, (s) =>
+      Effect.gen(function*() {
+        expect((yield* call(s, "/api/state", { token: false })).status).toBe(403)
+        expect((yield* call(s, "/api/state", { headers: { Authorization: "Bearer wrong" } })).status).toBe(403)
+        expect(yield* Effect.promise(() => raw_status(s.port,
+          `GET /api/state HTTP/1.1\r\nHost: evil.example:80\r\nAuthorization: Bearer ${s.hub.token}\r\n\r\n`)))
+          .toContain("403")
+        expect((yield* call(s, "/api/trust", { body: { trusted: true }, headers: { Origin: "https://evil.example" } }))
+          .status).toBe(403)
+        expect((yield* call(s, "/api/trust", { body: { trusted: true }, headers: { "Content-Type": "text/plain" } }))
+          .status).toBe(403)
+        expect(yield* session.trust(s.hub.cwd)).toBe(null)
+        const page = yield* fetched(`${s.base}/?token=${s.hub.token}`)
+        expect(Buffer.from(page.body).toString()).toContain("<title>Freehand</title>")
+        expect(page.headers.get("content-security-policy")).toContain("default-src 'self'")
+        expect(page.headers.get("set-cookie")).toBe(null)
+        expect((yield* fetched(`${s.base}/api/state`)).status).toBe(403)
+        expect((yield* call(s, "/api/state")).data.version).toBeTruthy()
+        for (const name of ["/app.js", "/app.css"]) {
+          expect((yield* fetched(s.base + name)).body.length).toBeGreaterThan(0)
+        }
+        expect((yield* fetched(`${s.base}/?token=wrong`)).status).toBe(403)
+      }))))
+
+it.live("test_a_short_lived_ticket_authorizes_only_asset_routes", () =>
+  in_tmp((tmp_path) =>
+    served(tmp_path, (s) =>
+      Effect.gen(function*() {
+        const sid = yield* with_dot(s)
+        const data = (yield* call(s, `/api/sessions/${sid}`)).data
+        const ticket = String(data.asset_ticket)
+        expect(data.asset_ticket_expires_in as number).toBeGreaterThan(0)
+        const image = yield* fetched(`${s.base}/api/sessions/${sid}/file?path=dot.png&ticket=${ticket}`)
+        expect(image.status).toBe(200)
+        expect(image.body.slice(0, 4)).toEqual(DOT.slice(0, 4))
+        for (const path of [`/api/sessions/${sid}/context`, `/api/sessions/${sid}/export`, "/api/state"]) {
+          expect((yield* fetched(`${s.base}${path}?ticket=${ticket}`)).status).toBe(403)
+        }
+        const refused = yield* fetched(`${s.base}/api/trust?ticket=${ticket}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ trusted: true })
+        })
+        expect(refused.status).toBe(403)
+      }))))
+
+it.live("test_a_ticket_expires_and_a_new_one_works", () =>
+  in_tmp((tmp_path) =>
+    served(tmp_path, (s) =>
+      Effect.gen(function*() {
+        const sid = yield* with_dot(s)
+        const ticket = String((yield* call(s, `/api/sessions/${sid}`)).data.asset_ticket)
+        later(s, server.TICKET_TTL_S + 1)
+        expect((yield* fetched(`${s.base}/api/sessions/${sid}/file?path=dot.png&ticket=${ticket}`)).status).toBe(403)
+        const fresh = (yield* call(s, `/api/ticket?scope=${encodeURIComponent(`/api/sessions/${sid}/`)}`))
+        expect(fresh.status).toBe(200)
+        expect(fresh.data.ticket).toBeTruthy()
+        expect(fresh.data.expires_in as number).toBeGreaterThan(0)
+        expect((yield* fetched(`${s.base}/api/sessions/${sid}/file?path=dot.png&ticket=${fresh.data.ticket}`)).status)
+          .toBe(200)
+      }))))
+
+it.live("test_a_held_ticket_is_given_more_time_only_while_it_is_good", () =>
+  in_tmp((tmp_path) =>
+    served(tmp_path, (s) =>
+      Effect.gen(function*() {
+        const sid = yield* with_dot(s)
+        const other = String((yield* post(s, "/api/sessions")).data.id)
+        const ticket = String((yield* call(s, `/api/sessions/${sid}`)).data.asset_ticket)
+        const renew = (id: string) =>
+          Effect.map(call(s, `/api/ticket?scope=${encodeURIComponent(`/api/sessions/${id}/`)}&held=${ticket}`),
+            (got) => got.data.ticket)
+        const status = (id: string) =>
+          Effect.map(fetched(`${s.base}/api/sessions/${id}/file?path=dot.png&ticket=${ticket}`), (got) => got.status)
+        for (let i = 0; i < 3; i++) {
+          later(s, server.TICKET_TTL_S * 0.6)
+          expect(yield* renew(sid)).toBe(ticket)
+          expect(yield* status(sid)).toBe(200)
+        }
+        const scope = encodeURIComponent(`/api/sessions/${sid}/`)
+        expect((yield* fetched(`${s.base}/api/ticket?scope=${scope}&held=${ticket}&ticket=${ticket}`)).status)
+          .toBe(403)
+        expect(yield* renew(other)).not.toBe(ticket)
+        expect(yield* status(other)).toBe(403)
+        expect(yield* status(sid)).toBe(200)
+        later(s, server.TICKET_TTL_S + 1)
+        expect(yield* status(sid)).toBe(403)
+        expect(yield* renew(sid)).not.toBe(ticket)
+        expect(yield* status(sid)).toBe(403)
+      }))))
+
+it.live("test_two_servers_keep_their_tokens_separate", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      mkdirSync(join(tmp_path, "one"))
+      mkdirSync(join(tmp_path, "two"))
+      const first = yield* start(join(tmp_path, "one"))
+      const second = yield* start(join(tmp_path, "two"))
+      for (const c of [first, second]) {
+        const page = yield* fetched(`${c.base}/?token=${c.hub.token}`)
+        expect([page.status, page.headers.get("set-cookie")]).toEqual([200, null])
+      }
+      for (const c of [first, second]) expect((yield* call(c, "/api/state")).data.version).toBeTruthy()
+      const crossed = yield* fetched(`${second.base}/api/state`, {
+        headers: { Authorization: `Bearer ${first.hub.token}` }
+      })
+      expect(crossed.status).toBe(403)
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const cli = join(import.meta.dirname, "../src/freehand/cli.ts")
+      const child = Bun.spawn([process.execPath, cli, "web", "--json"], {
+        cwd: tmp_path,
+        env: { ...process.env, FREEHAND_HOME: join(tmp_path, "freehand-home") },
+        stdout: "pipe",
+        stderr: "pipe"
+      })
+      try {
+        const reader = child.stdout.getReader()
+        let text = ""
+        while (!text.includes("\n")) {
+          const chunk = yield* Effect.promise(() => reader.read())
+          if (chunk.done) break
+          text += Buffer.from(chunk.value).toString()
+        }
+        const started = JSON.parse(text.split("\n")[0]!) as Dict
+        const url = String(started.url)
+        expect(url.startsWith("http://127.0.0.1:") && url.includes("?token=")).toBe(true)
+        const page = Buffer.from((yield* fetched(url)).body).toString()
+        expect(page).toContain("<title>Freehand</title>")
+        const base = url.split("/?")[0]!
+        for (const name of ["app.js", "app.css", "favicon.svg", "logo-on-light.svg", "logo-on-dark.svg"]) {
+          expect(page).toContain(name)
+          const asset = yield* fetched(`${base}/${name}`)
+          expect(asset.status).toBe(200)
+          expect(asset.body.length).toBeGreaterThan(0)
+        }
+        const token = new URL(url).searchParams.get("token")!
+        const state = yield* fetched(`${base}/api/state`, { headers: { Authorization: `Bearer ${token}` } })
+        expect(JSON.parse(Buffer.from(state.body).toString()).cwd).toBe(tmp_path)
+        child.kill("SIGINT")
+        expect(yield* Effect.promise(() => child.exited)).toBe(0)
+      } finally {
+        if (child.exitCode === null) child.kill("SIGKILL")
+      }
+    })))
+
+it.live("test_a_message_carries_images_and_thinking_comes_back_with_the_history", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([[say("A dot.")]])
+    return Effect.scoped(Effect.gen(function*() {
+      const s = yield* project(tmp_path, fake.url)
+      const [sid, c] = yield* created(s)
+      const seen = watch(c)
+      const at = `/api/sessions/${sid}`
+      const bad = { text: "look", images: [{ name: "x.png", data: "not base64!" }] }
+      expect((yield* post(s, at + "/message", bad)).status).toBe(400)
+      const sent = yield* post(s, at + "/message", {
+        text: "what is this?",
+        images: [{ name: "dot.png", data: b64(DOT) }]
+      })
+      expect([sent.status, sent.data]).toEqual([200, { result: "started" }])
+      yield* wait_until(() => count(seen, "idle") > 0, 20)
+      expect(seen.find((e) => e.type === "user")!.images).toBe(1)
+      expect(JSON.stringify(fake.requests[0]!.input)).toContain('"input_image"')
+      const start_at = seen.length
+      c.agent.provider.send = (agent) =>
+        Effect.sync(() => {
+          const delta = "**Looking**\n\nIt is one pixel."
+          ;(agent as Agent)._on_stream("response.reasoning_summary_text.delta", { delta })
+          ;(agent as Agent)._on_stream("response.reasoning_summary_part.done", {})
+          return { output: [] }
+        })
+      yield* Effect.ignore(c.agent.call_model())
+      yield* wait_until(() => seen.slice(start_at).some((e) => e.type === "block_end"), 60)
+      const fresh = seen.slice(start_at)
+      const ended = fresh.findIndex((e) => e.type === "block_end")
+      expect(fresh[ended - 1]).toEqual({
+        type: "reasoning",
+        delta: "**Looking**\n\nIt is one pixel.",
+        seq: fresh[ended - 1]!.seq
+      })
+      const history = (yield* call(s, at)).data.history as Array<Dict>
+      expect([history[0]!.images, history[0]!.n]).toEqual([1, 0])
+      expect(history[0]!.pictures).toEqual(["0001.png"])
+      const image = yield* fetched(`${s.base}${at}/images/0001.png`, {
+        headers: { Authorization: `Bearer ${s.hub.token}` }
+      })
+      expect(image.body).toEqual(DOT)
+      expect(image.headers.get("content-type")).toBe("image/png")
+      expect((yield* call(s, `${at}/images/..%2Fconfig.json`)).status).toBe(404)
+      expect([history.at(-1)!.type, history.at(-1)!.text]).toEqual(["thought", "**Looking**\n\nIt is one pixel."])
+    })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+it.live("test_settings_are_changed_from_the_page_and_a_saved_key_is_never_sent_back", () =>
+  in_tmp((tmp_path) =>
+    served(tmp_path, (s) =>
+      Effect.gen(function*() {
+        const first = yield* call(s, "/api/settings")
+        expect(first.status).toBe(200)
+        const creds = first.data.credentials as Array<Dict>
+        expect(creds.filter((c) => c.primary).map((c) => c.id)).toEqual(["chatgpt", "copilot", "openai", "anthropic"])
+        for (const id of ["deepseek", "openrouter", "gemini"]) expect(creds.map((c) => c.id)).toContain(id)
+        expect(creds.some((c) => c.present)).toBe(false)
+        expect((yield* call(s, "/api/state")).data.ready).toBe(false)
+        const dark = yield* post(s, "/api/settings", { key: "web_theme", value: "dark" })
+        expect([dark.status, (dark.data.values as Dict).web_theme]).toEqual([200, "dark"])
+        expect((yield* call(s, "/api/state")).data.theme).toBe("dark")
+        expect((yield* session.read_settings).web_theme).toBe("dark")
+        expect(((yield* post(s, "/api/settings", { key: "web_theme", value: null })).data.values as Dict).web_theme)
+          .toBe(null)
+        expect("web_theme" in (yield* session.read_settings)).toBe(false)
+        expect((yield* call(s, "/api/state")).data.show_thinking).toBe("full")
+        expect((yield* post(s, "/api/settings", { key: "show_thinking", value: "off" })).status).toBe(200)
+        expect((yield* call(s, "/api/state")).data.show_thinking).toBe("off")
+        const refused = [["sandbox", "danger-full-access"], ["model", "x"], ["api_base", "http://elsewhere.example"]]
+        for (const [key, value] of refused) {
+          expect((yield* post(s, "/api/settings", { key: key!, value: value! })).status).toBe(400)
+        }
+        const login = yield* post(s, "/api/login", { service: "openai", key: "  a-key-typed-into-the-page " })
+        const saved = (login.data.credentials as Array<Dict>).find((c) => c.id === "openai")!
+        expect([login.status, saved.present, saved.source]).toEqual([200, true, "saved"])
+        expect(JSON.stringify(login.data)).not.toContain("a-key-typed-into-the-page")
+        expect(JSON.stringify((yield* call(s, "/api/settings")).data)).not.toContain("a-key-typed-into-the-page")
+        expect((yield* call(s, "/api/state")).data.ready).toBe(true)
+        expect((yield* post(s, "/api/login", { service: "openai", key: "" })).status).toBe(400)
+        const out = yield* post(s, "/api/logout", { service: "openai" })
+        expect((out.data.credentials as Array<Dict>).find((c) => c.id === "openai")!.present).toBe(false)
+        expect((yield* post(s, "/api/logout", { service: "elsewhere" })).status).toBe(400)
+      }))))
+
+it.live("test_the_page_is_told_which_service_new_sessions_use_and_making_one_default_moves_it", () =>
+  in_tmp((tmp_path) =>
+    served(tmp_path, (s) =>
+      Effect.gen(function*() {
+        expect((yield* call(s, "/api/settings")).data.current).toBe("openai")
+        const store = yield* auth.Store.make()
+        const signed_in = { refresh_token: "r", plan_usage: { primary: {} }, email: "a@b.c" }
+        yield* store.save({ active: "u", accounts: { u: signed_in } })
+        yield* store.set_api_key("OPENAI_API_KEY", "sk-openai")
+        yield* store.set_api_key("DEEPSEEK_API_KEY", "sk-deepseek")
+        const shown = (yield* call(s, "/api/settings")).data
+        expect(shown.current).toBe("chatgpt")
+        expect((shown.credentials as Array<Dict>).find((c) => c.id === "gemini")!.name).toBe("Google Gemini")
+        expect((yield* post(s, "/api/provider", { service: "openai" })).data.current).toBe("openai")
+        expect((yield* post(s, "/api/provider", { service: "deepseek" })).data.current).toBe("deepseek")
+        expect((yield* session.read_settings).model).toBe("deepseek-v4-pro")
+        expect((yield* post(s, "/api/provider", { service: "chatgpt" })).data.current).toBe("chatgpt")
+        const kept = yield* session.read_settings
+        expect("api_base" in kept || "model" in kept).toBe(false)
+        yield* session.save_setting("api_base", "http://localhost:9999/v1")
+        expect((yield* call(s, "/api/settings")).data.current).toBe(null)
+        expect((yield* post(s, "/api/provider", { service: "nowhere" })).status).toBe(400)
+      }))))
+
+it.live("test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([[say("Hello.")]])
+    return Effect.scoped(Effect.gen(function*() {
+      const s = yield* project(tmp_path, fake.url)
+      const cwd = s.hub.cwd
+      mkdirSync(join(cwd, "src"))
+      writeFileSync(join(cwd, "src", "cart.py"), "x = 1\n")
+      writeFileSync(join(cwd, "cartoon.txt"), "\n")
+      writeFileSync(join(cwd, "other.md"), "\n")
+      const found = yield* call(s, "/api/files?q=cart")
+      expect([found.status, found.data.files]).toEqual([200, ["cartoon.txt", "src/cart.py"]])
+      const [sid, c] = yield* created(s)
+      const seen = watch(c)
+      yield* post(s, `/api/sessions/${sid}/message`, { text: "hi there" })
+      yield* wait_until(() => count(seen, "idle") > 0, 20)
+      const exported = (path: string) =>
+        fetched(`${s.base}${path}`, { headers: { Authorization: `Bearer ${s.hub.token}` } })
+      yield* post(s, `/api/sessions/${sid}/title`, { title: "Cart: fix / tidy" })
+      let got = yield* exported(`/api/sessions/${sid}/export`)
+      expect(got.headers.get("content-disposition")).toContain('filename="freehand-Cart-fix-tidy.html"')
+      expect(Buffer.from(got.body).toString()).toContain("hi there")
+      yield* post(s, `/api/sessions/${sid}/title`, { title: "购物车 修复" })
+      got = yield* exported(`/api/sessions/${sid}/export`)
+      expect(got.headers.get("content-disposition")).toContain(`filename="freehand-${sid}.html"`)
+      expect(got.headers.get("content-disposition"))
+        .toContain("filename*=UTF-8''freehand-%E8%B4%AD%E7%89%A9%E8%BD%A6-%E4%BF%AE%E5%A4%8D.html")
+      expect(got.headers.get("content-security-policy")).toBe("sandbox")
+      got = yield* exported(`/api/sessions/${sid}/export?format=md`)
+      expect(got.headers.get("content-type")!.startsWith("text/markdown")).toBe(true)
+      expect(Buffer.from(got.body).toString()).toContain("Hello.")
+      const deleted = yield* post(s, `/api/sessions/${sid}/delete`)
+      expect([deleted.status, deleted.data]).toEqual([200, { ok: true }])
+      expect((yield* call(s, "/api/state")).data.sessions).toEqual([])
+      expect((yield* call(s, `/api/sessions/${sid}`)).status).toBe(404)
+      expect(existsSync(join(yield* session.sessions_dir, "..", "trash", sid, "transcript.json"))).toBe(true)
+    })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+it.live("test_the_page_comes_in_the_chosen_theme_before_any_script_runs", () =>
+  in_tmp((tmp_path) =>
+    served(tmp_path, (s) =>
+      Effect.gen(function*() {
+        const page = () => Effect.map(raw(s, "/"), (body) => Buffer.from(body).toString())
+        expect(yield* page()).toContain('<html lang="en" data-theme="dark">')
+        expect((yield* call(s, "/api/state")).data.theme).toBe("dark")
+        yield* session.save_setting("web_theme", "light")
+        expect(yield* page()).toContain('<html lang="en" data-theme="light">')
+        yield* session.save_setting("web_theme", "dark")
+        expect(yield* page()).toContain('<html lang="en" data-theme="dark">')
+        yield* session.save_setting("web_theme", "system")
+        expect(yield* page()).not.toContain("data-theme")
+      }))))
+
+it.live("test_every_file_of_the_page_is_served_and_the_page_names_them", () =>
+  in_tmp((tmp_path) =>
+    served(tmp_path, (s) =>
+      Effect.gen(function*() {
+        const page = Buffer.from(yield* raw(s, "/")).toString()
+        for (const name of ["app.css", "app.js", "md.js", "timeline.js", "favicon.svg", "logo-on-light.svg",
+          "logo-on-dark.svg"]) expect(page).toContain(name)
+        for (const [name, kind] of [["md.js", "text/javascript; charset=utf-8"],
+          ["timeline.js", "text/javascript; charset=utf-8"], ["app.css", "text/css; charset=utf-8"],
+          ["logo-on-dark.svg", "image/svg+xml"]]) {
+          const got = yield* fetched(`${s.base}/${name}`)
+          expect(got.headers.get("content-type")).toBe(kind)
+          expect(got.body.length).toBeGreaterThan(1000)
+        }
+        const css = Buffer.from((yield* fetched(`${s.base}/app.css`)).body).toString()
+        expect(css.match(/url\((?!"data:|#)/g)).toBe(null)
+        expect((yield* call(s, "/server.py")).status).toBe(404)
+      }))))
+
+it.live("test_the_sidebar_lists_projects_with_their_sessions_and_one_is_added_and_taken_off", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([[say("first")], [say("second")]])
+    return Effect.scoped(Effect.gen(function*() {
+      const other = join(tmp_path, "other")
+      const empty = join(tmp_path, "empty")
+      mkdirSync(other)
+      mkdirSync(empty)
+      yield* session.save_setting("session_titles", "off")
+      yield* session.save_setting("api_base", fake.url)
+      for (const folder of [tmp_path, other]) yield* session.set_trust(folder, true)
+      const s = yield* start(tmp_path)
+      const ids: Array<string> = []
+      for (const folder of [tmp_path, other]) {
+        ids.push(String((yield* post(s, "/api/sessions", { cwd: folder })).data.id))
+        yield* post(s, `/api/sessions/${ids.at(-1)}/message`, { text: "hello" })
+        yield* turn_over(s, ids.at(-1)!)
+      }
+      const listed = (cwd = "") =>
+        Effect.map(call(s, "/api/state" + (cwd ? `?cwd=${cwd}` : "")), (got) =>
+          (got.data.projects as Array<Dict>).map((p) => [p.path, (p.sessions as Array<Dict>).map((x) => x.id)]))
+      expect(yield* listed()).toEqual([[other, [ids[1]]], [tmp_path, [ids[0]]]])
+      expect(((yield* call(s, "/api/state")).data.projects as Array<Dict>)[0]!.name).toBe("other")
+      const added = yield* post(s, "/api/projects", { path: empty })
+      expect([added.status, added.data]).toEqual([200, { path: empty }])
+      expect((yield* listed()).at(-1)).toEqual([empty, []])
+      expect((yield* post(s, "/api/projects", { path: join(tmp_path, "nowhere") })).status).toBe(400)
+      expect((yield* post(s, "/api/projects", { path: other, remove: true })).status).toBe(200)
+      expect((yield* listed()).map(([p]) => p)).toEqual([tmp_path, empty])
+      expect((yield* call(s, `/api/sessions/${ids[1]}`)).status).toBe(200)
+      expect((yield* listed(other)).map(([p]) => p)).toContain(other)
+      expect((yield* post(s, "/api/sessions", { cwd: other })).status).toBe(200)
+      expect((yield* listed()).map(([p]) => p)).toContain(other)
+    })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+const turn_over = (s: Served, sid: string) =>
+  Effect.gen(function*() {
+    const deadline = Date.now() + 20_000
+    while (Date.now() < deadline) {
+      const got = (yield* call(s, `/api/sessions/${sid}`)).data
+      if ((got.history as Array<Dict>).length && !(got.state as Dict).busy) return
+      yield* Effect.sleep("20 millis")
+    }
+    throw new Error("the turn did not end")
+  })
+
+const web_function = (file: string, from: string, to: string): string => {
+  const text = readFileSync(join(import.meta.dirname, "../src/freehand/web", file), "utf8")
+  return text.slice(text.indexOf(from), text.indexOf(to))
+}
+
+it("test_shift_enter_in_a_list_starts_the_next_item", () => {
+  const fn = web_function("app.js", "function continueList", "\nfunction drawThumbs")
+  const continueList = new Function(fn + "\nreturn continueList")() as (text: string, at: number) => unknown
+  const cases: Array<readonly [string, number | null]> = [["1. buy milk", null], ["note\n  9) nine", null],
+    ["1. a\n2. ", null], ["- item", null], ["plain text", null], ["1. ab", 4], ["1. ab", 1]]
+  const out = cases.map(([t, at]) => continueList(t, at === null ? t.length : at) ?? null)
+  expect(out).toEqual([{ text: "1. buy milk\n2. ", at: 15 }, { text: "note\n  9) nine\n  10) ", at: 21 },
+    { text: "1. a\n", at: 5 }, { text: "- item\n- ", at: 9 }, null, { text: "1. a\n2. b", at: 8 }, null])
+})
+
+it.live("test_a_session_is_listed_from_its_first_message_and_projects_keep_the_order_of_the_last_one", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([[tool_call("bash", 1, { command: "sleep 1.5" })], [say("one")], [say("two")],
+      [say("three")]])
+    return Effect.scoped(Effect.gen(function*() {
+      const other = join(tmp_path, "other")
+      mkdirSync(other)
+      yield* session.save_setting("session_titles", "off")
+      yield* session.save_setting("api_base", fake.url)
+      for (const folder of [tmp_path, other]) yield* session.set_trust(folder, true)
+      const s = yield* start(tmp_path)
+      const listed = Effect.map(call(s, "/api/state"), (got) =>
+        (got.data.projects as Array<Dict>).map((p) => [p.path, (p.sessions as Array<Dict>).map((x) => x.id)]))
+      const idle = (sid: string) =>
+        Effect.gen(function*() {
+          const deadline = Date.now() + 20_000
+          while (((yield* call(s, `/api/sessions/${sid}`)).data.state as Dict).busy && Date.now() < deadline) {
+            yield* Effect.sleep("20 millis")
+          }
+        })
+      const a = String((yield* post(s, "/api/sessions", { cwd: tmp_path })).data.id)
+      yield* post(s, `/api/sessions/${a}/message`, { text: "slow one" })
+      yield* wait_until(() => fake.requests.length > 0, 20)
+      expect(yield* listed).toContainEqual([tmp_path, [a]])
+      yield* idle(a)
+      const b = String((yield* post(s, "/api/sessions", { cwd: other })).data.id)
+      yield* post(s, `/api/sessions/${b}/message`, { text: "hello" })
+      yield* idle(b)
+      expect((yield* listed).map(([p]) => p).slice(0, 2)).toEqual([other, tmp_path])
+      yield* session.set_title(join(yield* session.sessions_dir, a), "renamed")
+      expect((yield* listed).map(([p]) => p).slice(0, 2)).toEqual([other, tmp_path])
+      yield* post(s, `/api/sessions/${a}/message`, { text: "back here" })
+      yield* idle(a)
+      expect((yield* listed).map(([p]) => p).slice(0, 2)).toEqual([tmp_path, other])
+    })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+it.live("test_an_image_the_model_shows_is_read_only_from_the_work_or_temp_folders", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const s = yield* project(tmp_path)
+      const cwd = s.hub.cwd
+      writeFileSync(join(cwd, "chart.png"), DOT)
+      writeFileSync(join(cwd, "notes.txt"), "not an image")
+      const sid = String((yield* post(s, "/api/sessions")).data.id)
+      const at = `/api/sessions/${sid}/file?path=`
+      const got = yield* fetched(`${s.base}${at}chart.png`, { headers: { Authorization: `Bearer ${s.hub.token}` } })
+      expect([got.body, got.headers.get("content-type")]).toEqual([DOT, "image/png"])
+      expect(yield* raw(s, at + encodeURIComponent(join(cwd, "chart.png")))).toEqual(DOT)
+      expect((yield* call(s, at + "notes.txt")).status).toBe(404)
+      expect((yield* call(s, at + encodeURIComponent("/etc/hosts"))).status).toBe(404)
+      expect((yield* call(s, at + "../../../etc/hosts")).status).toBe(404)
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it("test_markdown_shows_a_local_image_and_leaves_one_on_the_web_a_link", () => {
+  const md = readFileSync(join(import.meta.dirname, "../src/freehand/web/md.js"), "utf8")
+  const markdown = new Function(md + "\nreturn markdown")() as (text: string) => string
+  const out = markdown("Here: ![the chart](out/chart.png) and ![x](https://example.com/a.png)")
+  expect(out).toContain('<img class="md-img" alt="the chart" data-path="out/chart.png">')
+  const web = out.split(" and ")[1]!
+  expect(web).toContain('class="web-link" href="https://example.com/a.png"')
+  expect(web).not.toContain('src="https://example.com')
+  expect(web.split("<img").length - 1).toBe(1)
+  expect(web).toContain('class="web-icon web-favicon"')
+})
+
+it.live("test_the_sidebar_search_finds_words_in_a_conversation_not_only_in_names", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([[say("The parser lives in src/zebra_parse.py.")]])
+    return Effect.gen(function*() {
+      yield* session.save_setting("session_titles", "off")
+      yield* session.save_setting("api_base", fake.url)
+      const hub = new server.Hub(tmp_path)
+      const d = yield* session.create(tmp_path, { interactive: true })
+      const c = yield* hub.controller(basename(d))
+      yield* c.send("where is the parser?")
+      yield* wait_until(() => !c.busy, 20)
+      const hits = yield* hub.search("ZEBRA_parse")
+      expect(hits.map((h) => h.id)).toEqual([basename(d)])
+      expect(String(hits[0]!.line)).toContain("src/zebra_parse.py")
+      expect((yield* hub.search("where is")).length).toBeGreaterThan(0)
+      expect(yield* hub.search("nowhere at all")).toEqual([])
+      expect(yield* hub.search("  ")).toEqual([])
+      yield* hub.close()
+    }).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+it.live("test_listed_sessions_name_their_project_for_the_quick_switcher", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const hub = new server.Hub(tmp_path)
+      const d = yield* session.create(tmp_path, { interactive: true })
+      yield* session.set_title(d, "zebra work")
+      expect(hub.row(yield* session.info(d)).project).toBe(basename(tmp_path))
+      expect(hub.row({ ...(yield* session.info(d)), project: null }).project).toBe("No project")
+    }).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_a_refused_post_closes_its_connection_so_the_next_request_is_not_read_from_its_body", () =>
+  in_tmp((tmp_path) =>
+    served(tmp_path, (s) =>
+      Effect.gen(function*() {
+        const body = JSON.stringify({ text: "hello" })
+        const answer = yield* Effect.promise(() => raw_reply(s.port,
+          `POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\nContent-Type: application/json\r\n` +
+          `Content-Length: ${body.length}\r\n\r\n${body}`))
+        expect(answer.split("\r\n", 1)[0]).toContain("403")
+        expect(answer.toLowerCase()).toContain("connection: close")
+        const ping = yield* call(s, "/api/ping")
+        expect(ping.status).toBe(200)
+        expect(ping.data.pid).toBeTruthy()
+      }))))
+
+const raw_reply = (port: number, request: string): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const socket = connect(port, "127.0.0.1", () => socket.write(request))
+    let got = ""
+    socket.on("data", (chunk) => {
+      got += chunk.toString("utf8")
+    })
+    socket.on("end", () => resolve(got))
+    socket.on("error", reject)
+    socket.setTimeout(10_000, () => {
+      socket.destroy()
+      reject(new Error("the server kept the connection open"))
+    })
+  })
+
+it.live("test_two_folders_of_one_name_are_told_apart_by_the_folder_above", () =>
+  in_tmp((tmp_path) =>
+    served(tmp_path, (s) =>
+      Effect.gen(function*() {
+        const a = join(tmp_path, "work", "proj")
+        const b = join(tmp_path, "play", "proj")
+        mkdirSync(a, { recursive: true })
+        mkdirSync(b, { recursive: true })
+        yield* session.save_setting("web_projects", { added: [a, b] })
+        const names = Object.fromEntries(((yield* call(s, "/api/state")).data.projects as Array<Dict>)
+          .map((p) => [p.path, p.name]))
+        expect([names[a], names[b], names[tmp_path]]).toEqual(["work/proj", "play/proj", basename(tmp_path)])
+      }))))

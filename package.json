@@ -15,6 +15,12 @@
   },
   "dependencies": {
     "@effect/platform-bun": "4.2.1",
+    "@jimp/core": "2.3.1",
+    "@jimp/js-gif": "2.3.1",
+    "@jimp/js-jpeg": "2.3.1",
+    "@jimp/js-png": "2.3.1",
+    "@jimp/plugin-resize": "2.3.1",
+    "@jsquash/webp": "1.5.0",
     "effect": "4.2.1",
     "google-auth-library": "11.4.1",
     "markdown-it": "14.1.0"

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
-import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import * as HttpClient from "effect/http/HttpClient"
@@ -12,6 +12,7 @@ import * as ui from "../src/freehand/ui.ts"
 import { _dummy_agent, anthropic_params, FakeChat } from "./fake_providers.ts"
 import {  } from "./fakes.ts"
 import { cli_layer, freehand_home, in_tmp, run_cli } from "./headless.ts"
+import { call, create, post, start } from "./web.ts"
 
 const KIMI = "https://api.moonshot.ai/v1"
 const MISTRAL = [
@@ -225,4 +226,36 @@ it.live("test_catalog_sync_stores_the_levels_and_a_model_list_refresh_keeps_them
       yield* session.refresh_models("token", "https://svc.example/v1", providers.CHAT)
       expect(yield* session.model_efforts({ api_base: "https://svc.example/v1" }, "m")).toEqual(["none", "high"])
     }).pipe(Effect.provide(cli_layer(tmp_path, client)))
+  }))
+
+it.live("test_the_browser_is_offered_and_may_set_only_the_efforts_of_the_model", () =>
+  in_tmp((tmp_path) => {
+    const client = HttpClient.make((request) =>
+      Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({
+        data: [{ id: "kimi-k3.1-pro" }, { id: "kimi-k2.7-code" }]
+      })))
+    )
+    return Effect.scoped(Effect.gen(function*() {
+      const cwd = join(tmp_path, "project")
+      mkdirSync(cwd)
+      yield* session.set_trust(cwd, true)
+      yield* use_kimi("kimi-k3.1-pro", "medium")
+      const s = yield* start(cwd)
+      expect((yield* call(s, "/api/state")).data.efforts).toEqual(["low", "high", "max"])
+      const sid = yield* create(s)
+      const state = (yield* call(s, `/api/sessions/${sid}`)).data.state as Dict
+      expect([state.efforts, state.reasoning_effort]).toEqual([["low", "high", "max"], "high"])
+      const refused = yield* post(s, `/api/sessions/${sid}/config`, { key: "reasoning_effort", value: "medium" })
+      expect(refused.status).toBe(409)
+      expect(JSON.stringify(refused.data)).toContain("low, high or max")
+      expect((yield* post(s, `/api/sessions/${sid}/config`, { key: "reasoning_effort", value: "max" })).status)
+        .toBe(200)
+      const changed = (yield* post(s, `/api/sessions/${sid}/config`, { key: "model", value: "kimi-k2.6" })).data
+        .state as Dict
+      expect([changed.efforts, changed.reasoning_effort]).toEqual([["none", "high"], "high"])
+      expect((yield* call(s, `/api/sessions/${sid}/models`)).data.efforts).toEqual({
+        "kimi-k3.1-pro": ["low", "high", "max"],
+        "kimi-k2.7-code": []
+      })
+    })).pipe(Effect.provide(cli_layer(tmp_path, client, { MOONSHOT_API_KEY: "sk-moonshot" })))
   }))

@@ -47,6 +47,7 @@ import {
 import * as session from "./session.ts"
 import { type Change, type SnapshotError, Snapshots } from "./snapshots.ts"
 import { Suggestions } from "./suggestions.ts"
+import { in_related_worktree } from "./workbench.ts"
 import * as ui from "./ui.ts"
 
 export const OUTPUT_MAX = 20000
@@ -83,6 +84,11 @@ export class ControlError extends Data.TaggedError("ControlError")<{
   readonly detail: string
 }> {}
 
+export class ImageRefused extends Data.TaggedError("ImageRefused")<{
+  readonly status: number
+  readonly message: string
+}> {}
+
 const refuse = (message: string, detail = ""): ControlError => new ControlError({ message, detail })
 
 export const clip = (text: string, limit = OUTPUT_MAX): string => {
@@ -105,6 +111,62 @@ export const edit_event = (data: Dict, you: boolean): Dict => {
     tokens_before: field(data, "tokens_before"),
     tokens_after: field(data, "tokens_after_est")
   }
+}
+
+export const item_summary = (item: unknown): Dict => {
+  const size = py_len(dumps(item, { ensure_ascii: false }))
+  let kind = "note"
+  const texts: Array<string> = []
+  if (isDict(item)) {
+    const role = field(item, "role")
+    const typ = field(item, "type")
+    const content = field(item, "content")
+    const blocks = Array.isArray(content) ? content : []
+    const types = new Set(blocks.filter(isDict).map((b) => field(b, "type")))
+    const has = (...names: Array<string>) => names.some((n) => types.has(n))
+    if (typ === "reasoning" || (has("thinking", "redacted_thinking") && !has("text", "tool_use"))) {
+      kind = "reasoning"
+    } else if (typ === "function_call" || (role === "assistant" && (truthy(field(item, "tool_calls")) || has("tool_use")))) {
+      kind = "call"
+    } else if (typ === "function_call_output" || role === "tool" || has("tool_result")) {
+      kind = "result"
+    } else if (role === "user") {
+      kind = "user"
+    } else if (role === "assistant") {
+      kind = "assistant"
+    }
+    if (typeof content === "string") texts.push(content)
+    for (const b of blocks) {
+      if (!isDict(b)) continue
+      const input = py_or(field(b, "input"), {})
+      texts.push(py_str(py_or(field(b, "text"), py_or(field(b, "content"),
+        py_or(isDict(input) ? field(input, "command") : null, "")))))
+    }
+    texts.push(py_str(py_or(field(item, "output"), "")))
+    const summary = py_or(field(item, "summary"), [])
+    for (const part of Array.isArray(summary) ? summary : []) {
+      if (isDict(part)) texts.push(py_str(py_or(field(part, "text"), "")))
+    }
+    if (typ === "function_call") {
+      const args = field(item, "arguments")
+      try {
+        const parsed = loads(py_str(py_or(args, "{}")))
+        texts.push(py_str(py_or(isDict(parsed) ? field(parsed, "command") : null, args)))
+      } catch {
+        texts.push(py_str(args))
+      }
+    }
+    const calls = py_or(field(item, "tool_calls"), [])
+    for (const call of Array.isArray(calls) ? calls : []) {
+      const fn = isDict(call) ? py_or(field(call, "function"), {}) : {}
+      texts.push(py_str(py_or(isDict(fn) ? field(fn, "arguments") : null, "")))
+    }
+  }
+  const ascii = size < 5_000_000 ? dumps(item) : ""
+  const images = size < 5_000_000 ? ascii.split('"input_image"').length - 1 + ascii.split('"image"').length - 1 : 0
+  const preview = Array.from(py_split(texts.filter((t) => t).join(" ")).join(" ")).slice(0, 160).join("")
+  if (kind === "user" && preview.startsWith("[harness]")) kind = "note"
+  return { kind, chars: size, preview, images }
 }
 
 const took = (seconds: unknown): string => `${round_(py_float(py_or(seconds, 0)), 1).toFixed(1)}s`
@@ -1443,7 +1505,7 @@ export class Controller {
     })
   }
 
-  image_file(raw: string): Effect.Effect<readonly [Uint8Array, string] | null, "large", FileSystem.FileSystem> {
+  image_file(raw: string): Effect.Effect<readonly [Uint8Array, string], ImageRefused, AgentServices> {
     return Effect.gen({ self: this }, function*() {
       const fs = yield* FileSystem.FileSystem
       const workdir = yield* session.resolve(
@@ -1454,13 +1516,33 @@ export class Controller {
       const roots = [workdir, yield* session.resolve(this.dir), yield* session.resolve(tmpdir()),
         yield* session.resolve("/tmp")]
       const info = yield* Effect.option(fs.stat(path))
-      if (Option.isNone(info) || info.value.type !== "File") return null
-      if (!roots.some((r) => path === r || path.startsWith(r.endsWith("/") ? r : r + "/"))) return null
-      if (Number(info.value.size) > IMAGE_FILE_MAX) return yield* Effect.fail("large" as const)
+      const inside = roots.some((r) => path === r || path.startsWith(r.endsWith("/") ? r : r + "/"))
+      if (Option.isNone(info) || info.value.type !== "File" || (!inside && !(yield* in_related_worktree(workdir, path)))) {
+        return yield* new ImageRefused({ status: 404, message: "No such image here." })
+      }
+      if (Number(info.value.size) > IMAGE_FILE_MAX) {
+        return yield* new ImageRefused({ status: 413, message: "The image is too large to show." })
+      }
       const data = yield* fs.readFile(path).pipe(Effect.orDie)
       const kind = image_mime(data)
-      return kind ? [data, kind] as const : null
+      if (!kind) return yield* new ImageRefused({ status: 404, message: "That is not an image." })
+      return [data, kind] as const
     })
+  }
+
+  context(): Dict {
+    const rows = this.agent.items.map(item_summary)
+    const total = rows.reduce((n, r) => n + (r.chars as number), 0) || 1
+    const tokens = py_or(field(this.agent.meta, "last_context_tokens"), 0) as number
+    for (const r of rows) {
+      r.tokens = tokens ? round_(tokens * (r.chars as number) / total, 0) : round_((r.chars as number) / 4, 0)
+    }
+    return {
+      items: rows,
+      tokens,
+      window: field(this.agent.cfg, "context_window"),
+      path: path_join(this.dir, "transcript.json")
+    }
   }
 
   close(): Effect.Effect<void, never, FileSystem.FileSystem> {

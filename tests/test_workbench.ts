@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest"
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as auth from "../src/freehand/runtime/auth.ts"
@@ -300,4 +300,116 @@ it.live("test_compaction_settings_defaults_validation_and_current_session", clie
     expect((controller.agent.cfg.compaction as Dict).enabled).toBe(true)
     expect(controller.pending.compaction).toEqual({ enabled: false })
     expect(controller.agent.meta.model_calls).toBe(0)
+  })))
+
+it.live("test_explorer_independent_of_replies_and_symlink_boundaries", client((s, tmp_path) =>
+  Effect.gen(function*() {
+    const sid = yield* create(s, true)
+    const cwd = (yield* s.hub.controller(sid)).cwd
+    mkdirSync(join(cwd, "notes"))
+    writeFileSync(join(cwd, "notes", "report.csv"), 'name,value\n"A,B","<script>"\n')
+    symlinkSync(tmp_path, join(cwd, "outside"))
+    const listed = yield* get(s, "files", sid)
+    expect([listed.status, (listed.data.items as Array<Dict>).map((f) => f.name)]).toEqual([200, ["notes"]])
+    expect((yield* get(s, "files", sid, { path: "outside" })).status).toBe(403)
+    expect((yield* get(s, "files", sid, { path: "../" })).status).toBe(403)
+    const info = (yield* call(s, `/api/sessions/${sid}/file-preview?path=notes/report.csv`)).data
+    expect([info.kind, (info.rows as Array<unknown>)[1]]).toEqual(["csv", ["A,B", "<script>"]])
+    expect(existsSync(join(s.hub.cwd, "notes"))).toBe(false)
+    expect(String((yield* get(s, "files", sid, { root: "session" })).data.root).endsWith(sid)).toBe(true)
+  })))
+
+it.live("test_pdf_is_data_only_with_size_and_magic_checks", client((s) =>
+  Effect.gen(function*() {
+    const sid = yield* create(s)
+    const path = join(s.hub.cwd, "report.pdf")
+    writeFileSync(path, "%PDF-1.4\n%%EOF")
+    expect((yield* call(s, `/api/sessions/${sid}/file-preview?path=report.pdf`)).data.kind).toBe("pdf")
+    const resp = yield* Effect.promise(() =>
+      fetch(`${s.base}/api/sessions/${sid}/pdf?path=report.pdf`, {
+        headers: { Authorization: `Bearer ${s.hub.token}` }
+      })
+    )
+    expect(Buffer.from(yield* Effect.promise(() => resp.arrayBuffer()))).toEqual(readFileSync(path))
+    expect(resp.headers.get("content-type")).toBe("application/pdf")
+    expect(resp.headers.get("content-security-policy")).toContain("sandbox")
+    writeFileSync(path, "<script>evil()</script>")
+    expect((yield* call(s, `/api/sessions/${sid}/pdf?path=report.pdf`)).status).toBe(415)
+    writeFileSync(path, Buffer.concat([Buffer.from("%PDF-"), Buffer.alloc(30_000_000, "x")]))
+    expect((yield* call(s, `/api/sessions/${sid}/file-preview?path=report.pdf`)).status).toBe(413)
+  })))
+
+it.live("test_empty_and_trashed_sessions_keep_workspace_ownership", client((s) =>
+  Effect.gen(function*() {
+    const sid = yield* create(s, true)
+    const cwd = (yield* s.hub.controller(sid)).cwd
+    const name = basename(cwd)
+    writeFileSync(join(cwd, "asset"), "12345")
+    let row = ((yield* get(s, "workspaces")).data.items as Array<Dict>)[0]!
+    expect([(row.owners as Array<Dict>)[0]!.id, row.bytes]).toEqual([sid, 5])
+    expect((yield* bench_post(s, "cleanup", null, { id: name, confirm: name })).status).toBe(409)
+    yield* post(s, `/api/sessions/${sid}/delete`)
+    row = ((yield* get(s, "workspaces")).data.items as Array<Dict>)[0]!
+    expect((row.owners as Array<Dict>)[0]!.trash).toBeTruthy()
+    expect((yield* bench_post(s, "cleanup", null, { id: name, confirm: name })).status).toBe(409)
+    expect((yield* bench_post(s, "restore", null, { id: sid })).data.id).toBe(sid)
+    expect(statSync(join(yield* session.sessions_dir, sid)).isDirectory()).toBe(true)
+    expect(read(join(cwd, "asset"))).toBe("12345")
+    yield* post(s, `/api/sessions/${sid}/delete`)
+    expect((yield* bench_post(s, "purge", null, { id: sid, confirm: "wrong" })).status).toBe(400)
+    expect((yield* bench_post(s, "purge", null, { id: sid, confirm: sid })).status).toBe(200)
+    expect((yield* bench_post(s, "cleanup", null, { id: name, confirm: name })).status).toBe(200)
+    expect(existsSync(cwd)).toBe(false)
+  })))
+
+const terminal_output = (s: Served, sid: string, tid: string) =>
+  Effect.map(get(s, "terminals", sid, { id: tid }), (got) => String((got.data.items as Array<Dict>)[0]!.output))
+
+const shows = (s: Served, sid: string, tid: string, text: string) =>
+  Effect.gen(function*() {
+    const deadline = Date.now() + 20_000
+    while (!(yield* terminal_output(s, sid, tid)).includes(text)) {
+      if (Date.now() > deadline) throw new Error(`the terminal never showed ${text}`)
+      yield* Effect.sleep("20 millis")
+    }
+  })
+
+it.live("test_terminal_interaction_interrupt_and_owner_isolation", client((s) =>
+  Effect.gen(function*() {
+    const sid = yield* create(s)
+    const other = yield* create(s, true)
+    const started = yield* bench_post(s, "terminal", sid, { action: "start" })
+    expect(started.status).toBe(200)
+    const tid = String(started.data.id)
+    expect((yield* bench_post(s, "terminal", other, { action: "input", id: tid, text: "echo wrong\n" })).status)
+      .toBe(404)
+    expect((yield* bench_post(s, "terminal", sid, { action: "input", id: tid, text: "printf 'term-%s\\n' ready\n" }))
+      .status).toBe(200)
+    yield* shows(s, sid, tid, "term-ready")
+    expect((yield* bench_post(s, "terminal", sid, { action: "resize", id: tid, rows: 40, cols: 110 })).status)
+      .toBe(200)
+    yield* bench_post(s, "terminal", sid, { action: "input", id: tid, text: "sleep 30\n" })
+    yield* Effect.sleep("200 millis")
+    expect((yield* bench_post(s, "terminal", sid, { action: "input", id: tid, text: "\x03" })).status).toBe(200)
+    yield* bench_post(s, "terminal", sid, { action: "input", id: tid, text: "printf 'after-%s\\n' interrupt\n" })
+    yield* shows(s, sid, tid, "after-interrupt")
+    expect((yield* bench_post(s, "terminal", sid, { action: "close", id: tid })).status).toBe(200)
+    expect((yield* get(s, "terminals", sid)).data.items).toEqual([])
+    expect((yield* s.hub.controller(sid)).agent.meta.model_calls).toBe(0)
+  })))
+
+it.live("test_active_terminal_keeps_its_session_and_workspace", client((s, tmp_path) =>
+  Effect.gen(function*() {
+    const sid = yield* create(s, true)
+    const t = String((yield* bench_post(s, "terminal", sid, { action: "start" })).data.id)
+    try {
+      expect((yield* post(s, `/api/sessions/${sid}/delete`)).status).toBe(409)
+      const moved = { destination: join(tmp_path, "move"), move: true, confirm: true }
+      expect((yield* bench_post(s, "promote", sid, moved)).status).toBe(409)
+      expect(yield* s.hub.idle_for()).toBe(0)
+      expect((yield* call(s, "/api/ping")).data.busy).toBe(true)
+    } finally {
+      yield* bench_post(s, "terminal", sid, { action: "close", id: t })
+    }
+    expect((yield* post(s, `/api/sessions/${sid}/delete`)).status).toBe(200)
   })))
