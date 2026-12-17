@@ -858,6 +858,7 @@ export class InputArea {
   last_ctrl_d = 0
   ctrl_x = false
   waiting = false
+  question: Question | null = null
   readonly backlog: Array<() => void> = []
 
   constructor(host: InputHost, columns = 80, options: InputOptions = {}) {
@@ -893,11 +894,19 @@ export class InputArea {
   }
 
   press(key: Key): void {
-    this.feed(() => this.key(key))
+    const question = this.question
+    if (question) {
+      question.press(key)
+      this.on_change()
+    } else this.feed(() => this.key(key))
   }
 
   paste(data: string): void {
-    this.feed(() => this.pasted(data.replaceAll("\r\n", "\n").replaceAll("\r", "\n")))
+    const question = this.question
+    if (question) {
+      question.paste(data)
+      this.on_change()
+    } else this.feed(() => this.pasted(data.replaceAll("\r\n", "\n").replaceAll("\r", "\n")))
   }
 
   prefill(text: string): void {
@@ -1419,4 +1428,321 @@ export class InputArea {
     }
     return [...left, ["", " ".repeat(Math.max(0, width - line_len(left) - line_len(right)))], ...right]
   }
+}
+
+export const PICKER_ROWS = 10
+export const PICKER_SHORT = 6
+export const PICKER_LABEL = 36
+export const TAIL_LINES = 5
+const OSC = new RegExp("\\u001b\\]" + "[^\\u0007\\u001b]*(?:\\u0007|\\u001b\\\\)", "g")
+
+export const wrap_words = (text: string, width: number): Array<string> => {
+  const lines: Array<string> = []
+  let line = ""
+  for (let word of text.split(" ")) {
+    while (cell_len(word) > width) {
+      const room = width - cell_len(line) - (line ? 1 : 0)
+      const head = room > 0 ? cells(word, 0, room) : ""
+      lines.push((line && head ? line + " " : line) + head)
+      line = ""
+      word = word.slice(head.length)
+    }
+    if (line && cell_len(line) + 1 + cell_len(word) > width) {
+      lines.push(line)
+      line = word
+    } else {
+      line = line ? `${line} ${word}` : word
+    }
+  }
+  return line || !lines.length ? [...lines, line] : lines
+}
+
+export interface PickerOptions {
+  readonly subtitle?: string
+  readonly hint?: string
+  readonly height?: number | null
+}
+
+export const picker_body = (
+  title: string,
+  rows: ReadonlyArray<readonly [string, string]>,
+  shown: ReadonlyArray<number>,
+  at: number,
+  width: number,
+  options: PickerOptions = {}
+): Lines => {
+  const subtitle = options.subtitle ?? ""
+  const hint = options.hint ?? ""
+  const paragraphs = subtitle ? subtitle.split(/\r\n|\r|\n/) : []
+  let out: Lines = [[["title", ` ${fit(title, Math.max(width - 2, 8))}`]]]
+  for (const para of paragraphs) {
+    for (const line of wrap_words(para.trim(), Math.max(width - 2, 8))) out.push([["dim", ` ${line}`]])
+  }
+  out.push([])
+  if (!shown.length) out.push([["dim", "   nothing matches"]])
+  const pos = Math.max(shown.indexOf(at), 0)
+  const start = Math.max(0, Math.min(pos - Math.floor(PICKER_ROWS / 2), shown.length - PICKER_ROWS))
+  const room = Math.max(width - 4, 12)
+  const label_max = Math.max(0, ...shown.map((i) => cell_len(rows[i]![0])))
+  const detail_max = Math.max(0, ...shown.map((i) => cell_len(rows[i]![1])))
+  const short = rows.length <= PICKER_SHORT
+  const stacked = detail_max > 0 && short && (label_max + 2 + detail_max > room || label_max > PICKER_LABEL)
+  const label_w = Math.min(label_max, stacked || !detail_max ? room : Math.max(room - 14, 10))
+  const detail_w = stacked ? 0 : Math.max(Math.min(detail_max, room - label_w - 2), 0)
+  for (const i of shown.slice(start, start + PICKER_ROWS)) {
+    const sel = i === at
+    const [label, detail] = rows[i]!
+    const band = sel ? " band" : ""
+    const desc = (sel ? "suggest.desc.selected" : "suggest.desc") + band
+    const look = (sel ? "suggest.selected" : "suggest") + band
+    const [first, ...more] = short ? wrap_words(label, label_w) : [fit(label, label_w)]
+    const line: Array<Span> = [sel ? ["suggest.mark" + band, " ❯ "] : ["", "   "], [look, pad(first!, label_w)]]
+    if (detail_w) line.push([desc, "  " + pad(fit(detail, detail_w), detail_w)])
+    if (sel) line.push([band.trim(), " ".repeat(Math.max(width - line_len(line), 0))])
+    out.push(line)
+    for (const extra of more) out.push([[look, pad("   " + extra, sel ? width : 0)]])
+    if (stacked && detail) {
+      for (const extra of wrap_words(detail, room - 2)) out.push([[desc, pad("     " + extra, sel ? width : 0)]])
+    }
+  }
+  if (shown.length > PICKER_ROWS) out.push([["dim", `   ${pos + 1} of ${shown.length}`]])
+  out.push([], [["dim", " " + fit(hint, Math.max(width - 2, 8))]])
+  const height = options.height ?? null
+  if (height !== null && out.length > height) {
+    out = [[["title", ` ${fit(title, Math.max(width - 2, 1))}`]]]
+    if (subtitle && height >= 6) out.push([["dim", " " + fit(subtitle.split(/\s+/).filter(Boolean).join(" "),
+      Math.max(width - 2, 1))]])
+    const count = Math.max(1, height - out.length - 2)
+    const first = Math.max(0, Math.min(pos - Math.floor(count / 2), shown.length - count))
+    for (const i of shown.slice(first, first + count)) {
+      const selected = i === at
+      out.push([[selected ? "suggest.mark" : "", selected ? " ❯ " : "   "],
+        [selected ? "suggest.selected" : "suggest", fit(rows[i]![0], Math.max(width - 4, 1))]])
+    }
+    if (!shown.length) out.push([["dim", "   nothing matches"]])
+    out.push([["dim", ` ${shown.length ? pos + 1 : 0} of ${shown.length}`]])
+    out.push([["dim", " " + fit(hint, Math.max(width - 2, 1))]])
+  }
+  return out
+}
+
+export interface Question {
+  readonly title: string
+  lines(width: number, height: number): Lines
+  press(key: Key): void
+  paste(text: string): void
+}
+
+export type Picked = number | string | readonly [string, number | null] | null
+
+export interface SelectOptions {
+  readonly subtitle?: string
+  readonly initial?: number
+  readonly filterable?: boolean
+  readonly typed?: readonly [string, string] | null
+  readonly actions?: Readonly<Record<string, string>>
+  readonly keys?: string
+}
+
+const printable = (text: string): boolean =>
+  text.length > 0 && !Array.from(text).some((ch) => ch.charCodeAt(0) < 32 || ch === "\u007f")
+
+const chord = (key: Key): string => (key.ctrl ? "c-" : "") + key.name
+
+export class Select implements Question {
+  readonly title: string
+  readonly rows: ReadonlyArray<readonly [string, string]>
+  readonly options: SelectOptions
+  readonly done: (picked: Picked) => void
+  at: number
+  filter = ""
+
+  constructor(
+    title: string,
+    rows: ReadonlyArray<readonly [string, string]>,
+    options: SelectOptions,
+    done: (picked: Picked) => void
+  ) {
+    this.title = title
+    this.rows = rows
+    this.options = options
+    this.done = done
+    this.at = Math.max(0, Math.min(options.initial ?? 0, rows.length - 1))
+  }
+
+  get filterable(): boolean {
+    return this.options.filterable ?? true
+  }
+
+  offered(): boolean {
+    const q = this.filter.trim()
+    return Boolean(this.options.typed && q && !this.rows.some(([label]) => label === q))
+  }
+
+  every(): ReadonlyArray<readonly [string, string]> {
+    const typed = this.options.typed
+    return typed && this.offered() ? [...this.rows, [typed[0].replace("{}", this.filter.trim()), typed[1]]] : this.rows
+  }
+
+  shown(): Array<number> {
+    const q = this.filter.toLowerCase()
+    const found = this.rows.flatMap(([label, detail], i) =>
+      label.toLowerCase().includes(q) || detail.toLowerCase().includes(q) ? [i] : []
+    )
+    return this.offered() ? [...found, this.rows.length] : found
+  }
+
+  move(step: number): void {
+    const idx = this.shown()
+    if (!idx.length) return
+    const pos = Math.max(idx.indexOf(this.at), 0)
+    this.at = idx[Math.max(0, Math.min(idx.length - 1, pos + step))]!
+  }
+
+  lines(width: number, height: number): Lines {
+    const keys = this.options.keys
+    let hint = "↑↓ move · enter select · esc cancel" + (keys ? ` · ${keys}` : "")
+    if (this.filterable) hint += this.filter ? ` · filter: ${this.filter}` : " · type to filter"
+    return picker_body(this.title, this.every(), this.shown(), this.at, width, {
+      subtitle: this.options.subtitle ?? "",
+      hint,
+      height: Math.max(4, height)
+    })
+  }
+
+  typed(text: string): void {
+    if (!this.filterable || !printable(text)) return
+    this.filter += text
+    const idx = this.shown()
+    if (idx.length && !idx.includes(this.at)) this.at = idx[0]!
+  }
+
+  press(key: Key): void {
+    const name = key.name
+    const actions = this.options.actions ?? {}
+    const action = actions[chord(key)]
+    if (action !== undefined) {
+      const idx = this.shown()
+      this.done([action, idx.includes(this.at) && this.at !== this.rows.length ? this.at : null])
+    } else if (name === "up" || (key.ctrl && name === "p")) this.move(-1)
+    else if (name === "down" || (key.ctrl && name === "n")) this.move(1)
+    else if (name === "pageup") this.move(-PICKER_ROWS)
+    else if (name === "pagedown") this.move(PICKER_ROWS)
+    else if (name === "return") {
+      const idx = this.shown()
+      const at = idx.includes(this.at) ? this.at : idx.length ? idx[0]! : null
+      this.done(at === this.rows.length && this.offered() ? this.filter.trim() : at)
+    } else if (name === "escape" || (key.ctrl && (name === "c" || name === "d"))) this.done(null)
+    else if (name === "backspace") this.filter = this.filter.slice(0, -1)
+    else if (!key.ctrl && !key.meta) this.typed(name === "space" ? " " : key.sequence)
+  }
+
+  paste(text: string): void {
+    this.typed(text.replace(/[\r\n]+/g, " "))
+  }
+}
+
+export interface AskOptions {
+  readonly subtitle?: string
+  readonly default?: string
+  readonly hidden?: boolean
+}
+
+export class Ask implements Question {
+  readonly title: string
+  readonly options: AskOptions
+  readonly done: (text: string | null) => void
+  readonly buffer: InputBuffer
+
+  constructor(title: string, options: AskOptions, done: (text: string | null) => void) {
+    this.title = title
+    this.options = options
+    this.done = done
+    this.buffer = new InputBuffer(options.default ?? "")
+  }
+
+  lines(width: number): Lines {
+    const hidden = this.options.hidden ?? false
+    const subtitle = this.options.subtitle ?? ""
+    const out: Lines = [[["title", ` ${this.title}`]]]
+    for (const para of subtitle ? subtitle.split(/\r\n|\r|\n/) : []) {
+      for (const line of wrap_words(para.trim(), Math.max(width - 2, 8))) out.push([["dim", ` ${line}`]])
+    }
+    const b = this.buffer
+    const shown = hidden ? "•".repeat(Array.from(b.text).length) : b.text
+    const at = hidden ? Array.from(b.text.slice(0, b.cursor)).length : b.cursor
+    const before = shown.slice(0, at)
+    const under = shown.slice(at) || " "
+    const head = Array.from(under)[0]!
+    out.push([["accent.bold", " › "], ["", before], ["reverse", head], ["", under.slice(head.length)]])
+    const count = b.text && hidden ? `${b.text.length} characters · ` : ""
+    out.push([], [["dim", ` ${count}enter ${hidden ? "save" : "done"} · esc cancel`]])
+    return out
+  }
+
+  press(key: Key): void {
+    const b = this.buffer
+    const name = key.name
+    if (name === "return") {
+      const text = this.options.hidden ? b.text.split(/\s+/).join("") : b.text.trim()
+      this.done(text || null)
+    } else if (name === "escape" || (key.ctrl && (name === "c" || name === "d"))) this.done(null)
+    else if (name === "backspace" || (key.ctrl && name === "h")) b.delete_before_cursor(point_before(b.text, b.cursor))
+    else if (name === "delete") b.delete(point_after(b.text, b.cursor))
+    else if (name === "left" || (key.ctrl && name === "b")) b.cursor -= point_before(b.text, b.cursor)
+    else if (name === "right" || (key.ctrl && name === "f")) b.cursor += point_after(b.text, b.cursor)
+    else if (name === "home" || (key.ctrl && name === "a")) b.cursor = 0
+    else if (name === "end" || (key.ctrl && name === "e")) b.cursor = b.text.length
+    else if (key.ctrl && name === "u") b.remove(0, b.cursor)
+    else if (key.ctrl && name === "k") b.remove(b.cursor, b.text.length)
+    else if (key.ctrl && name === "w") {
+      const m = /\S+\s*$/.exec(b.before())
+      b.remove(m ? m.index : 0, b.cursor)
+    } else if (!key.ctrl && !key.meta) {
+      const text = name === "space" ? " " : key.sequence
+      if (printable(text)) b.insert_text(text)
+    }
+  }
+
+  paste(text: string): void {
+    const words = text.split(/\s+/).filter(Boolean)
+    this.buffer.insert_text(this.options.hidden ? words.join("") : words.join(" "))
+  }
+}
+
+export class Wait implements Question {
+  readonly title: string
+  readonly tail: (() => string) | null
+  readonly stop: () => void
+  readonly t0 = Date.now() / 1000
+  whole = false
+
+  constructor(label: string, tail: (() => string) | null, stop: () => void) {
+    this.title = label
+    this.tail = tail
+    this.stop = stop
+  }
+
+  lines(width: number, height: number): Lines {
+    const secs = Date.now() / 1000 - this.t0
+    const keys = " · esc to stop waiting" + (this.tail ? " · ctrl+o all of it" : "")
+    const out: Lines = [[["accent", ` ${SPIN[Math.trunc(secs * 8) % SPIN.length]} `], ["", this.title],
+      ["dim", `  ${duration(secs)}${keys}`]]]
+    const text = (this.tail ? this.tail() : "").replace(/\n+$/, "")
+    let lines = text ? text.split(/\r\n|\r|\n/) : []
+    const keep = this.whole ? Math.max(height - 6, 3) : TAIL_LINES
+    if (lines.length > keep) lines = [`… +${lines.length - keep + 1} lines`, ...lines.slice(-(keep - 1))]
+    for (const line of lines) {
+      const shown = fit(line.replace(OSC, "").replace(/\t/g, "    "), Math.max(width - 6, 10))
+      out.push([["rule", "   │ "], ["dim", shown]])
+    }
+    return out
+  }
+
+  press(key: Key): void {
+    if (key.name === "escape" || (key.ctrl && (key.name === "c" || key.name === "d"))) this.stop()
+    else if (key.ctrl && key.name === "o") this.whole = !this.whole
+  }
+
+  paste(): void {}
 }

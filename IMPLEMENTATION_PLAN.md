@@ -845,14 +845,14 @@ through the daemon. Servers are still reached from bash and never become model t
 
 ### 32: Terminal interface
 
-Split into 32a to 32d along instruction 3 below, because it does not fit one context window. Ticket 32 is done
-when all four are done.
+Split into 32a, 32b, 32c, 32c2 and 32d along instruction 3 below, because it does not fit one context window.
+Ticket 32 is done when all five are done.
 
 **Delivers:** running `freehand` with no arguments opens the terminal interface, which looks and behaves as today.
 
 **Blocked by:** 04, 25, 27.
 
-**Instructions** (shared by 32a to 32d)
+**Instructions** (shared by 32a to 32d and 32c2)
 
 1. Build on the approach chosen in ticket 04.
 2. This is the one place the same-shape rule does not apply. Keep the module names; design the internals for the
@@ -928,28 +928,55 @@ it back; `!` and `!!` shell commands; pasted text and images as placeholders; im
 
 ### 32c: Terminal interface: pickers, settings and commands
 
-- [ ] Done
+Split into 32c and 32c2 because the commands do not fit one context window: 32c has the pickers, the questions,
+signing in, the trust question and the commands that read or change settings; 32c2 has the commands that move
+between sessions and back through one.
 
-**Delivers:** every slash command, the pickers and questions (`select`, `confirm`, `ask`, `secret`, `wait`), the
-first-start sign-in and the trust question, `/model`, `/effort`, `/login`, `/logout`, `/resume`, `/new`, `/fork`,
-`/undo`, Esc Esc rewind, `/diff`, `/copy`, `/mcp` and the replay of a resumed session.
+- [x] Done
+
+**Delivers:** the pickers and questions (`select`, `confirm`, `ask`, `secret`, `wait`), the first-start sign-in and
+the trust question, `/help`, `/model`, `/effort`, `/thinking`, `/theme` (its picker), `/vim`, `/mouse`, `/login`,
+`/logout`, `/new`, `/rename`, `/export`, `/usage`, `/skills`, `/context`, `/diff`, `/copy` and `/mcp`.
 
 **Blocked by:** 32b.
 
 **Instructions**
 
-1. Port the pickers of `tui` and the commands of `ui.Interactive`, and `cli.pick_session` and `cli.ask_trust`.
-2. Port the tests of this part: the 35 exemptions that name ticket 32c (16 of them in `tests/test_terminal.ts`),
-   `tests/test_snapshot_repository_terminal.py`, and create `tests/test_tui_fixes.ts`, exempting
-   what 32d owns. Add the `picker=True` cases (a `/theme` picker open when the request fails) to
+1. Port the pickers of `tui` and these commands of `ui.Interactive`, and `cli.ask_trust`. A picker or question
+   takes the input's place on the screen; before the session opens (the trust question) it is drawn on its own.
+2. Port the tests of this part: the exemptions that name ticket 32c, except those 32c2 owns (Esc Esc rewind,
+   `/undo`, Ctrl-R and `Renderer.replay`, which are renamed to 32c2). Add the `picker=True` cases (a `/theme` picker
+   open when the request fails) to
    `test_a_failed_request_returns_all_pending_messages_before_the_draft_and_clears_the_inbox` in
    `tests/test_tui_audit.ts`.
 
 **Verify**
 
-- [ ] Translated tests of this part pass, and no ticket-32c exemption is left.
-- [ ] Pseudo-terminal checks of the first-start sign-in, the model picker and the trust question pass against
+- [x] Translated tests of this part pass, and no ticket-32c exemption is left.
+- [x] Pseudo-terminal checks of the first-start sign-in, the model picker and the trust question pass against
   `build/freehand` and against Python.
+
+### 32c2: Terminal interface: sessions, undo and rewind
+
+- [ ] Done
+
+**Delivers:** `/resume`, `/fork`, `/undo`, Esc Esc rewind, Ctrl-R search of what was sent, `--fork`, picking a
+session for `--resume` without an id, and the replay of a resumed session.
+
+**Blocked by:** 32c.
+
+**Instructions**
+
+1. Port `ui.Interactive` `resume`, `fork`, `undo`, `put_back`, `rewind`, `search_history`, `Renderer.replay` (and
+   the replay in `start_over`), and `cli.pick_session` and `--fork`.
+2. Port the tests of this part: the exemptions that name ticket 32c2, `tests/test_snapshot_repository_terminal.py`,
+   and create `tests/test_tui_fixes.ts`, exempting what 32d owns.
+
+**Verify**
+
+- [ ] Translated tests of this part pass, and no ticket-32c2 exemption is left.
+- [ ] A pseudo-terminal check of resuming a session (`freehand -c`, then `/resume`) passes against `build/freehand`
+  and against Python.
 
 ### 32d: Terminal interface: themes, styles and full-screen mode
 
@@ -958,7 +985,7 @@ first-start sign-in and the trust question, `/model`, `/effort`, `/login`, `/log
 **Delivers:** dark and light palettes, the terminal's background asked for and followed, syntax colours in code
 blocks, the context-edit slam, and the full screen's scrolling, search, selection, copy, Ctrl-O and resize.
 
-**Blocked by:** 32c.
+**Blocked by:** 32c2.
 
 **Instructions**
 
@@ -1072,7 +1099,8 @@ Python harness.
 | 32a | Terminal interface: the prompt, one turn, streaming, markdown and tool activity | 04, 25, 27 |
 | 32b | Terminal interface: interrupt, queued messages and shell commands | 32a |
 | 32c | Terminal interface: pickers, settings and commands | 32b |
-| 32d | Terminal interface: themes, styles and full-screen mode | 32c |
+| 32c2 | Terminal interface: sessions, undo and rewind | 32c |
+| 32d | Terminal interface: themes, styles and full-screen mode | 32c2 |
 | 33 | Desktop app bundles the executable | 28 |
 | 34 | Release pipeline, install script, and removal of the Python harness | 26, 29, 30, 31, 32d, 33 |
 

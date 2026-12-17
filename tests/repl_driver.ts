@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import type * as Scope from "effect/Scope"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import * as cli from "../src/freehand/cli.ts"
 import * as session from "../src/freehand/session.ts"
 import * as tui from "../src/freehand/tui.ts"
 import * as ui from "../src/freehand/ui.ts"
@@ -22,7 +23,12 @@ const SEQUENCES = new RegExp(
   "gu"
 )
 
-export const keys = (area: tui.InputArea, raw: string): void => {
+export interface Keyed {
+  press(key: tui.Key): void
+  paste(text: string): void
+}
+
+export const keys = (area: Keyed, raw: string): void => {
   for (const m of raw.matchAll(SEQUENCES)) {
     if (m[1] !== undefined) {
       area.paste(m[1])
@@ -46,21 +52,35 @@ export class Driver {
   static make(
     session_dir: string,
     cwd: string,
-    width = 120
+    width = 120,
+    options: { readonly prompt?: boolean; readonly sign_in?: ui.SignIn } = {}
   ): Effect.Effect<Driver, never, ui.InteractiveServices | Scope.Scope> {
     return Effect.gen(function*() {
       const buffer = { text: "" }
       const console = new tui.TextConsole((text) => {
         buffer.text += text
       }, width)
-      const app = yield* ui.Interactive.make(session_dir, cwd, { console })
+      const app = yield* ui.Interactive.make(session_dir, cwd, { console, sign_in: options.sign_in ?? cli.sign_in })
       const drv = new Driver(app, buffer)
       drv.fiber = yield* Effect.forkScoped(app.run({ refresh: () => {} }))
       const fiber = drv.fiber
+      if (options.prompt === false) return drv
       yield* wait_until(() => app.reading || fiber.pollUnsafe() !== undefined, "the prompt")
       if (!app.reading) yield* Effect.die(new Error(`the terminal stopped with ${yield* Fiber.join(fiber)}`))
       return drv
     })
+  }
+
+  asked(title: string): Effect.Effect<void> {
+    return wait_until(() => this.app.asking === title, `the question ${JSON.stringify(title)}`)
+  }
+
+  back(): Effect.Effect<void> {
+    return wait_until(() => this.app.asking === null && this.app.reading, "the input")
+  }
+
+  said(text: string): Effect.Effect<void> {
+    return wait_until(() => this.out.includes(text), `${JSON.stringify(text)} on screen`)
   }
 
   get out(): string {

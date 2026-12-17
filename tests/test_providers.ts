@@ -43,6 +43,7 @@ import {
   transcript
 } from "./fakes.ts"
 import { cli_layer, in_tmp, login, new_config } from "./headless.ts"
+import { Driver, wait_until } from "./repl_driver.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -1292,3 +1293,59 @@ it.effect("test_service_presets_configure_chat_sessions", () =>
       expect(cfg.context_window).toBe(1048576)
     })
   ))
+
+it.live("test_model_switches_a_live_session_from_gpt_to_claude_and_back", () =>
+  in_tmp((tmp_path) => {
+    const gpt = new FakeResponses([[call("bash", 1, { command: "echo hi" })], [say("GPT here.")], [say("GPT again.")]])
+    const claude = new FakeAnthropic([[text("Claude here.")]])
+    const client = HttpClient.make((request, url) =>
+      Effect.sync(() =>
+        HttpClientResponse.fromWeb(
+          request,
+          request.method === "GET"
+            ? new Response("Unsupported method ('GET')", { status: 501 })
+            : (url.pathname.endsWith("/messages") ? claude : gpt).respond(request, url)
+        )
+      )
+    )
+    return Effect.scoped(Effect.gen(function*() {
+      yield* session.save_setting("gateway", {
+        api_base: gpt.url + "/v1",
+        api_key_env: "GW_KEY",
+        anthropic_api_base: claude.url
+      })
+      yield* session.save_setting("model", "gpt-6-astra")
+      yield* session.set_trust(tmp_path, true)
+      const d = yield* session.create(tmp_path, { interactive: true })
+      const drv = yield* Driver.make(d, tmp_path)
+      yield* drv.turn("run something")
+      drv.send("/model claude-opus-5-5\r")
+      yield* wait_until(() => drv.out.includes("Model: claude-opus-5-5"), "the switch")
+      yield* drv.turn("your turn, Claude")
+      drv.send("/model gpt-6-astra\r")
+      yield* wait_until(() => drv.out.includes("Model: gpt-6-astra"), "the switch back")
+      yield* drv.turn("and GPT again")
+      yield* drv.quit()
+      const body = claude.requests[0]!
+      expect(body.model).toBe("claude-opus-5-5")
+      expect(body.system).toContain("add it as an image block to")
+      const msgs = body.messages as Array<Dict>
+      const tool_use = msgs.filter((m) => m.role === "assistant")
+        .flatMap((m) => m.content as Array<Dict>).filter((b) => b.type === "tool_use")
+      expect(tool_use[0]?.id).toBe("call_bash_1")
+      const sent = dumps(msgs)
+      expect(sent).toContain("\"tool_result\"")
+      expect(sent).toContain("was converted to the Anthropic Messages API format")
+      expect(sent).not.toContain("encrypted_content")
+      expect(msgs[0]!.type).not.toBe("reasoning")
+      const back = gpt.requests.at(-1)!
+      expect(back.instructions).toContain("add it as an input_image part to")
+      const input = back.input as Array<Dict>
+      expect(input.some((i) => i.type === "function_call" && i.call_id === "call_bash_1")).toBe(true)
+      expect(dumps(input)).toContain("Claude here.")
+      expect(dumps(input)).toContain("converted to the OpenAI Responses API format")
+      expect(JSON.parse(readFileSync(join(d, "config.json"), "utf8")).provider).toBe("openai-responses")
+      expect((yield* session.load_settings).model).toBe("gpt-6-astra")
+      expect(drv.out).toContain("Claude here.")
+    })).pipe(Effect.provide(cli_layer(tmp_path, client, { GW_KEY: "k" })))
+  }))

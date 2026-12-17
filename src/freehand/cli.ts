@@ -58,6 +58,7 @@ import * as server from "./server.ts"
 import * as screen from "./screen.ts"
 import * as session from "./session.ts"
 import * as stats from "./stats.ts"
+import * as style from "./style.ts"
 import * as ui from "./ui.ts"
 import * as usercommands from "./usercommands.ts"
 
@@ -2630,17 +2631,9 @@ const run_interactive = (
     let d = resuming ? yield* pick_session(output, cwd, args.resume || null, args.cont) : null
     const resumed = d !== null
     if (d === null) {
-      const unasked = (yield* session.trust(cwd)) === null
-      if (unasked) {
-        output.err("This folder's AGENTS.md and project skills are left out: the question whether to trust a folder " +
-          "is not ported yet (ticket 32c).\n")
-      }
-      d = yield* session.create(cwd, {
-        interactive: true,
-        overrides: unasked ? { ...overrides, project_instructions: false } : overrides
-      })
+      if ((yield* session.trust(cwd)) === null && (yield* ask_trust(cwd)) === null) return 0
+      d = yield* session.create(cwd, { interactive: true, overrides })
     }
-    const key_names = Object.values(KEY_SERVICES).map(([, , env]) => env)
     let bound: Array<string> = []
     if (resumed) {
       bound = ["provider", "api_base", "api_key_env"].filter((k) => Object.hasOwn(overrides, k))
@@ -2649,8 +2642,36 @@ const run_interactive = (
       }
     }
     const applied = resumed ? Object.fromEntries(Object.entries(overrides).filter(([k]) => !bound.includes(k))) : {}
-    return yield* screen.run(d, cwd, { first: args.first, overrides, key_names, applied })
+    return yield* screen.run(d, cwd, { first: args.first, overrides, sign_in, applied })
   })
+
+export const ask_trust = (
+  cwd: string,
+  pick: typeof screen.select = screen.select
+): Effect.Effect<boolean | null, never, Services> =>
+  Effect.gen(function*() {
+    const palette = style.PALETTES[yield* style.detect(field(yield* session.load_settings, "theme"))]!
+    const rows = [["Yes, I trust this folder", "its AGENTS.md and project skills are loaded"],
+      ["No", "its AGENTS.md and project skills are left out"]] as const
+    const answer = yield* pick(palette, "Do you trust the files in this folder?", rows, {
+      filterable: false,
+      subtitle: `${yield* session.project_key(cwd)}\n Either way, commands run with your permissions: Freehand has ` +
+        "no sandbox. Use a container for code you do not trust."
+    })
+    if (typeof answer !== "number") return null
+    yield* session.set_trust(cwd, answer === 0).pipe(Effect.orDie)
+    return answer === 0
+  })
+
+export const sign_in: ui.SignIn = {
+  key_services: KEY_SERVICES,
+  google_services: GOOGLE_SERVICES,
+  save_key: (label, provider, name, key, options) => save_key(label, provider, name, key, options),
+  remote_sign_in: () => remote_sign_in(),
+  open_browser: (url) => open_browser(url),
+  login_copilot: (output, args) => login_copilot(output, args),
+  chatgpt: (store, options) => auth.login(store, options)
+}
 
 const unported_command = (name: string): never => {
   const ticket = COMMANDS[name]

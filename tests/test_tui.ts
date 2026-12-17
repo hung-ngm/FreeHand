@@ -9,6 +9,7 @@ import * as tui from "../src/freehand/tui.ts"
 import * as ui from "../src/freehand/ui.ts"
 import { call, FakeResponses, say } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
+import { keys } from "./repl_driver.ts"
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Array.from({ length: 32 }, () => 0)])
 
@@ -100,3 +101,20 @@ it.live("test_html_export_has_messages_commands_output_and_images", () =>
       expect(page).toContain("Model calls")
     })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
   }))
+
+const pick = (raw: string, rows: ReadonlyArray<readonly [string, string]>, options: tui.SelectOptions = {}) => {
+  let picked: tui.Picked | undefined
+  keys(new tui.Select("Pick", rows, options, (p) => {
+    picked ??= p
+  }), raw)
+  return picked
+}
+
+it("test_select_moves_with_arrows_filters_by_typing_and_cancels", () => {
+  const rows = [["one", "a"], ["two", "b"], ["three", "c"]] as const
+  expect(pick("\x1b[B\r", rows)).toBe(1)
+  expect(pick("\x1b[B\x1b[B\x1b[B\x1b[A\r", rows)).toBe(1)
+  expect(pick("thr\r", rows)).toBe(2)
+  expect(pick("\x1b", rows)).toBe(null)
+  expect(pick("\r", rows, { initial: 2 })).toBe(2)
+})

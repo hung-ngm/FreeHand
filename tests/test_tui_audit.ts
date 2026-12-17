@@ -173,8 +173,8 @@ describe("test_a_leading_space_sends_literal_text_and_absolute_paths_remain_mess
 })
 
 describe("test_a_failed_request_returns_all_pending_messages_before_the_draft_and_clears_the_inbox", () => {
-  for (const status of [401, 500]) {
-    it.live(`status=${status}-picker=false`, () =>
+  for (const status of [401, 500]) for (const picker of [false, true]) {
+    it.live(`status=${status}-picker=${picker}`, () =>
       in_tmp((tmp_path) =>
         Effect.scoped(Effect.gen(function*() {
           const entered = yield* Deferred.make<void>()
@@ -202,11 +202,21 @@ describe("test_a_failed_request_returns_all_pending_messages_before_the_draft_an
             drv.send("second followup\r")
             yield* wait_until(() => drv.app.queued.length === 2)
             expect(drv.app.queued).toEqual(["first followup", "second followup"])
-            drv.send("draft")
-            yield* wait_until(() => drv.input.text === "draft")
+            if (picker) {
+              drv.send("/theme\r")
+              yield* wait_until(() => drv.app.asking === "Theme")
+            } else {
+              drv.send("draft")
+              yield* wait_until(() => drv.input.text === "draft")
+            }
             Deferred.doneUnsafe(release, Exit.void)
+            if (picker) {
+              yield* wait_until(() => !drv.app.busy)
+              drv.send("\x1b")
+            }
             yield* drv.wait_idle()
-            yield* wait_until(() => drv.input.text === "first followup\n\nsecond followup\n\ndraft", "the input", 3000)
+            const expected = "first followup\n\nsecond followup" + (picker ? "" : "\n\ndraft")
+            yield* wait_until(() => drv.input.text === expected, "the input", 3000)
             expect(drv.app.queued).toEqual([])
             expect(drv.app.agent.take_inbox()).toEqual([])
             expect(drv.out).toContain("back in the input")
@@ -218,5 +228,22 @@ describe("test_a_failed_request_returns_all_pending_messages_before_the_draft_an
             expect(yield* drv.quit()).toBe(0)
           }).pipe(Effect.ensuring(Deferred.done(release, Exit.void)), Effect.provide(cli_layer(tmp_path, client)))
         }))))
+  }
+})
+
+it("test_small_picker_keeps_the_selected_choice_and_cancel_hint_visible", () => {
+  const rows = [["Continue with ChatGPT", "Open a browser and finish signing in"],
+    ["Paste an OpenAI API key", "Kept locally, never shown"],
+    ["Paste an Anthropic API key", "Use Claude models"],
+    ["Another service or gateway", "Configure the URL and credential"]] as const
+  for (let selected = 0; selected < rows.length; selected++) {
+    const body = tui.picker_body("Set up Freehand", rows, rows.map((_, i) => i), selected, 40, {
+      subtitle: "Choose how to reach a model service from this terminal.",
+      hint: "↑↓ move · enter select · esc cancel",
+      height: 10
+    }).map(tui.plain).join("\n")
+    expect(body.split("\n").length).toBeLessThanOrEqual(10)
+    expect(body).toContain("❯ " + rows[selected]![0])
+    expect(body).toContain("esc cancel")
   }
 })

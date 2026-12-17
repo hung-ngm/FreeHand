@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
 import { execFileSync, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
@@ -12,6 +12,9 @@ import * as session from "../src/freehand/session.ts"
 import { Snapshots } from "../src/freehand/snapshots.ts"
 import { agent_layer, call, FakeResponses, make_session, run_agent, say, transcript } from "./fakes.ts"
 import { cli_layer, in_tmp, run_cli } from "./headless.ts"
+import * as cli from "../src/freehand/cli.ts"
+import type * as screen from "../src/freehand/screen.ts"
+import type * as tui from "../src/freehand/tui.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -170,3 +173,30 @@ it.live("test_looking_at_a_repository_does_not_run_its_fsmonitor", () =>
       expect(yield* snaps.checkpoint("before")).not.toBe(null)
       expect(existsSync(ran)).toBe(false)
     }).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+it.live("test_the_trust_question_says_there_is_no_sandbox_and_records_the_answer", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const sub = join(tmp_path, "sub")
+      mkdirSync(sub)
+      const asked: Array<[string, ReadonlyArray<readonly [string, string]>, string | undefined]> = []
+      const answering = (answer: tui.Picked): typeof screen.select => (_palette, title, rows, options = {}) =>
+        Effect.sync(() => {
+          asked.push([title, rows, options.subtitle])
+          return answer
+        })
+      expect(yield* cli.ask_trust(sub, answering(1))).toBe(false)
+      expect(yield* session.trust(sub)).toBe(false)
+      const [title, rows, subtitle] = asked[0]!
+      expect(title).toBe("Do you trust the files in this folder?")
+      expect(subtitle).toContain(realpathSync(sub))
+      expect(subtitle).toContain("no sandbox")
+      expect(subtitle).toContain("container")
+      expect(rows[0]![1]).toContain("AGENTS.md")
+      expect(JSON.stringify(rows)).not.toContain("sandbox")
+      expect(yield* cli.ask_trust(tmp_path, answering(null))).toBe(null)
+      expect(yield* session.trust(tmp_path)).toBe(null)
+      expect(yield* cli.ask_trust(tmp_path, answering(0))).toBe(true)
+      expect(yield* session.trust(tmp_path)).toBe(true)
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))

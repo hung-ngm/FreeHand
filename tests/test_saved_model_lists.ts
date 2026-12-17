@@ -6,7 +6,8 @@ import * as connections from "../src/freehand/connections.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import { add, type Answer, fake, in_web, item, listing, post, state } from "./connections.ts"
-import { in_tmp } from "./headless.ts"
+import { cli_layer, in_tmp } from "./headless.ts"
+import { Driver } from "./repl_driver.ts"
 import { bench_post, call, create, type Served } from "./web.ts"
 
 const LOCAL = { provider: "openai-chat", auth: "none", api_base: "http://localhost:9000/v1" }
@@ -245,3 +246,24 @@ it.live("test_a_model_save_drops_a_hand_edited_number_instead_of_failing", () =>
       const stored = yield* profile(cid)
       expect([(stored.config as Dict).model, "models" in stored]).toEqual(["other", false])
     })))
+
+it.live("test_the_terminal_model_command_uses_the_saved_list_without_fetching", () =>
+  in_tmp((tmp_path) => {
+    const { asked, client } = fake(listing())
+    return Effect.scoped(Effect.gen(function*() {
+      const config = { provider: "openai-chat", auth: "none", api_base: "http://localhost:9000/v1", model: "local" }
+      yield* session.write_settings({
+        ...config,
+        connections: { current: { name: "Current", models: ["local", "other"], config } }
+      })
+      yield* session.set_trust(tmp_path, true)
+      const drv = yield* Driver.make(yield* session.create(tmp_path, { interactive: true }), tmp_path)
+      expect(yield* drv.app.models()).toEqual(["local", "other"])
+      expect(drv.out).not.toContain("Listing the models")
+      expect(asked).toEqual([])
+      yield* connections.mutate({ operation: "models", id: "current", models: ["local", "third"] })
+      expect(yield* drv.app.models()).toEqual(["local", "third"])
+      expect(asked).toEqual([])
+      yield* drv.quit()
+    })).pipe(Effect.provide(cli_layer(tmp_path, client)))
+  }))

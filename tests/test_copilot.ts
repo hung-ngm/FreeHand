@@ -834,3 +834,44 @@ it.live("test_runtime_is_downloaded_checked_and_cached_once", () =>
       }).pipe(Effect.provide(cli_layer(tmp_path, client, { COPILOT_CLI_PATH: "/opt/copilot-runtime" })))
     })
   }))
+
+it.live("test_tui_copilot_login_is_offered_without_changing_other_choices", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const picked: Array<[unknown, unknown]> = []
+      const asked: Array<string | undefined> = []
+      const said: Array<string> = []
+      const answers: Array<number | null> = [4, 0, 4, 1, 4, null]
+      const fake_terminal = Object.create(ui.Interactive.prototype) as ui.Interactive
+      Object.assign(fake_terminal, {
+        agent: { cfg: { provider: "copilot" } },
+        select: (title: string, rows: ReadonlyArray<readonly [string, string]>, options: { subtitle?: string }) =>
+          Effect.sync(() => {
+            if (title.includes("sign-in in a file")) {
+              asked.push(options.subtitle)
+              expect(rows.map((r) => r[0])).toEqual(["Continue", "Cancel"])
+            } else {
+              expect(rows[0]![0]).toBe("Continue with ChatGPT")
+              expect(rows[4]![0]).toContain("Copilot")
+            }
+            return answers.shift()!
+          }),
+        adopt_credentials: () => Effect.succeed(true),
+        say: (text: string) => said.push(text),
+        sign_in: {
+          ...cli.sign_in,
+          login_copilot: (_output: unknown, args: { default: unknown; allow_plaintext: unknown }) =>
+            Effect.sync(() => {
+              picked.push([args.default, args.allow_plaintext])
+              return 0
+            })
+        }
+      })
+      expect(yield* fake_terminal.login()).toBe(true)
+      expect(picked).toEqual([[true, true]])
+      expect(asked).toEqual([yield* copilot.storage_notice])
+      for (let i = 0; i < 2; i++) yield* fake_terminal.login()
+      expect(picked).toEqual([[true, true]])
+      expect(asked.length).toBe(3)
+      expect(said.slice(-2).every((s) => s.includes("nothing was saved"))).toBe(true)
+    }).pipe(Effect.provide(cli_layer(tmp_path, undefined, NO_TOKENS)))))

@@ -1,5 +1,6 @@
 """The full screen as a person sees it: the first message, a reply in Markdown, a run of commands, stopping a turn,
-a message typed while the model works, and shell commands.
+a message typed while the model works, shell commands, the first-start sign-in, the model picker and the question
+whether to trust a folder.
 With --terminal-binary these run the compiled executable instead of `python -m freehand`."""
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import pytest
 
 from fakes import FakeResponses, call, say
 from freehand import session
+from freehand.runtime import auth
 from pty_driver import Pty, environment
 
 
@@ -17,16 +19,19 @@ from pty_driver import Pty, environment
 def terminal(tmp_path, isolated_home):
     opened = []
 
-    def start(script, cols=100, rows=30):
+    def start(script, cols=100, rows=30, models=None, trusted=True, key="sk-test", local=True):
         work = tmp_path / "work"
         work.mkdir(exist_ok=True)
         (work / "a.txt").write_text("alpha\n")
-        srv = FakeResponses(script)
-        session.save_setting("api_base", srv.url)
+        srv = FakeResponses(script, models=models)
+        if local:
+            session.save_setting("api_base", srv.url)
         session.save_setting("session_titles", "off")
         session.save_setting("theme", "dark")
-        session.set_trust(work, True)
-        term = Pty([], work, environment(tmp_path, isolated_home, OPENAI_API_KEY="sk-test"), cols=cols, rows=rows)
+        if trusted:
+            session.set_trust(work, True)
+        keys = {"OPENAI_API_KEY": key} if key else {}
+        term = Pty([], work, environment(tmp_path, isolated_home, **keys), cols=cols, rows=rows)
         opened.append((term, srv))
         return term, srv
 
@@ -148,3 +153,59 @@ def test_bang_runs_a_shell_command_shares_its_output_and_double_bang_keeps_it_pr
     quit_cleanly(term)
     sent = json.dumps(srv.requests[0]["input"])
     assert "$ echo visible-output\\nvisible-output\\n[exit 0]" in sent and "private-output" not in sent
+
+
+def test_a_first_start_without_credentials_asks_how_to_sign_in_and_takes_a_key_unseen(terminal, isolated_home):
+    term, _ = terminal([], key=None, local=False)
+    term.wait_shown("Set up Freehand")
+    term.wait_shown("Continue with ChatGPT")
+    term.send("\x1b[B\x1b[B\r")
+    term.wait_shown("Anthropic API key")
+    term.send("sk-ant-never-shown")
+    term.wait_shown("18 characters")
+    assert "sk-ant" not in term.shown
+    term.send("\r")
+    term.wait_shown("Anthropic API key saved in")
+    term.wait_shown("This session now uses")
+    assert "sk-ant-never-shown" not in term.text
+    quit_cleanly(term)
+    assert auth.Store().api_keys() == {"ANTHROPIC_API_KEY": "sk-ant-never-shown"}
+    assert session.load_settings()["provider"] == "anthropic"
+
+
+def test_the_model_picker_lists_the_models_filters_and_switches(terminal):
+    session.save_setting("auth", "none")
+    term, srv = terminal([[say("Switched.")]], models=["gpt-test-one", "gpt-test-two", "other-model"])
+    term.wait_shown("? for shortcuts")
+    term.send("/model\r")
+    term.wait_shown("gpt-test-two")
+    assert "Model" in term.shown and "type to filter" in term.shown
+    term.send("two")
+    term.wait_shown("filter: two")
+    wait_gone(term, "other-model")
+    term.send("\r")
+    term.wait_shown("Model: gpt-test-two")
+    term.send("hi\r")
+    term.wait_shown("Switched.")
+    quit_cleanly(term)
+    assert srv.requests[0]["model"] == "gpt-test-two"
+    assert session.load_settings()["model"] == "gpt-test-two"
+
+
+def test_an_untrusted_folder_is_asked_about_first_and_the_answer_is_kept(terminal, tmp_path):
+    term, srv = terminal([[say("Hi.")]], trusted=False)
+    term.wait_shown("Do you trust the files in this folder?")
+    term.wait_shown("no sandbox")
+    assert "Yes, I trust this folder" in term.shown
+    term.send("\x1b[B\r")
+    quit_cleanly(term)
+    assert session.trust(tmp_path / "work") is False
+
+
+def test_esc_at_the_trust_question_leaves_without_a_session(terminal, tmp_path, isolated_home):
+    term, srv = terminal([], trusted=False)
+    term.wait_shown("Do you trust the files in this folder?")
+    term.send("\x1b")
+    assert term.wait_exit() == 0
+    assert session.trust(tmp_path / "work") is None
+    assert not list((isolated_home / "sessions").glob("*"))
