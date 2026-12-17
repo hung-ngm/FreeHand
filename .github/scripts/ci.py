@@ -9,8 +9,8 @@ import subprocess
 import sys
 
 
-CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'typescript', 'delivery', 'install-script',
-          'desktop-dependencies')
+CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'typescript', 'typescript-binary', 'delivery',
+          'install-script', 'desktop-dependencies')
 
 
 def documentation(path):
