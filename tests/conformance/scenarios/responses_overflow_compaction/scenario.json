@@ -1,0 +1,9 @@
+{
+ "provider": "responses",
+ "script": [
+  ["error", 400, {"error": {"code": "context_length_exceeded", "type": "invalid_request_error", "message": "Your input exceeds the context window of this model."}}],
+  [{"type": "message", "id": "msg2", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "## Goal\nFix the failing date parser test without changing parse_date's public API.\n## Progress\n### Done\n- parse_date keeps the UTC offset; tests/test_dates.py passes.", "annotations": []}]}],
+  [{"type": "message", "id": "msg3", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "## Original Request\nAdd a docstring to parse_date and run the whole suite.", "annotations": []}]}],
+  [{"type": "message", "id": "msg4", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Added the docstring to parse_date; the whole suite passes (144 tests).", "annotations": []}]}]
+ ]
+}

@@ -754,6 +754,23 @@ export class SessionBusy extends Data.TaggedError("SessionBusy")<{ readonly mess
 
 export class SwitchRefused extends Data.TaggedError("SwitchRefused")<{ readonly message: string }> {}
 
+class SummaryFailed extends Data.TaggedError("SummaryFailed")<{ readonly message: string }> {}
+
+const REQUEST_EXTRA_OWNED = [
+  "tools",
+  "tool_choice",
+  "parallel_tool_calls",
+  "messages",
+  "input",
+  "system",
+  "instructions",
+  "max_tokens",
+  "max_completion_tokens",
+  "max_output_tokens",
+  "response_format",
+  "text"
+]
+
 interface Retry {
   readonly attempt: number
   readonly wait: number
@@ -876,6 +893,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   _req: number | null = null
   _summary = ""
   _compacting = false
+  _summary_request: _compaction.SummaryRequest | null = null
   request_ends: Array<number> = []
   observer: Listener | null = null
   log_to_stderr = true
@@ -1413,7 +1431,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       this._pending_summaries = []
       this._response_started = false
       this._last_transport = "http"
-      const out = yield* this.provider.send(this, token, kind)
+      const out = yield* this.provider.send(this._summary_request ?? this, token, kind)
       out._latency_s = (yield* now) - t1
       const extra: Dict = {}
       for (const k of ["incomplete_details", "refusal", "stop_reason"]) {
@@ -1790,12 +1808,129 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     })
   }
 
-  compact_context(force = false): boolean {
-    const opts = _compaction.settings(this.cfg)
-    const before = _compaction.context_tokens(this)
-    const limit = _compaction.threshold(this.cfg, truthy(opts.enabled) ? opts : { ...opts, threshold_tokens: null })
-    if (!force && (limit === null || before <= limit)) return false
-    return unported(18, "compacting the context")
+  compaction_event(kind: string, fields: Dict): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return Effect.andThen(this.journal(kind, fields), Effect.sync(() => this.observe(kind, fields)))
+  }
+
+  compact_context(force = false): Effect.Effect<boolean, never, _providers.SendServices> {
+    return Effect.gen({ self: this }, function*() {
+      const opts = _compaction.settings(this.cfg)
+      const before = _compaction.context_tokens(this)
+      const limit = _compaction.threshold(this.cfg, truthy(opts.enabled) ? opts : { ...opts, threshold_tokens: null })
+      if (!force && (limit === null || before <= limit)) return false
+      const prepared = _compaction.prepare(this.items, opts.keep_recent_tokens as number)
+      if (prepared === null) return false
+      const original = this.items
+      const original_cfg = this.cfg
+      const last_context = this.meta.last_context_tokens
+      const context_est = this.context_est
+      const original_sha = this.transcript_sha
+      const reason = force ? "overflow" : truthy(opts.enabled) ? "threshold" : "fallback"
+      this.observe("compaction_start", { tokens_before: before, reason })
+      const failed = (error: string) => Effect.as(this.compaction_event("compaction_failed", { error }), null)
+      const summarize = Effect.gen({ self: this }, function*() {
+        this._compacting = true
+        const request = new _compaction.SummaryRequest(this)
+        this._summary_request = request
+        const parts: Array<string> = []
+        const tasks: Array<readonly [Array<Dict>, string, boolean]> = [[prepared.history, prepared.previous, false]]
+        if (prepared.prefix.length > 0) tasks.push([prepared.prefix, "", true])
+        for (const [messages, previous, split] of tasks) {
+          if (messages.length === 0 && !previous) continue
+          const content = _compaction.prompt(messages, this.provider, previous, split)
+          request.items = [this.provider.user([{ type: "input_text", text: content }])]
+          let cap = py_int(py_or(field(original_cfg, "max_output_tokens"), 16384))
+          const window = field(original_cfg, "context_window")
+          if (truthy(window)) {
+            cap = Math.min(
+              cap,
+              py_int(window) - _compaction.estimate(request.items) - _compaction.estimate(request.prompt) - 1024
+            )
+          }
+          if (cap < 256) return yield* new SummaryFailed({ message: "not enough context space to generate a summary" })
+          const extra: Dict = { ...dict_of(py_or(field(original_cfg, "request_extra"), {})) }
+          for (const key of REQUEST_EXTRA_OWNED) delete extra[key]
+          request.cfg = {
+            ...original_cfg,
+            max_output_tokens: cap,
+            mid_turn_steering: "off",
+            parallel_tool_calls: true,
+            request_extra: extra
+          }
+          const resp = yield* this.call_model()
+          yield* this.account(resp)
+          this.meta.last_context_tokens = last_context
+          this.context_est = context_est
+          const [, calls, reply] = this.provider.digest(resp, false)
+          const refused_part = py_iter(py_or(field(resp, "output"), [])).some((item) =>
+            isDict(item) &&
+            py_iter(py_or(field(item, "content"), [])).some((part) => isDict(part) && field(part, "type") === "refusal")
+          )
+          if (
+            field(resp, "status") !== "completed" || calls.length > 0 || !py_strip(reply) ||
+            truthy(field(resp, "refusal")) || field(resp, "stop_reason") === "refusal" || refused_part
+          ) {
+            return yield* new SummaryFailed({
+              message: "the summary was empty, incomplete, refused, or contained tool calls"
+            })
+          }
+          parts.push((split ? "## Current Task (Early Messages)\n" : "") + py_strip(reply))
+        }
+        return parts.join("\n\n")
+      })
+      const summary = yield* summarize.pipe(
+        Effect.catchTags({
+          ModelError: (exc) => failed(this.failure_text(exc)),
+          NeedLogin: (exc) => failed(exc.message),
+          SummaryFailed: (exc) => failed(exc.message)
+        }),
+        Effect.ensuring(Effect.suspend(() => {
+          this._compacting = false
+          this._summary_request = null
+          this.meta.last_context_tokens = last_context
+          this.context_est = context_est
+          return this.save_meta()
+        }))
+      )
+      if (summary === null) return false
+      const replacement = [
+        this.provider.user([{ type: "input_text", text: _compaction.PREFIX + summary + _compaction.SUFFIX }]),
+        ...prepared.kept
+      ]
+      if (!summary || _compaction.estimate(replacement) >= _compaction.estimate(original)) {
+        yield* this.compaction_event("compaction_failed", { error: "the summary would not reduce the context" })
+        return false
+      }
+      yield* this.load_transcript_if_edited()
+      if (this.transcript_sha !== original_sha) {
+        yield* this.compaction_event("compaction_failed", {
+          error: "the transcript changed while summarizing; kept the edit"
+        })
+        return false
+      }
+      const turn = this.meta.turn as number
+      const id = crypto.randomUUID().replaceAll("-", "").slice(0, 8)
+      const archive = path_join(this.out_dir, `compaction-${String(turn).padStart(4, "0")}-${id}.json`)
+      yield* write_json(archive, { items: original })
+      this.trace.edit(turn, "compaction", original, replacement)
+      this.items = replacement
+      this.request_ends = []
+      delete this.meta.compaction_usage
+      this.context_est = _compaction.context_tokens(this)
+      this.edited_pending = true
+      yield* this.save_transcript()
+      yield* this.save_meta()
+      yield* this.compaction_event("compaction", {
+        tokens_before: before,
+        estimated_tokens_after: this.context_est,
+        old_items: original.length,
+        new_items: replacement.length,
+        archive,
+        reason,
+        fallback: !truthy(opts.enabled)
+      })
+      return true
+    })
   }
 
   _session_lock(): Effect.Effect<void, SessionBusy, FileSystem.FileSystem | Scope.Scope> {
@@ -1918,13 +2053,26 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   }
 
   model_failed(
-    exc: ModelError
-  ): Effect.Effect<readonly [string, string] | null, never, FileSystem.FileSystem | Digest.Digest> {
+    exc: ModelError,
+    overflow_compacted: boolean
+  ): Effect.Effect<readonly [string, string] | "compacted" | null, never, _providers.SendServices> {
     return Effect.gen({ self: this }, function*() {
       if (exc.status === 400 && /\beffort\b|\breasoning_effort\b/i.test(exc.body)) {
         return ["error", this.failure_text(exc)] as const
       }
-      if (_compaction.overflow(exc)) return unported(18, "compacting the context after it overflowed the window")
+      const context_full = (): readonly [string, string] => {
+        const context_window = field(this.cfg, "context_window")
+        const window = truthy(context_window) ? ` of ${group_thousands(py_int(context_window))}` : ""
+        return [
+          "context_full",
+          `the context no longer fits the model's window${window} tokens ` +
+          `(last request: ${group_thousands(this.meta.last_context_tokens as number)} tokens before this turn)`
+        ] as const
+      }
+      if (_compaction.overflow(exc)) {
+        if (!overflow_compacted && (yield* this.compact_context(true))) return "compacted"
+        return context_full()
+      }
       const fs = yield* FileSystem.FileSystem
       const last_good = path_join(this.state_dir, "transcript.last_good.json")
       if (
@@ -1981,15 +2129,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
           `Usage limit reached on your ChatGPT plan (or on Freehand's share of it). Manage usage: ${_auth.USAGE_URL}`
         ] as const
       }
-      if (exc.code === "context_length_exceeded" || CONTEXT_FULL.test(exc.body)) {
-        const context_window = field(this.cfg, "context_window")
-        const window = truthy(context_window) ? ` of ${group_thousands(py_int(context_window))}` : ""
-        return [
-          "context_full",
-          `the context no longer fits the model's window${window} tokens ` +
-          `(last request: ${group_thousands(this.meta.last_context_tokens as number)} tokens before this turn)`
-        ] as const
-      }
+      if (exc.code === "context_length_exceeded" || CONTEXT_FULL.test(exc.body)) return context_full()
       return ["error", this.failure_text(exc)] as const
     })
   }
@@ -1999,6 +2139,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       const start_turn = this.meta.turn as number
       let empty_replies = 0
       if (field(this.cfg, "progress_updates") === true) return unported(19, "progress reminders")
+      let overflow_compacted = false
       while (true) {
         const m = this.meta
         const max_turns = field(this.cfg, "max_turns")
@@ -2017,7 +2158,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
           this.observe("delivered", { text, images })
         }
         m.turn = (m.turn as number) + 1
-        this.compact_context()
+        if (!overflow_compacted) yield* this.compact_context()
         if (truthy(max_cost) && py_float(m.cost_usd) >= py_float(max_cost)) {
           return ["stopped_max_cost", `max_cost_usd=${py_str(max_cost)} reached`] as const
         }
@@ -2026,14 +2167,16 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         const called = yield* Effect.result(this.call_model())
         if (Result.isFailure(called)) {
           if (Predicate.isTagged(called.failure, "NeedLogin")) return ["error", called.failure.message] as const
-          const ended = yield* this.model_failed(called.failure)
-          if (ended !== null) return ended
+          const ended = yield* this.model_failed(called.failure, overflow_compacted)
+          if (ended === "compacted") overflow_compacted = true
+          else if (ended !== null) return ended
           continue
         }
         const resp = called.success
         this.edited_pending = false
         if (truthy(field(resp, "_steered"))) yield* this.steered([...(resp._steered as ReadonlyArray<string>)])
         yield* this.account(resp)
+        overflow_compacted = false
         if (checkpoint !== null) this.meta.compaction_usage = { ...checkpoint, tokens: m.last_context_tokens }
         const refused = yield* this.handle_refusal(resp)
         if (refused) {

@@ -475,7 +475,7 @@ recovered from.
 
 ### 18: Compaction on context overflow
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** when the service reports a context overflow, the runtime compacts as today and the turn continues.
 
@@ -488,8 +488,8 @@ recovered from.
 
 **Verify**
 
-- [ ] Translated compaction and context-window tests pass.
-- [ ] Passes conformance: an overflow error followed by a successful compacted request, in comparison mode.
+- [x] Translated compaction and context-window tests pass.
+- [x] Passes conformance: an overflow error followed by a successful compacted request, in comparison mode.
 
 ### 19: Call trace, usage accounting and progress
 
@@ -799,6 +799,9 @@ through the daemon. Servers are still reached from bash and never become model t
    activity display; interrupt and queued messages; shell commands; pickers and settings; themes and styles;
    full-screen mode.
 4. If this does not fit one context window, split it along that list by editing this plan first.
+5. Port `ui.compaction_note` with the terminal's notes, then add the last check of the Python
+   `test_with_summaries_off_a_fallback_waits_for_the_window_edge` to its twin in `tests/test_compaction.ts`; ticket 18
+   left it out because it calls the terminal's note.
 
 **Verify**
 
