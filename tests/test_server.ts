@@ -1386,12 +1386,14 @@ it.live("test_a_session_is_listed_from_its_first_message_and_projects_keep_the_o
   in_tmp((tmp_path) => {
     const fake = new FakeResponses([[tool_call("bash", 1, { command: "sleep 1.5" })], [say("one")]])
     return Effect.scoped(Effect.gen(function*() {
+      const work = join(tmp_path, "work")
       const other = join(tmp_path, "other")
+      mkdirSync(work)
       mkdirSync(other)
       yield* session.save_setting("session_titles", "off")
       yield* session.save_setting("api_base", fake.url)
-      for (const folder of [tmp_path, other]) yield* session.set_trust(folder, true)
-      const s = yield* start(tmp_path)
+      for (const folder of [work, other]) yield* session.set_trust(folder, true)
+      const s = yield* start(work)
       const listed = Effect.map(call(s, "/api/state"), (got) =>
         (got.data.projects as Array<Dict>).map((p) => [p.path, (p.sessions as Array<Dict>).map((x) => x.id)]))
       const idle = (sid: string) =>
@@ -1401,12 +1403,12 @@ it.live("test_a_session_is_listed_from_its_first_message_and_projects_keep_the_o
             yield* Effect.sleep("20 millis")
           }
         })
-      const a = String((yield* post(s, "/api/sessions", { cwd: tmp_path })).data.id)
+      const a = String((yield* post(s, "/api/sessions", { cwd: work })).data.id)
       yield* post(s, `/api/sessions/${a}/message`, { text: "slow one" })
       yield* wait_until(() => fake.requests.length > 0, 20)
-      expect(yield* listed).toContainEqual([tmp_path, [a]])
+      expect(yield* listed).toContainEqual([work, [a]])
       yield* idle(a)
-      expect(yield* listed).toContainEqual([tmp_path, [a]])
+      expect(yield* listed).toContainEqual([work, [a]])
     })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
   }))
 
@@ -1414,12 +1416,14 @@ it.live("test_a_session_is_listed_from_its_first_message_and_projects_keep_the_o
   in_tmp((tmp_path) => {
     const fake = new FakeResponses([[say("one")], [say("two")], [say("three")]])
     return Effect.scoped(Effect.gen(function*() {
+      const work = join(tmp_path, "work")
       const other = join(tmp_path, "other")
+      mkdirSync(work)
       mkdirSync(other)
       yield* session.save_setting("session_titles", "off")
       yield* session.save_setting("api_base", fake.url)
-      for (const folder of [tmp_path, other]) yield* session.set_trust(folder, true)
-      const s = yield* start(tmp_path)
+      for (const folder of [work, other]) yield* session.set_trust(folder, true)
+      const s = yield* start(work)
       const listed = Effect.map(call(s, "/api/state"), (got) =>
         (got.data.projects as Array<Dict>).map((p) => [p.path, (p.sessions as Array<Dict>).map((x) => x.id)]))
       const idle = (sid: string) =>
@@ -1429,18 +1433,18 @@ it.live("test_a_session_is_listed_from_its_first_message_and_projects_keep_the_o
             yield* Effect.sleep("20 millis")
           }
         })
-      const a = String((yield* post(s, "/api/sessions", { cwd: tmp_path })).data.id)
+      const a = String((yield* post(s, "/api/sessions", { cwd: work })).data.id)
       yield* post(s, `/api/sessions/${a}/message`, { text: "first" })
       yield* idle(a)
       const b = String((yield* post(s, "/api/sessions", { cwd: other })).data.id)
       yield* post(s, `/api/sessions/${b}/message`, { text: "hello" })
       yield* idle(b)
-      expect((yield* listed).map(([p]) => p).slice(0, 2)).toEqual([other, tmp_path])
+      expect((yield* listed).map(([p]) => p).slice(0, 2)).toEqual([other, work])
       yield* session.set_title(join(yield* session.sessions_dir, a), "renamed")
-      expect((yield* listed).map(([p]) => p).slice(0, 2)).toEqual([other, tmp_path])
+      expect((yield* listed).map(([p]) => p).slice(0, 2)).toEqual([other, work])
       yield* post(s, `/api/sessions/${a}/message`, { text: "back here" })
       yield* idle(a)
-      expect((yield* listed).map(([p]) => p).slice(0, 2)).toEqual([tmp_path, other])
+      expect((yield* listed).map(([p]) => p).slice(0, 2)).toEqual([work, other])
     })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
   }))
 
