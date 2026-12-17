@@ -51,7 +51,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "os: [ubuntu-latest]" in browser
     assert "shard: [1, 2, 3]" in browser
     assert "--shard=${{ matrix.shard }}/3" in browser
-    assert "os: [ubuntu-latest, macos-15-intel]" in job(source, "typescript")
+    assert "os: [ubuntu-latest, macos-15]" in job(source, "typescript")
     executable = job(source, "typescript-binary")
     assert "os: [ubuntu-latest, macos-15-intel]" in executable
     for command in ("bun run build", "--impl=binary", "--impl=compare", "--terminal-binary build/freehand"):
