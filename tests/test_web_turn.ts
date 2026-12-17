@@ -95,6 +95,7 @@ it.live("a turn sent from the page runs in the session's scope and streams its e
   in_tmp((tmp_path) => {
     const fake = new FakeResponses([[say("All done.")]])
     return Effect.scoped(Effect.gen(function*() {
+      yield* session.save_setting("session_titles", "off")
       yield* session.save_setting("api_base", fake.url)
       yield* session.save_setting("api_key_env", "OPENAI_API_KEY")
       const s = yield* start(tmp_path)

@@ -9,6 +9,7 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as control from "../src/freehand/control.ts"
 import type { Controller } from "../src/freehand/control.ts"
+import { Agent } from "../src/freehand/runtime/agent.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import { FakeAnthropic, FakeChat, text as anthropic_text } from "./fake_providers.ts"
@@ -34,11 +35,11 @@ const project = (tmp_path: string, url: string | null = null) =>
 
 const env = { OPENAI_API_KEY: "sk-test" }
 
-const hold = (c: Controller) => {
+const hold = (agent: Agent) => {
   const entered = Deferred.makeUnsafe<void>()
   const release = Deferred.makeUnsafe<void>()
-  const original = c.agent.call_model.bind(c.agent)
-  c.agent.call_model = () =>
+  const original = agent.call_model.bind(agent)
+  agent.call_model = () =>
     Deferred.isDoneUnsafe(entered)
       ? original()
       : Effect.andThen(Effect.andThen(Deferred.succeed(entered, undefined), Deferred.await(release)), original())
@@ -195,7 +196,7 @@ describe("test_a_session_is_listed_under_its_first_line_while_its_first_turn_run
         const s = yield* project(tmp_path, fake.url)
         yield* session.save_setting("provider", provider)
         const [sid, c] = yield* created(s)
-        const { entered, release } = hold(c)
+        const { entered, release } = hold(c.agent)
         yield* post(s, `/api/sessions/${sid}/message`, { text: "why is the build slow?\nit was fast yesterday" })
         yield* Deferred.await(entered)
         const overview = yield* call(s, "/api/state")
@@ -329,7 +330,7 @@ describe("test_images_sent_while_working_reach_the_next_call_and_history", () =>
         const s = yield* project(tmp_path, fake.url)
         const [sid, c] = yield* created(s)
         const at = `/api/sessions/${sid}`
-        const { entered, release } = hold(c)
+        const { entered, release } = hold(c.agent)
         const seen = watch(c)
         expect((yield* post(s, at + "/message", { text: "start" })).status).toBe(200)
         yield* Deferred.await(entered)
@@ -404,7 +405,7 @@ describe("test_queue_waits_for_the_turn_but_steer_reaches_its_next_step", () => 
         const s = yield* project(tmp_path, fake.url)
         const [sid, c] = yield* created(s)
         const at = `/api/sessions/${sid}`
-        const { entered, release } = hold(c)
+        const { entered, release } = hold(c.agent)
         const seen = watch(c)
         expect((yield* post(s, at + "/message", { text: "start" })).status).toBe(200)
         yield* Deferred.await(entered)
@@ -543,5 +544,34 @@ it.live("closing a session interrupts its turn, its command and its watchers and
       expect(Exit.hasInterrupts(yield* Fiber.await(shell))).toBe(true)
       expect(pids.map(group_alive)).toEqual([false, false])
       expect(c.closed).toBe(true)
+    })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+it.live("a turn another process runs on the session is followed and taken up once it ends", () =>
+  in_tmp((tmp_path) => {
+    const fake = new FakeResponses([[say("first")], [say("answered in the terminal")]])
+    return Effect.scoped(Effect.gen(function*() {
+      const s = yield* project(tmp_path, fake.url)
+      const [sid, c] = yield* created(s)
+      const seen = watch(c)
+      yield* post(s, `/api/sessions/${sid}/message`, { text: "hello" })
+      yield* wait_until(() => count(seen, "idle") > 0)
+      const other = yield* Agent.make(c.dir)
+      other.log_to_stderr = false
+      yield* other.start()
+      const { entered, release } = hold(other)
+      const terminal = yield* Effect.forkChild(other.submit("asked in the terminal"))
+      yield* Deferred.await(entered)
+      yield* wait_until(() => seen.some((e) => e.type === "external" && (e.state as Dict).elsewhere === true))
+      const sent = yield* post(s, `/api/sessions/${sid}/message`, { text: "me too" })
+      expect(sent.status).toBe(409)
+      expect(String(sent.data.error)).toContain("another Freehand window or terminal")
+      yield* Deferred.succeed(release, undefined)
+      expect(yield* Fiber.join(terminal)).toEqual(["replied", "answered in the terminal"])
+      yield* wait_until(() => seen.some((e) => e.type === "external" && e.done === true))
+      const done = seen.findLast((e) => e.type === "external")!
+      expect((done.state as Dict).elsewhere).toBe(false)
+      expect(JSON.stringify(done.history)).toContain("answered in the terminal")
+      expect(c.agent.items.length).toBe(other.items.length)
     })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
   }))
