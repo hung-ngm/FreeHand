@@ -6,9 +6,13 @@ import { basename, dirname, join } from "node:path"
 import * as Effect from "effect/Effect"
 import { type Dict } from "../src/freehand/runtime/pycompat.ts"
 import { ignores_case, SnapshotConflict, Snapshots } from "../src/freehand/snapshots.ts"
+import { Controller } from "../src/freehand/control.ts"
+import * as session from "../src/freehand/session.ts"
+import { call as tool_call, FakeResponses, say } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
+import { wait_until } from "./web.ts"
 
-export const git = (cwd: string, ...args: Array<string>): string =>
+const git = (cwd: string, ...args: Array<string>): string =>
   execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
 
 const swapcase = (text: string) => Array.from(text, (c) => c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase())
@@ -368,3 +372,34 @@ live("test_a_file_the_person_already_put_back_is_left_alone", (tmp_path) =>
     expect(yield* snaps.preview_restore_to(c1)).toEqual([])
     expect(yield* snaps.restore_to(c1, true)).toEqual([])
   }).pipe(Effect.provide(layer(tmp_path))))
+
+live("test_the_first_model_call_does_not_wait_for_the_snapshot_but_commands_do", (tmp_path) => {
+  const fake = new FakeResponses([[tool_call("bash", 1, { command: "echo new > made.txt" })], [say("made")]])
+  return Effect.scoped(Effect.gen(function*() {
+    const work = join(tmp_path, "project")
+    mkdirSync(work)
+    yield* session.save_setting("api_base", fake.url)
+    const d = yield* session.create(work, { interactive: true })
+    const c = yield* Controller.make(d, work)
+    const real = c.snaps.checkpoint.bind(c.snaps)
+    let taken = 0
+    c.snaps.checkpoint = (label) =>
+      Effect.gen(function*() {
+        yield* Effect.sleep("1 second")
+        const commit = yield* real(label)
+        taken = Date.now()
+        return commit
+      })
+    const asked: Array<number> = []
+    c.agent.observer = (kind) => {
+      if (kind === "model_call") asked.push(Date.now())
+    }
+    yield* c.send("make a file")
+    yield* wait_until(() => !c.busy, 10)
+    expect(asked[0]!).toBeLessThan(taken)
+    expect(existsSync(join(work, "made.txt"))).toBe(true)
+    expect((yield* c.undo()).files).toEqual([{ status: "A", path: "made.txt" }])
+    expect(existsSync(join(work, "made.txt"))).toBe(false)
+    yield* c.close()
+  })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, { OPENAI_API_KEY: "sk-test" })))
+})

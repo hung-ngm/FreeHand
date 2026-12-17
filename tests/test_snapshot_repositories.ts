@@ -1,62 +1,14 @@
 import { describe, expect, it } from "@effect/vitest"
-import { execFileSync } from "node:child_process"
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync }
-  from "node:fs"
-import { join, relative } from "node:path"
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Layer from "effect/Layer"
 import * as PlatformError from "effect/PlatformError"
 import { type Change, SnapshotError, Snapshots, type Services } from "../src/freehand/snapshots.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
+import { advance, contents, finish, git, repository } from "./repositories.ts"
 
-export const git = (cwd: string, ...args: Array<string>): string =>
-  execFileSync("git", [
-    "-c",
-    "user.name=test",
-    "-c",
-    "user.email=test@localhost",
-    "-c",
-    "commit.gpgsign=false",
-    "-c",
-    "maintenance.auto=false",
-    "-c",
-    "gc.auto=0",
-    ...args
-  ], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
-
-export const repository = (path: string, git_dir: string | null = null): void => {
-  mkdirSync(path, { recursive: true })
-  git(path, "init", "-q", ...(git_dir ? [`--separate-git-dir=${git_dir}`] : []))
-  writeFileSync(join(path, "tracked.txt"), "original\n")
-  git(path, "add", "tracked.txt")
-  git(path, "commit", "-qm", "initial")
-}
-
-export const advance = (path: string): void => {
-  writeFileSync(join(path, "tracked.txt"), "local commit\n")
-  git(path, "add", "tracked.txt")
-  git(path, "commit", "-qm", "local-only commit")
-  writeFileSync(join(path, "tracked.txt"), "uncommitted edit\n")
-  writeFileSync(join(path, "draft.txt"), "untracked draft\n")
-}
-
-export const finish = (snaps: Snapshots, commit: string) =>
-  Effect.flatMap(snaps.diff(commit, null, 0), (d) => snaps.finish(commit, String(d.to)))
-
-export const contents = (path: string): Record<string, string> => {
-  const out: Record<string, string> = {}
-  const walk = (dir: string) => {
-    for (const name of readdirSync(dir)) {
-      const full = join(dir, name)
-      const info = lstatSync(full)
-      if (info.isDirectory()) walk(full)
-      else if (info.isFile()) out[relative(path, full)] = readFileSync(full, "latin1")
-    }
-  }
-  walk(path)
-  return out
-}
 
 const workspace = (tmp_path: string) =>
   Effect.gen(function*() {

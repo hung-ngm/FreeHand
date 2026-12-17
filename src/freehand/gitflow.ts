@@ -17,6 +17,8 @@ import {
 
 export const PR_TTL = 60.0
 
+export const tools = { which }
+
 const PRS = new Map<string, readonly [number, Dict | null]>()
 
 const monotonic: Effect.Effect<number> = Effect.map(Clock.currentTimeNanos, (ns) => Number(ns) / 1e9)
@@ -44,7 +46,7 @@ export const default_branch = (root: string, remote: string): Effect.Effect<stri
 
 export const pull_request = (root: string, branch: string): Effect.Effect<Dict | null, never, Services> =>
   Effect.gen(function*() {
-    if (!branch || branch.startsWith("-") || (yield* which("gh")) === null) return null
+    if (!branch || branch.startsWith("-") || (yield* tools.which("gh")) === null) return null
     const key = `${root}\0${branch}`
     const cached = PRS.get(key)
     if (cached && (yield* monotonic) - cached[0] < PR_TTL) return cached[1]
@@ -122,7 +124,7 @@ export const summary: Summarize = (cwd, pr = true) =>
       web: remote ? web_url(yield* attempt(root, "remote", "get-url", remote)) : null,
       worktree: main !== root,
       main,
-      gh: (yield* which("gh")) !== null,
+      gh: (yield* tools.which("gh")) !== null,
       branches: session.splitlines(
         yield* attempt(root, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads")
       ),

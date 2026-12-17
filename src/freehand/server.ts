@@ -911,7 +911,11 @@ const post = (hub: Hub, parts: Array<string>, data: Dict): Effect.Effect<unknown
       return { icons: modelicons.icons_for(names) }
     }
     if (parts.length === 3 && parts[0] === "api" && parts[1] === "workbench") {
-      return yield* hub.workbench.post(parts[2]!, data)
+      return yield* hub.workbench.post(parts[2]!, data).pipe(Effect.catchDefect((defect) =>
+        defect instanceof Error && Object.getPrototypeOf(defect) === Error.prototype
+          ? Effect.fail(new WorkbenchError({ message: defect.message, status: 400, code: "workbench" }))
+          : Effect.die(defect)
+      ))
     }
     if (at("api", "shutdown")) return unported(29, "the background server")
     if (at("api", "trust")) {

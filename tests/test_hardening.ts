@@ -17,6 +17,7 @@ import * as shellenv from "../src/freehand/runtime/shellenv.ts"
 import * as wsclient from "../src/freehand/runtime/wsclient.ts"
 import * as server from "../src/freehand/server.ts"
 import * as session from "../src/freehand/session.ts"
+import { Snapshots } from "../src/freehand/snapshots.ts"
 import { FakeChat } from "./fake_providers.ts"
 import { agent_layer, FakeResponses, make_session, run_agent, say } from "./fakes.ts"
 import { cli_layer, in_tmp, run_cli } from "./headless.ts"
@@ -255,6 +256,32 @@ it.live("test_server_rejects_negative_and_non_numeric_content_length", () =>
   ))
 
 const MD_JS = readFileSync(new URL("../src/freehand/web/md.js", import.meta.url), "utf8")
+
+it.live("test_snapshots_batch_restore_and_md_js_nested_links", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const work = join(tmp_path, "work")
+      const sess = join(tmp_path, "sess")
+      mkdirSync(work)
+      mkdirSync(sess)
+      for (let i = 0; i < 5; i++) writeFileSync(join(work, `f${i}.txt`), `v1-${i}\n`)
+      const snaps = yield* Snapshots.make(sess, work)
+      const c1 = yield* snaps.checkpoint("initial")
+      expect(c1).toBeTruthy()
+      writeFileSync(join(work, "f0.txt"), "modified\n")
+      rmSync(join(work, "f1.txt"))
+      mkdirSync(join(work, "f1.txt"))
+      writeFileSync(join(work, "f1.txt", "nested.txt"), "dir replaced file\n")
+      writeFileSync(join(work, "added.txt"), "new\n")
+      yield* snaps.restore(c1!)
+      expect(readFileSync(join(work, "f0.txt"), "utf8")).toBe("v1-0\n")
+      expect(readFileSync(join(work, "f1.txt"), "utf8")).toBe("v1-1\n")
+      expect(existsSync(join(work, "added.txt"))).toBe(false)
+      const ctx: { markdown?: (text: string) => string } = {}
+      runInNewContext(MD_JS, ctx)
+      expect(ctx.markdown!("[see https://a.example](https://b.example)").match(/<a /g)?.length).toBe(1)
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
 
 describe("test_the_pages_markdown_reads_as_the_model_writes_it", () => {
   const cases: ReadonlyArray<readonly [string, string]> = [

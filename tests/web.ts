@@ -1,8 +1,13 @@
-import { expect } from "@effect/vitest"
+import { expect, it } from "@effect/vitest"
+import { execFileSync } from "node:child_process"
+import { mkdirSync } from "node:fs"
+import { join } from "node:path"
 import * as Effect from "effect/Effect"
+import type * as Scope from "effect/Scope"
 import type { Controller } from "../src/freehand/control.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as server from "../src/freehand/server.ts"
+import { cli_layer, in_tmp } from "./headless.ts"
 
 export interface Served {
   readonly hub: server.Hub
@@ -67,3 +72,35 @@ export const created = (s: Served): Effect.Effect<readonly [string, Controller],
     const sid = String(made.data.id)
     return [sid, yield* s.hub.controller(sid)] as const
   })
+
+export const create = (s: Served, no_project = false): Effect.Effect<string> =>
+  Effect.map(post(s, "/api/sessions", no_project ? { project: null } : {}), (made) => {
+    expect(made.status).toBe(200)
+    return String(made.data.id)
+  })
+
+export const bench_get = (s: Served, action: string, sid: string | null = null, data: Dict = {}) => {
+  const args: Dict = { ...(sid ? { session: sid } : {}), ...data }
+  const query = Object.entries(args).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join("&")
+  return call(s, `/api/workbench/${action}?${query}`)
+}
+
+export const bench_post = (s: Served, route: string, sid: string | null = null, data: Dict = {}) =>
+  post(s, `/api/workbench/${route}`, { session: sid, ...data })
+
+export const git = (cwd: string, ...args: Array<string>): string =>
+  execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+    ...args], { cwd, encoding: "utf8", stdio: "pipe", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" } })
+
+export const live_project = (
+  name: string,
+  body: (s: Served) => Effect.Effect<void, unknown, server.ServerServices | Scope.Scope>
+) =>
+  it.live(name, () =>
+    in_tmp((tmp_path) =>
+      Effect.scoped(Effect.gen(function*() {
+        const cwd = join(tmp_path, "project")
+        mkdirSync(cwd, { recursive: true })
+        yield* body(yield* start(cwd))
+      })).pipe(Effect.provide(cli_layer(tmp_path)))
+    ))
