@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
@@ -24,9 +24,12 @@ const live = <A, E>(
   models: ReadonlyArray<Model> = [],
   env: Record<string, string> = {}
 ) =>
-  in_tmp((tmp_path) =>
-    Effect.flatMap(routed(...models), (client) =>
-      Effect.scoped(body(tmp_path)).pipe(Effect.provide(cli_layer(tmp_path, client, { ...ENV, ...env })))))
+  in_tmp((root) =>
+    Effect.flatMap(routed(...models), (client) => {
+      const work = join(root, "work")
+      mkdirSync(work)
+      return Effect.scoped(body(work)).pipe(Effect.provide(cli_layer(root, client, { ...ENV, ...env })))
+    }))
 
 const text_of = (m: Dict): unknown => {
   const content = update_of(m).content
@@ -151,7 +154,7 @@ it.live("test_session_mcp_stdio_is_real_private_and_literal", () => {
       expect((yield* session.load_settings).mcp_servers).toBeUndefined()
       yield* peer.close()
       const result = yield* run_cli(["mcp", "tools", "host"], tmp_path).pipe(
-        Effect.provide(cli_layer(tmp_path, srv.client, { ...ENV, FREEHAND_SESSION: directory }))
+        Effect.provide(cli_layer(dirname(tmp_path), srv.client, { ...ENV, FREEHAND_SESSION: directory }))
       )
       expect(result.rc).toBe(1)
       expect(result.err).toContain("reconnect")
