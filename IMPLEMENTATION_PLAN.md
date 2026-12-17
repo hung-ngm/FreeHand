@@ -806,7 +806,7 @@ through the daemon. Servers are still reached from bash and never become model t
 
 ### 30: ACP
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** an ACP client can drive FreeHand as today.
 
@@ -818,8 +818,8 @@ through the daemon. Servers are still reached from bash and never become model t
 
 **Verify**
 
-- [ ] Translated ACP tests pass.
-- [ ] The ACP SDK smoke script completes against the executable.
+- [x] Translated ACP tests pass.
+- [x] The ACP SDK smoke script completes against the executable.
 
 ### 31: Copilot
 

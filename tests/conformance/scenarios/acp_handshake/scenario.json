@@ -1,0 +1,31 @@
+{
+ "provider": "responses",
+ "settings": {
+  "api_base": "{api_base}",
+  "api_key_env": "OPENAI_API_KEY"
+ },
+ "env": {
+  "OPENAI_API_KEY": "sk-conformance"
+ },
+ "script": [],
+ "invocations": [
+  {
+   "argv": [
+    "acp"
+   ],
+   "stdin": "{\"jsonrpc\": \"2.0\", \"method\": \"session/new\", \"params\": {\"cwd\": \"{work}\", \"mcpServers\": []}, \"id\": 1}\n{\"jsonrpc\": \"2.0\", \"method\": \"initialize\", \"params\": {\"protocolVersion\": 1, \"clientCapabilities\": {}}, \"id\": 2}\n{\"jsonrpc\": \"2.0\", \"method\": \"not/a/method\", \"params\": {}, \"id\": 3}\n{\"jsonrpc\": \"2.0\", \"method\": \"session/new\", \"params\": {\"cwd\": \".\", \"mcpServers\": []}, \"id\": 4}\n{not json\n{\"jsonrpc\": \"2.0\", \"method\": \"session/new\", \"params\": {\"cwd\": \"{work}\", \"mcpServers\": [{\"name\": \"bad name\", \"command\": \"x\", \"args\": [], \"env\": []}]}, \"id\": 5}\n{\"jsonrpc\": \"2.0\", \"method\": \"session/new\", \"params\": {\"cwd\": \"{work}\", \"mcpServers\": [{\"name\": \"host\", \"command\": \"x\", \"args\": [], \"env\": [{\"name\": \"TOKEN\", \"value\": \"must-not-be-saved\"}]}]}, \"id\": 6}\n{\"jsonrpc\": \"2.0\", \"method\": \"session/cancel\", \"params\": {\"sessionId\": \"nobody\"}}\n"
+  },
+  {
+   "argv": [
+    "acp"
+   ],
+   "stdin": "{\"jsonrpc\": \"2.0\", \"method\": \"initialize\", \"params\": {\"protocolVersion\": 1, \"clientCapabilities\": {}}, \"id\": 1}\n{\"jsonrpc\": \"2.0\", \"method\": \"session/load\", \"params\": {\"sessionId\": \"../escape\", \"cwd\": \"{work}\", \"mcpServers\": []}, \"id\": 2}\n{\"jsonrpc\": \"2.0\", \"method\": \"session/load\", \"params\": {\"sessionId\": \"{session}\", \"cwd\": \"{work}\", \"mcpServers\": []}, \"id\": 3}\n{\"jsonrpc\": \"2.0\", \"method\": \"session/prompt\", \"params\": {\"sessionId\": \"{session}\", \"prompt\": [{\"type\": \"image\", \"data\": \"!!\", \"mimeType\": \"image/png\"}]}, \"id\": 4}\n{\"jsonrpc\": \"2.0\", \"method\": \"session/prompt\", \"params\": {\"sessionId\": \"{session}\", \"prompt\": []}, \"id\": 5}\n{\"jsonrpc\": \"2.0\", \"method\": \"session/prompt\", \"params\": {\"sessionId\": \"unknown\", \"prompt\": [{\"type\": \"text\", \"text\": \"hi\"}]}, \"id\": 6}\n"
+  },
+  {
+   "argv": [
+    "acp",
+    "--help"
+   ]
+  }
+ ]
+}

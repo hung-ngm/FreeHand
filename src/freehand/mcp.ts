@@ -16,6 +16,7 @@ import * as Queue from "effect/Queue"
 import type * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { exit_code, VERSION } from "./runtime/agent.ts"
+import { Remote } from "./acp_mcp.ts"
 import * as auth from "./runtime/auth.ts"
 import { byte_lines, network_error } from "./runtime/providers.ts"
 import {
@@ -40,7 +41,6 @@ import {
   strerror,
   truthy,
   type_name,
-  unported,
   utf8_decode,
   utf8_encode
 } from "./runtime/pycompat.ts"
@@ -547,7 +547,7 @@ export const _unlink_socket = (path: string, ident: string | null): Effect.Effec
     }
   })
 
-const listen = (path: string): Effect.Effect<net.Server, unknown> =>
+export const listen = (path: string): Effect.Effect<net.Server, unknown> =>
   Effect.callback<net.Server, unknown>((resume) => {
     const server = net.createServer({ allowHalfOpen: true })
     const old = process.umask(0o177)
@@ -561,7 +561,7 @@ const listen = (path: string): Effect.Effect<net.Server, unknown> =>
     })
   })
 
-const read_request = (conn: net.Socket): Effect.Effect<Uint8Array | null> =>
+export const read_request = (conn: net.Socket, timeout_s = TIMEOUT_S): Effect.Effect<Uint8Array | null> =>
   Effect.callback<Uint8Array | null>((resume) => {
     const chunks: Array<Uint8Array> = []
     let done = false
@@ -575,13 +575,13 @@ const read_request = (conn: net.Socket): Effect.Effect<Uint8Array | null> =>
       chunks.push(chunk)
       if (chunk.length && chunk[chunk.length - 1] === 0x0a) finish(concat(chunks))
     }
-    conn.setTimeout(TIMEOUT_S * 1000, () => finish(null))
+    conn.setTimeout(timeout_s * 1000, () => finish(null))
     conn.on("data", on_data)
     conn.on("end", () => finish(concat(chunks)))
     conn.on("error", () => finish(null))
   })
 
-const write_reply = (conn: net.Socket, text: string): Effect.Effect<void> =>
+export const write_reply = (conn: net.Socket, text: string): Effect.Effect<void> =>
   Effect.callback<void>((resume) => {
     conn.setTimeout(0)
     conn.on("error", () => {})
@@ -741,7 +741,7 @@ export const open_client = (
   spec: Dict,
   timeout: number = TIMEOUT_S
 ): Effect.Effect<McpClient, McpError, Scope.Scope | Services> => {
-  if ("_acp_socket" in spec) return unported(30, "MCP servers supplied by an ACP client")
+  if ("_acp_socket" in spec) return Effect.succeed(new Remote(name, spec, timeout))
   if (truthy(spec.persistent) && !truthy(spec.url)) return PersistentClient.open(name, spec, timeout)
   return Client.open(name, spec, timeout)
 }

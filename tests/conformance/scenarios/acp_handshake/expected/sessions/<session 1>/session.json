@@ -1,0 +1,10 @@
+{
+ "id": "<session 1>",
+ "cwd": "<tmp>/work",
+ "project": "<tmp>/work",
+ "created": "<created>",
+ "interactive": true,
+ "acp_mcp_names": [
+  "host"
+ ]
+}

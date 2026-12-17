@@ -1,0 +1,13 @@
+config.json
+sessions/
+sessions/<session 1>/
+sessions/<session 1>/.state/
+sessions/<session 1>/.state/acp-mcp.json
+sessions/<session 1>/.state/acp.lock
+sessions/<session 1>/config.json
+sessions/<session 1>/log/
+sessions/<session 1>/log/outputs/
+sessions/<session 1>/prompt.md
+sessions/<session 1>/session.json
+trace/
+trace/<session 1>/

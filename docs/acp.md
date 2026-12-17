@@ -157,6 +157,7 @@ For an independent check with the official Python SDK (optional, pinned, not a p
 uv run --no-sync --with agent-client-protocol==0.8.1 python tests/acp_sdk_smoke.py
 ```
 
+Add `build/freehand` after the script to check the compiled executable instead; CI does this after `bun run build`.
 This exercises initialization, a prompt, tool updates, actual long-command cancellation, process restart, history
 load and another prompt. It does not skip cancellation and is not ACP certification.
 
