@@ -559,7 +559,7 @@ approved by the maintainer.
 
 ### 22: Milestone 1 gate
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** proof that the runtime port is complete, so work above the runtime may begin.
 
@@ -571,7 +571,7 @@ approved by the maintainer.
 
 **Verify**
 
-- [ ] `bun run check:tests` reports every runtime test file as ported with no missing names.
+- [x] `bun run check:tests` reports every runtime test file as ported with no missing names.
 - [x] `uv run pytest -q tests/conformance --impl=binary` passes in full, and in comparison mode.
 - [x] For each provider, the first request is byte-identical between implementations.
 - [x] `bun run check:deps` passes.
@@ -580,7 +580,7 @@ approved by the maintainer.
 
 ### 22a: Runtime tests left in test files that also test later modules
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** every Python test of runtime behaviour has its TypeScript twin, so `bun run check:tests` reports every
 runtime test file as ported. Found by the ticket 22 gate: these files were never ported because most of their tests
@@ -624,8 +624,8 @@ drive the session, server or command line, but the tests below exercise only the
 
 **Verify**
 
-- [ ] The tests listed above pass in TypeScript.
-- [ ] `bun run check:tests` no longer lists any of these eight files as not yet ported, and reports no missing names.
+- [x] The tests listed above pass in TypeScript.
+- [x] `bun run check:tests` no longer lists any of these eight files as not yet ported, and reports no missing names.
 
 ---
 
