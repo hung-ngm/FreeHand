@@ -572,10 +572,10 @@ approved by the maintainer.
 **Verify**
 
 - [ ] `bun run check:tests` reports every runtime test file as ported with no missing names.
-- [ ] `uv run pytest -q tests/conformance --impl=binary` passes in full, and in comparison mode.
-- [ ] For each provider, the first request is byte-identical between implementations.
-- [ ] `bun run check:deps` passes.
-- [ ] The glibc and musl binaries each complete a Harbor task in an interpreter-free container.
+- [x] `uv run pytest -q tests/conformance --impl=binary` passes in full, and in comparison mode.
+- [x] For each provider, the first request is byte-identical between implementations.
+- [x] `bun run check:deps` passes.
+- [x] The glibc and musl binaries each complete a Harbor task in an interpreter-free container.
 - [ ] The Python core suite still passes unchanged.
 
 ### 22a: Runtime tests left in test files that also test later modules
