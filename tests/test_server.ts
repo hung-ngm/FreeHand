@@ -17,7 +17,8 @@ import { call as tool_call, FakeResponses, group_alive, say } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
 import { call, created, post, raw, type Served, start, wait_until, watch } from "./web.ts"
 
-const PNG = (rest: string): Uint8Array => new Uint8Array([...Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), ...Buffer.from(rest)])
+const PNG = (rest: string): Uint8Array =>
+  new Uint8Array([...Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), ...Buffer.from(rest)])
 const b64 = (data: Uint8Array): string => Buffer.from(data).toString("base64")
 
 const project = (tmp_path: string, url: string | null = null) =>
@@ -65,7 +66,8 @@ it.live("test_a_session_started_in_the_web_interface_is_told_how_to_show_images"
   }))
 
 it("test_a_long_first_message_names_its_session_up_to_a_word_with_an_ellipsis", () => {
-  const long = "The currency conversion gives wrong numbers for EUR. Can you find out why and fix it for every currency?"
+  const long = "The currency conversion gives wrong numbers for EUR. " +
+    "Can you find out why and fix it for every currency?"
   const title = session.clip_title(long)
   expect(Array.from(title).length).toBeLessThanOrEqual(80)
   expect(title.endsWith("why and…")).toBe(true)

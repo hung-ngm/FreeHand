@@ -738,7 +738,11 @@ export class Controller {
     return session._atomic_write_json(path_join(this.dir, "messages.json"), records)
   }
 
-  send(given: string, images: Images = [], mode: unknown = "steer"): Effect.Effect<string, ControlError, AgentServices> {
+  send(
+    given: string,
+    images: Images = [],
+    mode: unknown = "steer"
+  ): Effect.Effect<string, ControlError, AgentServices> {
     return this.lock.withPermit(Effect.gen({ self: this }, function*() {
       if (mode !== "steer" && mode !== "queue") {
         return yield* Effect.fail(refuse("Message mode must be steer or queue."))
