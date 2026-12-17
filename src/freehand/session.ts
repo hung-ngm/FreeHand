@@ -19,13 +19,14 @@ import * as connections from "./connections.ts"
 import * as ui from "./ui.ts"
 import type * as workbench from "./workbench.ts"
 import * as exporter from "./export.ts"
-import { Agent, type AgentServices, base_model, DEFAULT_CONFIG } from "./runtime/agent.ts"
+import { Agent, type AgentServices, base_model, DEFAULT_CONFIG, descriptor } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
 import { validate } from "./runtime/compaction.ts"
 import * as providers from "./runtime/providers.ts"
 import {
   type Dict,
   dumps,
+  environ,
   exception_str,
   field,
   float_,
@@ -1394,6 +1395,36 @@ export const own_command: Effect.Effect<string, never, FileSystem.FileSystem> = 
   if (Bun.isStandaloneExecutable) return shlex_quote(process.execPath)
   return `${shlex_quote(process.execPath)} ${shlex_quote(path_join(import.meta.dirname, "cli.ts"))}`
 })
+
+export const own_argv = (): Array<string> =>
+  Bun.isStandaloneExecutable ? [process.execPath] : [process.execPath, path_join(import.meta.dirname, "cli.ts")]
+
+export type Launch = (
+  args: ReadonlyArray<string>,
+  options?: { readonly cwd?: string; readonly log?: string }
+) => Effect.Effect<void, unknown, Services>
+
+const launch_own: Launch = (args, options = {}) =>
+  Effect.scoped(Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+    const output = options.log === undefined
+      ? "ignore"
+      : yield* descriptor(yield* fs.open(options.log, { flag: "a", mode: 0o600 }))
+    const [command, ...prefix] = own_argv()
+    const handle = yield* spawner.spawn(ChildProcess.make(command!, [...prefix, ...args], {
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      env: yield* environ,
+      extendEnv: false,
+      detached: true,
+      stdin: "ignore",
+      stdout: output,
+      stderr: output
+    }))
+    yield* handle.unref
+  }))
+
+export const Launcher = Context.Reference<Launch>("freehand/session/Launcher", { defaultValue: () => launch_own })
 
 export const context_block = (
   cwd: string,

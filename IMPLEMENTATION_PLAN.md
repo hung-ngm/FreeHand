@@ -787,7 +787,7 @@ previews, usage, and model and connection settings.
 
 ### 29: MCP client and daemon
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** `freehand mcp list`, `add`, `remove`, `tools` and `call` work as today, including persistent servers
 through the daemon. Servers are still reached from bash and never become model tools.
@@ -801,8 +801,8 @@ through the daemon. Servers are still reached from bash and never become model t
 
 **Verify**
 
-- [ ] Translated MCP and daemon tests pass, including the closed-output, crash, pagination and socket-path cases.
-- [ ] The request tool list sent to the model is unchanged by adding an MCP server.
+- [x] Translated MCP and daemon tests pass, including the closed-output, crash, pagination and socket-path cases.
+- [x] The request tool list sent to the model is unchanged by adding an MCP server.
 
 ### 30: ACP
 

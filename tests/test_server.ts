@@ -18,6 +18,7 @@ import * as session from "../src/freehand/session.ts"
 import { FakeAnthropic, FakeChat, text as anthropic_text } from "./fake_providers.ts"
 import { call as tool_call, FakeResponses, group_alive, say } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
+import { PYTHON, STDIO_SERVER } from "./mcp_fakes.ts"
 import { call, created, post, raw, raw_status, type Served, start, wait_until, watch } from "./web.ts"
 
 const PNG = (rest: string): Uint8Array =>
@@ -275,7 +276,9 @@ it.effect("test_a_stopped_turn_read_back_ends_when_it_was_stopped", () =>
 
 it.live("test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_turn_ends", () =>
   in_tmp((tmp_path) => {
-    const gpt = new FakeResponses([[tool_call("bash", 1, { command: "sleep 1; echo step1" })], [say("GPT done.")]])
+    const gate = join(tmp_path, "gate")
+    const wait = `while [ ! -e '${gate}' ]; do sleep 0.01; done; echo step1`
+    const gpt = new FakeResponses([[tool_call("bash", 1, { command: wait })], [say("GPT done.")]])
     const claude = new FakeAnthropic([[anthropic_text("Claude here.")]])
     const claude_base = "http://127.0.0.1:10"
     const client = HttpClient.make((request, url) =>
@@ -303,6 +306,7 @@ it.live("test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_t
       expect((mid.data.state as Dict).model).toBe("gpt-6-astra")
       mid = yield* post(s, at + "/config", { key: "reasoning_effort", value: "low" })
       expect((mid.data.state as Dict).pending).toEqual({ model: "claude-opus-5-5", reasoning_effort: "low" })
+      writeFileSync(gate, "")
       yield* wait_until(() => count(seen, "idle") > 0, 10)
       expect(seen.find((e) => e.type === "idle")!.state).toMatchObject({
         model: "claude-opus-5-5",
@@ -1212,6 +1216,36 @@ it.live("test_the_page_is_told_which_service_new_sessions_use_and_making_one_def
         expect((yield* call(s, "/api/settings")).data.current).toBe(null)
         expect((yield* post(s, "/api/provider", { service: "nowhere" })).status).toBe(400)
       }))))
+
+it.live("test_mcp_servers_are_added_asked_and_removed_from_the_page", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const s = yield* start(tmp_path)
+      const path = join(tmp_path, "fake_mcp.py")
+      writeFileSync(path, STDIO_SERVER)
+      const names = (shown: Dict) => (shown.mcp as Array<Dict>).map((m) => m.name)
+      expect((yield* post(s, "/api/mcp", { name: "bad name", argv: ["x"] })).status).toBe(400)
+      expect((yield* post(s, "/api/mcp", { name: "files" })).status).toBe(400)
+      const pairs = { FAKE_TOKEN: "${MY_SECRET}" }
+      let shown = yield* post(s, "/api/mcp", { name: "files", argv: [PYTHON, path], pairs })
+      expect(shown.status).toBe(200)
+      expect(names(shown.data)).toEqual(["files"])
+      expect((shown.data.mcp as Array<Dict>)[0]!.kind).toBe("command")
+      const saved = ((yield* session.read_settings).mcp_servers as Dict).files as Dict
+      expect(saved.env).toEqual({ FAKE_TOKEN: "${MY_SECRET}" })
+      const found = yield* call(s, "/api/mcp/files/tools")
+      expect(found.status).toBe(200)
+      expect((found.data.tools as Array<Dict>).map((t) => t.name)).toEqual(["echo", "fail"])
+      expect((yield* call(s, "/api/mcp/nothing/tools")).status).toBe(404)
+      shown = yield* post(s, "/api/mcp", { name: "docs", url: "https://mcp.example/mcp" })
+      expect((shown.data.mcp as Array<Dict>).map((m) => [m.name, m.kind])).toEqual([["files", "command"], [
+        "docs",
+        "url"
+      ]])
+      shown = yield* post(s, "/api/mcp", { name: "files", remove: true })
+      expect(names(shown.data)).toEqual(["docs"])
+    })).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
 
 it.live("test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention", () =>
   in_tmp((tmp_path) => {

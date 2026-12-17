@@ -1,0 +1,2 @@
+Added files: <python> fake_mcp.py
+New sessions are told about it; `freehand mcp tools files` checks that it answers.

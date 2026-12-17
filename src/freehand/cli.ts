@@ -15,8 +15,10 @@ import type * as Scope from "effect/Scope"
 import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
 import * as connections from "./connections.ts"
+import * as daemon from "./daemon.ts"
 import * as export_ from "./export.ts"
 import * as google from "./google.ts"
+import * as mcp from "./mcp.ts"
 import * as agent from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
 import * as calltrace from "./runtime/calltrace.ts"
@@ -32,6 +34,7 @@ import {
   getenv,
   group_thousands,
   isDict,
+  json_error,
   loads,
   path_join,
   py_eq,
@@ -146,7 +149,7 @@ export const COMMANDS: Record<string, number | null> = {
   sessions: null,
   trace: null,
   skills: null,
-  mcp: 29,
+  mcp: null,
   acp: 30,
   web: null,
   stats: null,
@@ -487,6 +490,8 @@ export const cmd_web = (output: Output, rest: ReadonlyArray<string>): Effect.Eff
     let port = 0
     let no_open = false
     let as_json = false
+    let background = false
+    let as_daemon = false
     const unrecognized: Array<string> = []
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i]!
@@ -501,7 +506,8 @@ export const cmd_web = (output: Output, rest: ReadonlyArray<string>): Effect.Eff
         port = Number(value)
       } else if (arg === "--no-open") no_open = true
       else if (arg === "--json") as_json = true
-      else if (arg === "--background" || arg === "--daemon") return unported_command("web --background")
+      else if (arg === "--background") background = true
+      else if (arg === "--daemon") as_daemon = true
       else unrecognized.push(arg)
     }
     if (unrecognized.length) {
@@ -509,6 +515,21 @@ export const cmd_web = (output: Output, rest: ReadonlyArray<string>): Effect.Eff
       return 2
     }
     const cwd = yield* session.Cwd
+    if (as_daemon) return yield* daemon.serve(cwd).pipe(Effect.orDie)
+    if (background) {
+      return yield* daemon.ensure(cwd).pipe(
+        Effect.map((found) => {
+          output.out(dumps(found) + "\n")
+          return 0
+        }),
+        Effect.catchTag("StartFailed", (error) =>
+          Effect.sync(() => {
+            output.err(error.message + "\n")
+            return 1
+          })),
+        Effect.orDie
+      )
+    }
     const started = yield* Effect.exit(server.make_server(cwd, port))
     if (Exit.isFailure(started)) {
       output.err(`Could not listen on 127.0.0.1:${port} (${exception_text(Cause.squash(started.cause))}).\n`)
@@ -666,6 +687,91 @@ const SUB_HELP: Record<string, ReadonlyArray<string>> = {
     "options:",
     "  -h, --help  show this help message and exit"
   ],
+  mcp: [
+    "usage: freehand mcp [-h] {list,add,remove,_daemon,tools,call} ...",
+    "",
+    "positional arguments:",
+    "  {list,add,remove,_daemon,tools,call}",
+    "    list                the servers in config.json",
+    "    add                 add a server: `add NAME -- COMMAND [ARGS...]` or `add",
+    "                        NAME --url URL`",
+    "    remove              remove a server",
+    "    _daemon             ==SUPPRESS==",
+    "    tools               a server's tools; with a tool's name, its description",
+    "                        and input schema",
+    "    call                call a tool: `call NAME TOOL '{\"key\": \"value\"}'` (`-`",
+    "                        reads the JSON from stdin)",
+    "",
+    "options:",
+    "  -h, --help            show this help message and exit"
+  ],
+  "mcp list": [
+    "usage: freehand mcp list [-h]",
+    "",
+    "options:",
+    "  -h, --help  show this help message and exit"
+  ],
+  "mcp add": [
+    "usage: freehand mcp add [-h] [--url URL] [--header NAME=VALUE]",
+    "                        [--env NAME=VALUE] [--persistent]",
+    "                        NAME [COMMAND ...]",
+    "",
+    "positional arguments:",
+    "  NAME",
+    "  COMMAND              after `--`: the command that starts the server",
+    "",
+    "options:",
+    "  -h, --help           show this help message and exit",
+    "  --url URL            a server reached over HTTP",
+    "  --header NAME=VALUE  a header for --url; ${VAR} is taken from the",
+    "                       environment at each call",
+    "  --env NAME=VALUE     a variable for the server's process; ${VAR} is taken",
+    "                       from the environment at each call",
+    "  --persistent         keep a stdio server running in the background across",
+    "                       calls (idle timeout 5 min)"
+  ],
+  "mcp remove": [
+    "usage: freehand mcp remove [-h] NAME",
+    "",
+    "positional arguments:",
+    "  NAME",
+    "",
+    "options:",
+    "  -h, --help  show this help message and exit"
+  ],
+  "mcp _daemon": [
+    "usage: freehand mcp _daemon [-h] NAME",
+    "",
+    "positional arguments:",
+    "  NAME",
+    "",
+    "options:",
+    "  -h, --help  show this help message and exit"
+  ],
+  "mcp tools": [
+    "usage: freehand mcp tools [-h] [--json] [--timeout TIMEOUT] NAME [tool]",
+    "",
+    "positional arguments:",
+    "  NAME",
+    "  tool",
+    "",
+    "options:",
+    "  -h, --help         show this help message and exit",
+    "  --json             every tool with its schema, as JSON",
+    "  --timeout TIMEOUT  seconds to wait for the server (default 120)"
+  ],
+  "mcp call": [
+    "usage: freehand mcp call [-h] [--timeout TIMEOUT] NAME tool [arguments]",
+    "",
+    "positional arguments:",
+    "  NAME",
+    "  tool",
+    "  arguments",
+    "",
+    "options:",
+    "  -h, --help         show this help message and exit",
+    "  --timeout TIMEOUT  seconds to wait for the server (default 120)"
+  ],
   web: [
     "usage: freehand web [-h] [--port PORT] [--no-open] [--background] [--json]",
     "",
@@ -770,6 +876,7 @@ interface OptSpec {
   readonly flags: ReadonlyArray<string>
   readonly dest: string
   readonly value?: "str" | "int" | "float"
+  readonly append?: boolean
   readonly choices?: ReadonlyArray<string>
   readonly default?: unknown
   readonly suppress?: boolean
@@ -779,6 +886,8 @@ interface PosSpec {
   readonly dest: string
   readonly choices?: ReadonlyArray<string>
   readonly default: unknown
+  readonly required?: string
+  readonly rest?: boolean
 }
 
 interface SubSpec {
@@ -859,6 +968,33 @@ const SUBCOMMANDS: Record<string, SubSpec> = {
     positionals: []
   },
   update: { options: [], positionals: [] },
+  "mcp list": { options: [], positionals: [] },
+  "mcp add": {
+    options: [
+      { flags: ["--url"], dest: "url", value: "str" },
+      { flags: ["--header"], dest: "header", value: "str", append: true },
+      { flags: ["--env"], dest: "env", value: "str", append: true },
+      { flags: ["--persistent"], dest: "persistent" }
+    ],
+    positionals: [{ dest: "server", default: null, required: "NAME" }, { dest: "argv", default: [], rest: true }]
+  },
+  "mcp remove": { options: [], positionals: [{ dest: "server", default: null, required: "NAME" }] },
+  "mcp _daemon": { options: [], positionals: [{ dest: "server", default: null, required: "NAME" }] },
+  "mcp tools": {
+    options: [
+      { flags: ["--json"], dest: "json" },
+      { flags: ["--timeout"], dest: "timeout", value: "float", default: 120.0 }
+    ],
+    positionals: [{ dest: "server", default: null, required: "NAME" }, { dest: "tool", default: null }]
+  },
+  "mcp call": {
+    options: [{ flags: ["--timeout"], dest: "timeout", value: "float", default: 120.0 }],
+    positionals: [
+      { dest: "server", default: null, required: "NAME" },
+      { dest: "tool", default: null, required: "tool" },
+      { dest: "arguments", default: "{}" }
+    ]
+  },
   check: {
     options: [
       { flags: ["--provider"], dest: "provider", value: "str", choices: PROVIDER_NAMES, suppress: true },
@@ -899,7 +1035,9 @@ const parse_sub = (command: string, argv: ReadonlyArray<string>, top: Args): Nam
     api_key_env: top.api_key_env,
     command
   }
-  for (const opt of spec.options) if (!opt.suppress) ns[opt.dest] = opt.value ? opt.default ?? null : false
+  for (const opt of spec.options) {
+    if (!opt.suppress) ns[opt.dest] = opt.append ? [] : opt.value ? opt.default ?? null : false
+  }
   for (const pos of spec.positionals) ns[pos.dest] = pos.default
   const longs = new Map<string, OptSpec | "help">([["--help", "help"]])
   const shorts = new Map<string, OptSpec | "help">([["-h", "help"]])
@@ -921,6 +1059,10 @@ const parse_sub = (command: string, argv: ReadonlyArray<string>, top: Args): Nam
         `argument ${label(opt)}: invalid choice: ${py_repr(value)} (choose from ${choose(opt.choices)})`)
     }
     return value
+  }
+  const put = (opt: OptSpec, value: unknown) => {
+    if (opt.append) (ns[opt.dest] as Array<unknown>).push(value)
+    else ns[opt.dest] = value
   }
   const is_arg = (text: string | undefined): boolean =>
     text !== undefined && (!text.startsWith("-") || text === "-" || NUMBER_LIKE.test(text))
@@ -963,10 +1105,10 @@ const parse_sub = (command: string, argv: ReadonlyArray<string>, top: Args): Nam
         ns[opt.dest] = true
         i += 1
       } else if (explicit !== null) {
-        ns[opt.dest] = convert(opt, explicit)
+        put(opt, convert(opt, explicit))
         i += 1
       } else if (is_arg(argv[i + 1])) {
-        ns[opt.dest] = convert(opt, argv[i + 1]!)
+        put(opt, convert(opt, argv[i + 1]!))
         i += 2
       } else {
         throw new SubError(command, `argument ${label(opt)}: expected one argument`)
@@ -988,9 +1130,9 @@ const parse_sub = (command: string, argv: ReadonlyArray<string>, top: Args): Nam
         continue
       }
       const attached = cluster.slice(2)
-      if (attached) ns[opt.dest] = convert(opt, attached)
+      if (attached) put(opt, convert(opt, attached))
       else if (is_arg(argv[i + 1])) {
-        ns[opt.dest] = convert(opt, argv[i + 1]!)
+        put(opt, convert(opt, argv[i + 1]!))
         consumed = 2
       } else throw new SubError(command, `argument ${label(opt)}: expected one argument`)
       break
@@ -1003,14 +1145,47 @@ const parse_sub = (command: string, argv: ReadonlyArray<string>, top: Args): Nam
       extras.push(value)
       continue
     }
+    if (pos.rest) {
+      ns[pos.dest] = positional.slice(n)
+      break
+    }
     if (pos.choices && !pos.choices.includes(value)) {
       throw new SubError(command,
         `argument ${pos.dest}: invalid choice: ${py_repr(value)} (choose from ${choose(pos.choices)})`)
     }
     ns[pos.dest] = value
   }
+  const missing = spec.positionals.slice(positional.length).filter((pos) => pos.required).map((pos) => pos.required)
+  if (missing.length) throw new SubError(command, `the following arguments are required: ${missing.join(", ")}`)
   if (extras.length) throw new ArgumentError(`unrecognized arguments: ${extras.join(" ")}`)
   return ns
+}
+
+const MCP_ACTIONS = ["list", "add", "remove", "_daemon", "tools", "call"]
+
+const parse_mcp = (argv: ReadonlyArray<string>, top: Args): readonly [string, Namespace | "help"] => {
+  const at = argv.findIndex((arg) => !arg.startsWith("-") || arg === "-")
+  const before = at < 0 ? argv : argv.slice(0, at)
+  if (before.some((arg) => arg === "-h" || arg === "--help")) return ["mcp", "help"]
+  if (at < 0) {
+    if (before.length) throw new ArgumentError(`unrecognized arguments: ${before.join(" ")}`)
+    return ["mcp", { ...parse_sub("mcp list", [], top) as Namespace, action: null }]
+  }
+  const action = argv[at]!
+  if (!MCP_ACTIONS.includes(action)) {
+    const choices = choose(MCP_ACTIONS)
+    throw new SubError("mcp", `argument action: invalid choice: ${py_repr(action)} (choose from ${choices})`)
+  }
+  const rest = argv.slice(at + 1)
+  const cut = rest.indexOf("--")
+  const command = `mcp ${action}`
+  if (action === "add" && cut >= 0) {
+    const parsed = parse_sub(command, rest.slice(0, cut), top)
+    return [command, parsed === "help" ? parsed : { ...parsed, argv: rest.slice(cut + 1), action }]
+  }
+  const parsed = parse_sub(command, rest, top)
+  if (before.length) throw new ArgumentError(`unrecognized arguments: ${before.join(" ")}`)
+  return [command, parsed === "help" ? parsed : { ...parsed, action }]
 }
 
 const sub_usage = (command: string): string => {
@@ -2022,6 +2197,161 @@ const cmd_update = (output: Output): Cmd =>
     return 0
   })
 
+const LINE_BREAKS = new Set(["\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+
+const first_line = (text: string): string => {
+  let end = 0
+  while (end < text.length && !LINE_BREAKS.has(text[end]!)) end++
+  return text.slice(0, end)
+}
+
+const acp_bound = (directory: string): Effect.Effect<boolean, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    if (yield* fs.exists(path_join(directory, ".state/acp-mcp.json")).pipe(Effect.orElseSucceed(() => false))) {
+      return true
+    }
+    const raw = yield* Effect.option(fs.readFileString(path_join(directory, "session.json")))
+    if (Option.isNone(raw)) return false
+    try {
+      const data = loads(raw.value)
+      return !isDict(data) || Object.hasOwn(data, "acp_mcp_names")
+    } catch {
+      return true
+    }
+  })
+
+const cmd_mcp = (output: Output, args: Namespace): Cmd =>
+  Effect.gen(function*() {
+    const settings = yield* session.read_settings.pipe(Effect.orElseSucceed((): Dict => ({})))
+    const raw: Dict = isDict(settings.mcp_servers) ? settings.mcp_servers : {}
+    const known = mcp.servers(settings)
+    const action = py_str(args.action ?? "list")
+    const server_name = py_str(args.server ?? null)
+    const within = yield* getenv("FREEHAND_SESSION")
+    if (["list", "tools", "call"].includes(action) && within && (yield* acp_bound(within))) {
+      return unported(30, "MCP servers supplied by an ACP client")
+    }
+    if (action === "list") {
+      for (const [name, spec] of Object.entries(known)) {
+        output.out(`${name}  ${mcp.describe(spec)}${truthy(spec.persistent) ? " (persistent)" : ""}\n`)
+      }
+      if (!Object.keys(known).length) {
+        output.out("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or " +
+          "`freehand mcp add NAME --url URL`.\n")
+      }
+      return 0
+    }
+    if (action === "add") {
+      const found: Record<string, Record<string, string>> = {}
+      for (const [kind, items] of [["env", args.env], ["headers", args.header]] as const) {
+        const list = items as Array<string>
+        const bad = list.filter((i) => !i.includes("="))
+        if (bad.length) {
+          output.err(`${py_repr(bad[0])} is not NAME=VALUE.\n`)
+          return 2
+        }
+        found[kind] = Object.fromEntries(list.map((i) => [i.slice(0, i.indexOf("=")), i.slice(i.indexOf("=") + 1)]))
+      }
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(server_name)) {
+        output.err("A server's name is letters, digits, `_`, `.` and `-`.\n")
+        return 2
+      }
+      const argv = args.argv as Array<string>
+      const url = py_str(args.url ?? "")
+      if (truthy(url) === truthy(argv.length)) {
+        output.err("Give either --url URL or, after `--`, the command that starts the server.\n")
+        return 2
+      }
+      const has = (pairs: Record<string, string>) => Object.keys(pairs).length > 0
+      const spec: Dict = url
+        ? { url, ...(has(found.headers!) ? { headers: found.headers } : {}) }
+        : {
+          command: argv[0],
+          args: argv.slice(1),
+          ...(has(found.env!) ? { env: found.env } : {}),
+          ...(truthy(args.persistent) ? { persistent: true } : {})
+        }
+      yield* session.save_setting("mcp_servers", { ...raw, [server_name]: spec }).pipe(Effect.orDie)
+      output.out(`Added ${server_name}: ${mcp.describe(spec)}\nNew sessions are told about it; ` +
+        `\`freehand mcp tools ${server_name}\` checks that it answers.\n`)
+      return 0
+    }
+    if (action === "remove") {
+      if (!Object.hasOwn(raw, server_name)) {
+        output.err(`No MCP server is called ${py_repr(server_name)}.\n`)
+        return 1
+      }
+      yield* session.save_setting("mcp_servers", Object.fromEntries(Object.entries(raw).filter(([k]) =>
+        k !== server_name
+      ))).pipe(Effect.orDie)
+      output.out(`Removed ${server_name}.\n`)
+      return 0
+    }
+    const spec = Object.hasOwn(known, server_name) ? known[server_name]! : null
+    if (spec === null) {
+      const names = Object.keys(known)
+      output.err(`No MCP server is called ${py_repr(server_name)}` + (names.length
+        ? `; there are: ${names.join(", ")}.`
+        : "; none is set up (`freehand mcp add`).") + "\n")
+      return 2
+    }
+    if (action === "_daemon") {
+      return yield* mcp.serve_daemon(server_name, spec).pipe(Effect.catchTag("McpError", () => Effect.succeed(1)))
+    }
+    let call_args: Dict = {}
+    if (action === "call") {
+      const text = args.arguments === "-" ? yield* read_stdin : py_str(args.arguments)
+      let parsed: unknown
+      try {
+        parsed = loads(text || "{}")
+      } catch {
+        output.err(`The arguments are not valid JSON (${json_error(text || "{}")}).\n`)
+        return 2
+      }
+      if (!isDict(parsed)) {
+        output.err("The arguments must be a JSON object, e.g. '{\"path\": \"README.md\"}'.\n")
+        return 2
+      }
+      call_args = parsed
+    }
+    const tool_name = args.tool === null || args.tool === undefined ? null : py_str(args.tool)
+    return yield* Effect.scoped(Effect.gen(function*() {
+      const client = yield* mcp.open_client(server_name, spec, args.timeout as number)
+      if (action === "call") {
+        const result = yield* client.call(tool_name ?? "", call_args)
+        output.out((yield* mcp.result_text(result)) + "\n")
+        return truthy(result.isError) ? 1 : 0
+      }
+      const tools = yield* client.tools()
+      if (truthy(args.json)) {
+        output.out(dumps(tools, { ensure_ascii: false, indent: 1 }) + "\n")
+      } else if (tool_name !== null) {
+        const tool = tools.find((t) => py_eq(t.name, tool_name))
+        if (tool === undefined) {
+          output.err(`${server_name} has no tool ${py_repr(tool_name)}; it has: ` +
+            `${tools.map((t) => py_str(t.name)).join(", ")}.\n`)
+          return 1
+        }
+        output.out(`${py_str(tool.name)}\n${py_strip(py_str(py_or(tool.description, "")))}\n\nInput schema:\n` +
+          dumps(py_or(tool.inputSchema, {}), { ensure_ascii: false, indent: 1 }) + "\n")
+      } else {
+        for (const t of tools) {
+          const stripped = py_strip(py_str(py_or(t.description, "")))
+          const first = first_line(stripped)
+          output.out(`${py_str(t.name)}  ${Array.from(first).slice(0, 160).join("")}\n`)
+        }
+        if (!tools.length) output.out(`${server_name} offers no tools.\n`)
+      }
+      return 0
+    })).pipe(Effect.catchTag("McpError", (error) =>
+      Effect.sync(() => {
+        output.err(`${server_name}: ${error.message}\n`)
+        return 1
+      })
+    ))
+  })
+
 const run_command = (output: Output, command: string, args: Namespace): Cmd => {
   switch (command) {
     case "login":
@@ -2044,6 +2374,8 @@ const run_command = (output: Output, command: string, args: Namespace): Cmd => {
       return cmd_gc(output, args)
     case "update":
       return cmd_update(output)
+    case "mcp":
+      return cmd_mcp(output, args)
     default:
       return cmd_check(output, args)
   }
@@ -2076,7 +2408,24 @@ export const main = (
       return 2
     }
     let sub_args: Namespace | null = null
-    if (args.command !== null && Object.hasOwn(SUB_HELP, args.command) &&
+    if (args.command === "mcp") {
+      try {
+        const [command, parsed] = parse_mcp(args.rest, args)
+        if (parsed === "help") {
+          output.out(SUB_HELP[command]!.join("\n") + "\n")
+          return 0
+        }
+        sub_args = parsed
+      } catch (error) {
+        if (error instanceof SubError) {
+          output.err(sub_usage(error.command) + `freehand ${error.command}: error: ${error.message}\n`)
+          return 2
+        }
+        if (!(error instanceof ArgumentError)) throw error
+        output.err(USAGE + `freehand: error: ${error.message}\n`)
+        return 2
+      }
+    } else if (args.command !== null && Object.hasOwn(SUB_HELP, args.command) &&
       args.rest.some((a) => a === "-h" || a === "--help") && !Object.hasOwn(SUBCOMMANDS, args.command)) {
       output.out(SUB_HELP[args.command]!.join("\n") + "\n")
       return 0

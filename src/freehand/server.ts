@@ -60,7 +60,7 @@ import * as session from "./session.ts"
 import * as ui from "./ui.ts"
 import * as usercommands from "./usercommands.ts"
 import { web_files } from "./web_assets.ts" with { type: "macro" }
-import { csv_rows, CsvError, in_related_worktree, Workbench, WorkbenchError } from "./workbench.ts"
+import { csv_rows, CsvError, in_related_worktree, parse_mcp, Workbench, WorkbenchError } from "./workbench.ts"
 import * as workbench_state from "./workbench_state.ts"
 
 export type ServerServices = AgentServices | session.Services
@@ -378,6 +378,7 @@ export class Hub {
   readonly html_previews = new HTMLPreviews()
   signin: Dict = {}
   build = ""
+  on_shutdown: (() => void) | null = null
   active = 0
 
   constructor(cwd: string) {
@@ -1256,7 +1257,17 @@ const get = (
       })
     }
     if (parts.length === 4 && parts[0] === "api" && parts[1] === "mcp" && parts[3] === "tools") {
-      return unported(29, "listing an MCP server's tools")
+      const name = parts[2]!
+      const servers = mcp.servers(yield* session.load_settings)
+      if (!Object.hasOwn(servers, name)) return yield* Effect.fail(api_error(404, "No such MCP server."))
+      const tools = yield* Effect.scoped(Effect.flatMap(mcp.open_client(name, servers[name]!, 30), (c) => c.tools()))
+        .pipe(Effect.catchTag("McpError", (error) => Effect.fail(api_error(502, `${name}: ${error.message}`))))
+      return json({
+        tools: tools.map((t) => ({
+          name: t.name,
+          description: Array.from(py_strip(py_str(py_or(t.description, "")))).slice(0, 400).join("")
+        }))
+      })
     }
     if (parts.length === 3 && parts[0] === "api" && parts[1] === "sessions") {
       const c = yield* hub.controller(parts[2]!)
@@ -1405,7 +1416,12 @@ const post = (hub: Hub, parts: Array<string>, data: Dict): Effect.Effect<unknown
           : Effect.die(defect)
       ))
     }
-    if (at("api", "shutdown")) return unported(29, "the background server")
+    if (at("api", "shutdown")) {
+      if (hub.on_shutdown === null) return yield* Effect.fail(api_error(404, "Not found."))
+      if (hub.busy()) return yield* Effect.fail(api_error(409, "Something is running here."))
+      hub.on_shutdown()
+      return { ok: true }
+    }
     if (at("api", "trust")) {
       yield* session.set_trust(yield* hub.folder(field(data, "cwd")), truthy(field(data, "trusted")))
       return { ok: true }
@@ -1447,7 +1463,41 @@ const post = (hub: Hub, parts: Array<string>, data: Dict): Effect.Effect<unknown
       yield* hub.sign_out(py_str(field(data, "service")))
       return yield* hub.settings(yield* hub.location(data))
     }
-    if (at("api", "mcp")) return unported(29, "adding an MCP server")
+    if (at("api", "mcp")) {
+      const name = py_str(py_or(field(data, "name"), ""))
+      const saved = (yield* session.read_settings).mcp_servers
+      const raw: Dict = isDict(saved) ? saved : {}
+      if (truthy(field(data, "remove"))) {
+        const kept = Object.fromEntries(Object.entries(raw).filter(([k]) => k !== name))
+        yield* session.save_setting("mcp_servers", kept)
+        return yield* hub.settings(yield* hub.location(data))
+      }
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) {
+        return yield* Effect.fail(api_error(400, "A server's name is letters, digits, `_`, `.` and `-`."))
+      }
+      let given = data
+      if ("command_line" in data || "pairs_line" in data) {
+        const [argv, pairs] = yield* parse_mcp(py_str(py_or(field(data, "command_line"), "")),
+          py_str(py_or(field(data, "pairs_line"), "")))
+        given = { ...data, argv, pairs }
+      }
+      const raw_pairs = field(given, "pairs")
+      const pairs = Object.fromEntries(Object.entries(isDict(raw_pairs) ? raw_pairs : {})
+        .filter(([, v]) => typeof v === "string"))
+      const has = Object.keys(pairs).length > 0
+      const url = py_str(py_or(field(given, "url"), ""))
+      const argv = field(given, "argv")
+      let spec: Dict
+      if (url.startsWith("http://") || url.startsWith("https://")) {
+        spec = { url, ...(has ? { headers: pairs } : {}) }
+      } else if (Array.isArray(argv) && argv.length && argv.every((a) => typeof a === "string")) {
+        spec = { command: argv[0], args: argv.slice(1), ...(has ? { env: pairs } : {}) }
+      } else {
+        return yield* Effect.fail(api_error(400, "Give the command that starts the server, or its http(s) address."))
+      }
+      yield* session.save_setting("mcp_servers", { ...raw, [name]: spec })
+      return yield* hub.settings(yield* hub.location(data))
+    }
     if (parts.length === 4 && parts[0] === "api" && parts[1] === "sessions") {
       const c = yield* hub.controller(parts[2]!)
       const action = parts[3]!

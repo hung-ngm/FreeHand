@@ -852,6 +852,8 @@ const OS_ERRORS: Record<string, readonly [string, string]> = {
   ELOOP: ["OSError", "Too many levels of symbolic links"]
 }
 
+export const strerror = (code: string): string | null => OS_ERRORS[code]?.[1] ?? ERRNO[code]?.[2] ?? null
+
 const os_error = (error: PlatformError.PlatformError): readonly [string, string] => {
   const reason = error.reason
   if (reason instanceof PlatformError.BadArgument) {

@@ -1,0 +1,21 @@
+[
+ {
+  "name": "echo",
+  "description": "Say it back.\nSecond line.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "text": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "text"
+   ]
+  }
+ },
+ {
+  "name": "fail",
+  "description": "Always fails."
+ }
+]

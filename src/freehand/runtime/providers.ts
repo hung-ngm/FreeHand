@@ -134,7 +134,7 @@ const VERIFY: Record<string, string> = {
 
 const CERTIFICATE = "CERTIFICATE_VERIFY_FAILED] certificate verify failed:"
 
-const network_error = (error: HttpClientError.HttpClientError): Effect.Effect<never, NetworkError> => {
+export const network_error = (error: HttpClientError.HttpClientError): Effect.Effect<never, NetworkError> => {
   const reason = error.reason
   if (reason._tag !== "TransportError" && reason._tag !== "DecodeError") return Effect.die(error)
   const cause = reason.cause
@@ -176,7 +176,7 @@ export const concat = (parts: ReadonlyArray<Uint8Array>): Uint8Array => {
   return out
 }
 
-const byte_lines = <E, R>(bytes: Stream.Stream<Uint8Array, E, R>): Stream.Stream<Uint8Array, E, R> =>
+export const byte_lines = <E, R>(bytes: Stream.Stream<Uint8Array, E, R>): Stream.Stream<Uint8Array, E, R> =>
   Stream.mapAccum(
     bytes,
     (): ReadonlyArray<Uint8Array> => [],

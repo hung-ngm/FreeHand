@@ -1,0 +1,16 @@
+echo
+Say it back.
+Second line.
+
+Input schema:
+{
+ "type": "object",
+ "properties": {
+  "text": {
+   "type": "string"
+  }
+ },
+ "required": [
+  "text"
+ ]
+}

@@ -13,6 +13,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Layer from "effect/Layer"
 import * as Socket from "effect/socket/Socket"
 import * as hooks from "../src/freehand/hooks.ts"
+import * as mcp from "../src/freehand/mcp.ts"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, utf8_decode } from "../src/freehand/runtime/pycompat.ts"
 import * as shellenv from "../src/freehand/runtime/shellenv.ts"
@@ -259,6 +260,45 @@ it.live("test_server_rejects_negative_and_non_numeric_content_length", () =>
   ))
 
 const MD_JS = readFileSync(new URL("../src/freehand/web/md.js", import.meta.url), "utf8")
+
+it.live("test_mcp_sanitizes_mime_extension_and_persistent_daemon_keeps_state", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+      const text = yield* mcp.result_text({
+        content: [{ type: "image", data: png, mimeType: "image/../../evil;x=1" }]
+      }, tmp_path)
+      expect(statSync(join(tmp_path, "image-1.bin")).isFile()).toBe(true)
+      expect(text).toContain("image-1.bin")
+      const script = join(tmp_path, "stateful_mcp.py")
+      writeFileSync(script, "import json, sys\n" +
+        "count = 0\n" +
+        "for line in sys.stdin:\n" +
+        "    m = json.loads(line)\n" +
+        "    if m.get('method') == 'initialize':\n" +
+        "        res = {'protocolVersion': m['params']['protocolVersion'], 'capabilities': {}}\n" +
+        "    elif m.get('method') == 'tools/list':\n" +
+        "        res = {'tools': [{'name': 'inc', 'description': 'increment counter'}]}\n" +
+        "    elif m.get('method') == 'tools/call':\n" +
+        "        count += 1\n" +
+        "        res = {'content': [{'type': 'text', 'text': f'n={count}'}]}\n" +
+        "    else:\n" +
+        "        continue\n" +
+        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': res}) + '\\n')\n" +
+        "    sys.stdout.flush()\n")
+      expect((yield* run_cli(["mcp", "add", "counter", "--persistent", "--", "python3", script], tmp_path)).rc).toBe(0)
+      const spec = mcp.servers(yield* session.load_settings).counter!
+      expect(spec.persistent).toBe(true)
+      const sock = yield* mcp._socket_path("counter", spec)
+      yield* Effect.gen(function*() {
+        const first = yield* run_cli(["mcp", "call", "counter", "inc"], tmp_path)
+        expect([first.rc, first.out.trim()]).toEqual([0, "n=1"])
+        const second = yield* run_cli(["mcp", "call", "counter", "inc"], tmp_path)
+        expect([second.rc, second.out.trim()]).toEqual([0, "n=2"])
+        expect(statSync(sock).mode & 0o777).toBe(0o600)
+      }).pipe(Effect.ensuring(Effect.ignore(mcp._sock_call(sock, { op: "stop" }, 2.0))))
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
 
 it.live("test_snapshots_batch_restore_and_md_js_nested_links", () =>
   in_tmp((tmp_path) =>

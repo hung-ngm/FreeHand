@@ -120,6 +120,8 @@ def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE)
     freehand = home / ".freehand"
     freehand.mkdir(parents=True)
     work.mkdir()
+    for relative, text in spec.get("files", {}).items():
+        (work / relative).write_text(text, encoding="utf-8")
     settings = json.dumps(spec.get("settings", {})).replace("{api_base}", server.url)
     (freehand / "config.json").write_text(settings + "\n", encoding="utf-8")
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "FREEHAND_HOME": str(freehand), "LOGNAME": USER,
@@ -135,7 +137,8 @@ def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE)
         for n, invocation in enumerate(spec["invocations"], 1):
             sessions = sorted(path.name for path in (freehand / "sessions").glob("*")) if (
                 freehand / "sessions").is_dir() else []
-            argv = [arg.replace("{session}", sessions[-1] if sessions else "") for arg in invocation["argv"]]
+            argv = [arg.replace("{session}", sessions[-1] if sessions else "").replace("{python}", sys.executable)
+                    for arg in invocation["argv"]]
             child.released.clear()
             child.process = subprocess.Popen(command + argv, cwd=work, env=env, stdin=subprocess.PIPE,
                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -153,7 +156,8 @@ def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE)
         server.close()
         if auth:
             auth.close()
-    literals = {str(tmp): "<tmp>", str(tmp.resolve()): "<tmp>", server.url.split("//", 1)[1]: "<server>"}
+    literals = {str(tmp): "<tmp>", str(tmp.resolve()): "<tmp>", server.url.split("//", 1)[1]: "<server>",
+                sys.executable: "<python>"}
     if auth:
         literals[auth.url.split("//", 1)[1]] = "<auth>"
         for n, form in enumerate(auth.forms + auth.revoked, 1):
@@ -229,7 +233,8 @@ def run(name: str, impl: str, tmp: Path, binary: Binary = Binary()) -> dict[str,
             auth.close()
     files = {path.relative_to(session).as_posix() + ("/" if path.is_dir() else ""): path
              for path in session.rglob("*") if path.relative_to(session).parts[0] != "src"}
-    literals = {str(tmp): "<tmp>", str(tmp.resolve()): "<tmp>", server.url.split("//", 1)[1]: "<server>"}
+    literals = {str(tmp): "<tmp>", str(tmp.resolve()): "<tmp>", server.url.split("//", 1)[1]: "<server>",
+                sys.executable: "<python>"}
     if auth:
         literals[auth.url.split("//", 1)[1]] = "<auth>"
     meta = files.get(".state/meta.json")
