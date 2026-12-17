@@ -10,13 +10,20 @@ import * as FiberSet from "effect/FiberSet"
 import * as FileSystem from "effect/FileSystem"
 import type * as HttpClient from "effect/http/HttpClient"
 import * as Option from "effect/Option"
+import * as ChildProcess from "effect/process/ChildProcess"
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
+import * as Queue from "effect/Queue"
+import * as Result from "effect/Result"
 import type * as Scope from "effect/Scope"
 import * as brand from "./brand.ts"
 import * as connections from "./connections.ts"
 import * as hooks from "./hooks.ts"
 import * as mcp from "./mcp.ts"
 import * as meter from "./meter.ts"
-import { Agent, type AgentServices, plan_signs, SessionBusy, VERSION } from "./runtime/agent.ts"
+import * as attachments from "./attachments.ts"
+import * as exporter from "./export.ts"
+import * as inputs from "./inputs.ts"
+import { Agent, type AgentServices, image_part, plan_signs, SessionBusy, VERSION } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
 import { USAGE_URL } from "./runtime/auth.ts"
 import * as copilot from "./runtime/copilot.ts"
@@ -46,7 +53,8 @@ import {
   truthy,
   urlsplit,
   utf8_decode,
-  utf8_encode
+  utf8_encode,
+  which
 } from "./runtime/pycompat.ts"
 import * as session from "./session.ts"
 import { Snapshots } from "./snapshots.ts"
@@ -921,6 +929,15 @@ export class Renderer {
     this.c.print(new Block((w) => tui.gutter(w, [["accent.bold", " › "]], tui.text("", clean(text)))))
   }
 
+  shell(command: string, rc: number, output: string): void {
+    this.gap("shell")
+    const head = new Block((w) => tui.wrap([["shell.bold", " ! "], ["shell", clean(command)]], w))
+    this.c.print(head)
+    this.output_lines(output, rc === 0 ? "" : `exit ${rc}`, this.in_turn ? INDENT : " ".repeat(INDENT.length),
+      this.live ? Math.max(this.c.height - 12, 20) : 40)
+    this.last_output = [head, output]
+  }
+
   info(body: tui.Renderable, kind = "info"): void {
     this.close_line()
     const lead = this.lead()
@@ -1309,6 +1326,38 @@ export const close_match = (word: string, possibilities: ReadonlyArray<string>, 
 }
 
 export const ALIASES: Record<string, string> = { "/exit": "/quit", "/clear": "/new", "/branch": "/fork" }
+export const editor_command = (
+  path: string,
+  text: string
+): Effect.Effect<Array<string>, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const raw = (yield* getenv("VISUAL")) || (yield* getenv("EDITOR")) || ((yield* which("nano")) ? "nano" : "vi")
+    let argv: Array<string>
+    try {
+      argv = session.shlex_split(raw)
+    } catch {
+      argv = []
+    }
+    if (!argv.length) argv = ["vi"]
+    const lines = text.split("\n")
+    const line = lines.length
+    const col = lines.at(-1)!.length + 1
+    const found = yield* which(argv[0]!)
+    const real = found ? yield* fs.realPath(found).pipe(Effect.orElseSucceed(() => found)) : argv[0]!
+    const name = real.slice(real.lastIndexOf("/") + 1).split(".")[0]!
+    if (["vim", "nvim", "gvim", "mvim"].includes(name)) argv.push("+normal! G$")
+    else if (["vi", "nvi", "pico"].includes(name)) argv.push(`+${line}`)
+    else if (["nano", "rnano"].includes(name)) argv.push(`+${line},${col}`)
+    else if (["emacs", "emacsclient", "micro"].includes(name)) argv.push(`+${line}:${col}`)
+    return [...argv, path]
+  })
+
+export const NEEDS_ARG: ReadonlySet<string> = new Set(["/rename"])
+export const SHELL_TAIL = 5
+
+export const size_text = (n: number): string =>
+  n < 1024 ? `${n} bytes` : n < 1024 * 1024 ? `${Math.floor(n / 1024)} KB` : `${format_fixed(n / 1024 / 1024, 1)} MB`
 export const UNPORTED_NOTE = "is not ported to this version yet (ticket 32c)"
 
 const grid = (rows: ReadonlyArray<readonly [string, tui.Line]>): tui.Renderable => (width) => {
@@ -1323,10 +1372,18 @@ const grid = (rows: ReadonlyArray<readonly [string, tui.Line]>): tui.Renderable 
   return out
 }
 
-export interface Prompt {
-  readonly read: (prefill: string) => Effect.Effect<string | null>
+export interface View {
   readonly refresh: () => void
-  readonly flash: (text: string) => void
+  readonly suspend?: <A>(
+    effect: Effect.Effect<A, never, InteractiveServices>
+  ) => Effect.Effect<A, never, InteractiveServices>
+}
+
+export interface Composed {
+  readonly text: string
+  readonly images: Array<readonly [string, Uint8Array]>
+  readonly labels: Array<string>
+  readonly problems: Array<string>
 }
 
 export interface InteractiveOptions {
@@ -1353,7 +1410,17 @@ export class Interactive {
   dir = ""
   agent!: Agent
   snaps!: Snapshots
-  prompt: Prompt | null = null
+  view: View | null = null
+  area!: tui.InputArea
+  submitted!: Queue.Queue<string | null>
+  context!: Context.Context<InteractiveServices>
+  fork!: (effect: Effect.Effect<unknown, unknown, InteractiveServices>) => Fiber.Fiber<unknown, unknown>
+  reading = false
+  images = new Map<number, readonly [string, Uint8Array]>()
+  image_paths = new Map<number, string>()
+  pastes = new Map<number, string>()
+  shell_stop: Deferred.Deferred<void> | null = null
+  shell_run: { readonly label: string; readonly chunks: Array<Uint8Array>; readonly t0: number } | null = null
   worker: Fiber.Fiber<void> | null = null
   submitting: Fiber.Fiber<unknown, unknown> | null = null
   busy = false
@@ -1401,7 +1468,11 @@ export class Interactive {
       const workers = yield* FiberSet.make()
       const app = new Interactive(cwd, options, renderer, workers)
       app.home = (yield* getenv("HOME")) ?? ""
+      app.context = yield* Effect.context<InteractiveServices>()
+      app.fork = yield* FiberSet.runtime(workers)<InteractiveServices>()
+      app.submitted = yield* Queue.unbounded<string | null>()
       yield* app.open(session_dir)
+      app.area = yield* app.make_prompt(settings)
       app.setup_due = (yield* session.credentials_problem(app.agent.cfg)) !== null
       const first = options.first ?? null
       app.first = app.setup_due ? null : first
@@ -1508,7 +1579,32 @@ export class Interactive {
     return out
   }
 
+  get running(): boolean {
+    return this.shell_stop !== null
+  }
+
+  shell_lines(now: number = Date.now() / 1000): tui.Lines {
+    const run = this.shell_run
+    if (!run) return []
+    const secs = now - run.t0
+    const width = this.c.width
+    const out: tui.Lines = [[["accent", ` ${tui.SPIN[Math.trunc(secs * 8) % tui.SPIN.length]} `], ["", run.label],
+      ["dim", `  ${tui.duration(secs)} · esc to stop waiting`]]]
+    let lines = session.splitlines(inputs.shown_so_far(run.chunks).replace(/\n+$/, ""))
+    if (lines.length > SHELL_TAIL) {
+      lines = [`… +${lines.length - SHELL_TAIL + 1} lines`, ...lines.slice(-(SHELL_TAIL - 1))]
+    }
+    for (const line of lines) {
+      out.push([["rule", "   │ "], ["dim", tui.fit(plain_line(line), Math.max(width - 6, 10))]])
+    }
+    return out
+  }
+
   interrupt(): void {
+    if (this.shell_stop) {
+      Deferred.doneUnsafe(this.shell_stop, Exit.void)
+      return
+    }
     if (!this.busy) return
     this.stopping = true
     this.refresh()
@@ -1517,11 +1613,250 @@ export class Interactive {
   }
 
   flash(text: string): void {
-    this.prompt?.flash(text)
+    this.area?.flash(text)
   }
 
   refresh(): void {
-    this.prompt?.refresh()
+    this.view?.refresh()
+  }
+
+  provided<A>(effect: Effect.Effect<A, never, InteractiveServices>): Effect.Effect<A> {
+    return Effect.provideContext(effect, this.context)
+  }
+
+  make_prompt(settings: Dict): Effect.Effect<tui.InputArea, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const home = yield* auth.home
+      const fs = yield* FileSystem.FileSystem
+      yield* fs.makeDirectory(home, { recursive: true }).pipe(Effect.ignore)
+      const file = path_join(home, "history")
+      const list = yield* inputs.load_history(file, this.cwd)
+      const history: tui.History = {
+        strings: () => list,
+        append_string: (text) => {
+          list.push(text)
+          this.fork(inputs.store_history(file, this.cwd, text))
+        }
+      }
+      const index = new inputs.FileIndex(this.cwd)
+      let scanning = false
+      const scan = () => {
+        if (scanning || !index.stale()) return
+        scanning = true
+        this.fork(index.list().pipe(Effect.ensuring(Effect.sync(() => {
+          scanning = false
+          const area = this.area
+          if (area && !area.menu.length && area.buffer.before().includes("@")) {
+            area.menu = area.suggest(area.buffer.before())
+            area.on_change()
+          }
+        }))))
+      }
+      scan()
+      const area = new tui.InputArea(this, this.c.width, {
+        commands: yield* this.menu_commands(),
+        files: {
+          matches: (query, limit) => {
+            scan()
+            return index.matches_now(query, limit)
+          }
+        },
+        history,
+        needs_arg: NEEDS_ARG,
+        vim: field(settings, "editor_mode") === "vim",
+        rows: this.c.height
+      })
+      const kind = field(settings, "context_bar")
+      area.bar_kind = (meter.KINDS as ReadonlyArray<unknown>).includes(kind) ? kind as string : "wide"
+      area.fork = (effect) => {
+        this.fork(effect)
+      }
+      area.on_submit = (text) => Queue.offerUnsafe(this.submitted, text)
+      area.on_change = () => this.refresh()
+      return area
+    })
+  }
+
+  read(prefill: string): Effect.Effect<string | null, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      this.area.commands = yield* this.menu_commands()
+      this.area.prefill(prefill)
+      this.reading = true
+      this.refresh()
+      const text = yield* Queue.take(this.submitted)
+      this.reading = false
+      return text
+    })
+  }
+
+  add_image(data: Uint8Array, label: string): Effect.Effect<string> {
+    return Effect.gen({ self: this }, function*() {
+      const prepared = yield* Effect.result(attachments.prepare(data, attachments.budget(this.agent.cfg)))
+      if (Result.isFailure(prepared)) {
+        this.flash(`${label} was not attached (${prepared.failure.message})`)
+        return ""
+      }
+      const n = this.images.size + 1
+      this.images.set(n, [label, prepared.success])
+      return `[Image #${n}]`
+    })
+  }
+
+  expand_pastes(text: string): string {
+    for (const [n, body] of this.pastes) text = text.replaceAll(`[Pasted text #${n} +${paste_lines(body)} lines]`, body)
+    return text
+  }
+
+  for_history(text: string): string {
+    text = this.expand_pastes(text)
+    for (const [n, path] of this.image_paths) text = text.replaceAll(`[Image #${n}]`, session.shlex_quote(path))
+    return text.replace(/\[Image #\d+\] ?/g, "")
+  }
+
+  paste_image(): Effect.Effect<string | null> {
+    return this.provided(Effect.gen({ self: this }, function*() {
+      const data = yield* inputs.clipboard_image
+      if (!data?.length) {
+        this.flash("No image on the clipboard (Cmd+V pastes text)")
+        return null
+      }
+      const token = yield* this.add_image(data, "clipboard")
+      return token ? token + " " : null
+    }))
+  }
+
+  on_paste(data: string): Effect.Effect<string> {
+    return this.provided(Effect.gen({ self: this }, function*() {
+      const path = yield* inputs.image_path(data, this.cwd)
+      if (path) {
+        const read = yield* Effect.result(attachments.read(path))
+        if (Result.isSuccess(read)) {
+          const token = yield* this.add_image(read.success, path.slice(path.lastIndexOf("/") + 1))
+          if (token) {
+            this.image_paths.set(this.images.size, path)
+            return token + " "
+          }
+        }
+      }
+      const lines = paste_lines(data)
+      if (data.length > 1500 || lines > 20) {
+        const n = this.pastes.size + 1
+        this.pastes.set(n, data)
+        return `[Pasted text #${n} +${lines} lines] `
+      }
+      return data
+    }))
+  }
+
+  take_back(): string | null {
+    const last = this.queued.at(-1)
+    if (last === undefined || !this.agent.unqueue(this.sent_as.get(last) ?? last)) return null
+    this.refresh()
+    return this.queued.pop()!
+  }
+
+  edit(text: string): Effect.Effect<string | null> {
+    const run = Effect.gen({ self: this }, function*() {
+      const fs = yield* FileSystem.FileSystem
+      const expanded = this.expand_pastes(text)
+      return yield* Effect.scoped(Effect.gen({ self: this }, function*() {
+        const path = yield* fs.makeTempFileScoped({ prefix: "freehand-", suffix: ".md" }).pipe(Effect.orDie)
+        yield* fs.writeFileString(path, expanded).pipe(Effect.orDie)
+        const argv = yield* editor_command(path, expanded)
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+        const started = spawner.spawn(ChildProcess.make(argv[0]!, argv.slice(1), {
+          stdin: "inherit",
+          stdout: "inherit",
+          stderr: "inherit"
+        }))
+        const code = yield* Effect.scoped(Effect.flatMap(started, (handle) => handle.exitCode)).pipe(
+          Effect.map(Number),
+          Effect.orElseSucceed(() => null)
+        )
+        if (code === null) {
+          this.flash(`Could not start the editor ${session.shlex_quote(argv[0]!)}: set $VISUAL or $EDITOR`)
+          return null
+        }
+        if (code !== 0) return null
+        const saved = yield* fs.readFile(path).pipe(Effect.orElseSucceed(() => new Uint8Array()))
+        const got = utf8_decode(saved, "replace")
+        return got.endsWith("\n") ? got.slice(0, -1) : got
+      }))
+    })
+    return this.provided(this.view?.suspend ? this.view.suspend(run) : run)
+  }
+
+  compose(text: string): Effect.Effect<Composed, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      text = this.expand_pastes(text)
+      const images: Array<readonly [string, Uint8Array]> = []
+      const labels: Array<string> = []
+      const problems: Array<string> = []
+      const budget = attachments.budget(this.agent.cfg)
+      const numbers = [...new Set(Array.from(text.matchAll(/\[Image #(\d+)\]/g), (m) => Number(m[1])))]
+      for (const n of numbers) {
+        const found = this.images.get(n)
+        if (!found) continue
+        if (images.length >= attachments.IMAGES_MAX) {
+          problems.push(`Only ${attachments.IMAGES_MAX} images can be attached per message.`)
+          return { text, images, labels, problems }
+        }
+        const [label, data] = found
+        const prepared = yield* Effect.result(attachments.prepare(data, budget))
+        if (Result.isFailure(prepared)) {
+          problems.push(`${label} was not attached (${prepared.failure.message})`)
+          continue
+        }
+        images.push([label, prepared.success])
+        labels.push(`[Image #${n}] ${label} · ${size_text(prepared.success.length)}`)
+      }
+      const [found, notes] = yield* inputs.find_images(text, this.cwd, budget, attachments.IMAGES_MAX - images.length)
+      problems.push(...notes)
+      for (const [path, data] of found) {
+        images.push([path.slice(path.lastIndexOf("/") + 1), data])
+        labels.push(`${short_path(path, this.home)} · ${size_text(data.length)}`)
+      }
+      return { text, images, labels, problems }
+    })
+  }
+
+  shell(text: string): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const share = !text.startsWith("!!")
+      const command = py_strip(share ? text.slice(1) : text.slice(2))
+      if (!command) return
+      const limit = py_int(py_or(field(this.agent.cfg, "tool_output_max_chars"), 40000))
+      const first = session.splitlines(command)[0] ?? ""
+      const stop = yield* Deferred.make<void>()
+      const chunks: Array<Uint8Array> = []
+      this.shell_stop = stop
+      this.shell_run = { label: `Running ${first.slice(0, 48)}`, chunks, t0: Date.now() / 1000 }
+      this.refresh()
+      const got = yield* inputs.run_shell(command, this.cwd, limit, stop, chunks).pipe(
+        Effect.ensuring(Effect.sync(() => {
+          this.shell_stop = null
+          this.shell_run = null
+          this.refresh()
+        }))
+      )
+      if (yield* Deferred.isDone(stop)) {
+        this.renderer.notice(`stopped: ${first.slice(0, 60)}`, "warn")
+        return
+      }
+      this.renderer.shell(command, got.rc, got.output)
+      if (!share) return
+      const shared = `I ran this command myself:\n$ ${command}\n${got.output.replace(/\s+$/, "")}\n[exit ${got.rc}]`
+      const busy = this.busy
+      if (busy) {
+        yield* this.agent.queue_message(shared)
+      } else if (Result.isFailure(yield* Effect.result(this.agent.add_user_context(shared)))) {
+        this.renderer.notice("The model is working on this session in another Freehand window or terminal; this " +
+          "output was not shared.", "warn")
+        return
+      }
+      const later = busy ? "at its next step" : "with your next message"
+      this.renderer.info(tui.text("dim", `The model will see this output ${later} (!! runs without sharing).`))
+    })
   }
 
   plan(): Effect.Effect<string, never, InteractiveServices> {
@@ -1572,9 +1907,9 @@ export class Interactive {
       .join(" · ")
   }
 
-  run(prompt: Prompt): Effect.Effect<number, never, InteractiveServices> {
+  run(view: View): Effect.Effect<number, never, InteractiveServices> {
     return Effect.gen({ self: this }, function*() {
-      this.prompt = prompt
+      this.view = view
       yield* this.banner()
       while (true) {
         if (this.setup_due) {
@@ -1589,9 +1924,23 @@ export class Interactive {
           text = this.first
           this.first = null
         } else {
-          text = yield* prompt.read(prefill)
+          text = yield* this.read(prefill)
         }
         if (text === null) break
+        if (text === tui.REWIND) {
+          this.say(`Esc Esc rewind ${UNPORTED_NOTE}.`, "warn")
+          continue
+        }
+        if (text === tui.HISTORY) {
+          this.prefill = this.area.left
+          this.say(`Ctrl-R search ${UNPORTED_NOTE}.`, "warn")
+          continue
+        }
+        if (text === tui.MODEL) {
+          this.prefill = this.area.left
+          yield* this.handle("/model")
+          continue
+        }
         if (!py_strip(text)) continue
         if ((yield* this.handle(text)) === "quit") break
       }
@@ -1627,14 +1976,14 @@ export class Interactive {
     return Effect.gen({ self: this }, function*() {
       let stripped = py_strip(given)
       const literal = /^\s/.test(given)
+      if (!literal && stripped.startsWith("!")) {
+        yield* this.shell(stripped)
+        return null
+      }
       let cmd = stripped && !literal ? stripped.split(/\s+/)[0]! : ""
       if (Object.hasOwn(ALIASES, cmd)) {
         stripped = ALIASES[cmd]! + stripped.slice(cmd.length)
         cmd = ALIASES[cmd]!
-      }
-      if (!literal && stripped.startsWith("!")) {
-        this.say(`Shell commands ${UNPORTED_NOTE.replace("32c", "32b")}.`, "warn")
-        return null
       }
       if (stripped.startsWith("/") && Object.hasOwn(COMMANDS, cmd)) {
         this.renderer.command(stripped)
@@ -1658,16 +2007,23 @@ export class Interactive {
         this.prefill = stripped
         return null
       }
-      const text = model_text ?? given
+      const composed = yield* this.compose(model_text ?? given)
       if (this.busy) {
+        if (composed.images.length) {
+          this.renderer.notice("Images go with a new message once the model is done (esc stops it); your message is " +
+            "back in the input.", "warn")
+          this.prefill = given
+          return null
+        }
         this.queued.push(given)
-        this.sent_as.set(given, text)
-        yield* this.agent.queue_message(text)
+        this.sent_as.set(given, composed.text)
+        yield* this.agent.queue_message(composed.text)
         this.refresh()
         return null
       }
-      this.renderer.user(stripped)
-      yield* this.start_turn(text)
+      this.renderer.user(stripped, composed.labels)
+      for (const note of composed.problems) this.renderer.info(tui.text("warn", note))
+      yield* this.start_turn(composed.text, composed.images)
       return null
     })
   }
@@ -1737,7 +2093,10 @@ export class Interactive {
     })
   }
 
-  start_turn(text: string): Effect.Effect<void, never, InteractiveServices> {
+  start_turn(
+    text: string,
+    images: ReadonlyArray<readonly [string, Uint8Array]> = []
+  ): Effect.Effect<void, never, InteractiveServices> {
     return Effect.gen({ self: this }, function*() {
       this.agent.reset_cancel()
       this.busy = true
@@ -1747,8 +2106,10 @@ export class Interactive {
       this.renderer.stream_chars = 0
       const work = Effect.gen({ self: this }, function*() {
         let message: string | null = text
+        let attached = images
         while (message) {
-          if (!(yield* this.send(message))) break
+          if (!(yield* this.send(message, attached))) break
+          attached = []
           const leftovers = this.agent.take_inbox()
           if (leftovers.length) this.queued = []
           message = leftovers.length ? leftovers.join("\n\n") : null
@@ -1779,7 +2140,8 @@ export class Interactive {
     if (!restored.length) return
     this.renderer.info(tui.text("dim", "Not sent: " + restored.map((t) => t.split("\n")[0]!.slice(0, 60)).join(" / ") +
       " · back in the input"))
-    this.prefill = [...restored, ...(this.prefill ? [this.prefill] : [])].join("\n\n")
+    if (this.area) this.area.give_back(restored.join("\n\n"))
+    else this.prefill = [...restored, ...(this.prefill ? [this.prefill] : [])].join("\n\n")
   }
 
   messages(): Effect.Effect<Array<unknown>, never, FileSystem.FileSystem> {
@@ -1809,7 +2171,10 @@ export class Interactive {
     })
   }
 
-  send(given: string): Effect.Effect<boolean, never, InteractiveServices> {
+  send(
+    given: string,
+    images: ReadonlyArray<readonly [string, Uint8Array]> = []
+  ): Effect.Effect<boolean, never, InteractiveServices> {
     return Effect.gen({ self: this }, function*() {
       const agent = this.agent
       yield* agent.sync()
@@ -1829,6 +2194,12 @@ export class Interactive {
         this.workers
       )
       agent.tools_gate = ready
+      const parts: Array<Dict> = []
+      for (const [, data] of images) {
+        yield* exporter.store_image(this.dir, data).pipe(Effect.ignore)
+        const part = image_part(data)
+        if (part) parts.push(part)
+      }
       let text = given
       if (this.fresh) {
         text = (yield* session.context_block(this.cwd, { project: this.trusted() })) + text
@@ -1846,7 +2217,7 @@ export class Interactive {
           yield* agent.save_meta()
         }
       })
-      const submitting = yield* Effect.forkChild(agent.submit(text, [], stopped, false), { startImmediately: true })
+      const submitting = yield* Effect.forkChild(agent.submit(text, parts, stopped, false), { startImmediately: true })
       this.submitting = submitting
       const exit = yield* Fiber.await(submitting)
       this.submitting = null

@@ -905,7 +905,7 @@ the terminal on leaving.
 
 ### 32b: Terminal interface: interrupt, queued messages and shell commands
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** Esc and Ctrl-C stop a turn; a message typed while the model works waits for its next step and ↑ takes
 it back; `!` and `!!` shell commands; pasted text and images as placeholders; image paths attached.
@@ -922,8 +922,8 @@ it back; `!` and `!!` shell commands; pasted text and images as placeholders; im
 
 **Verify**
 
-- [ ] Translated tests of this part pass, and no ticket-32b exemption is left.
-- [ ] Pseudo-terminal checks of stopping a command, a queued message and a shell command pass against
+- [x] Translated tests of this part pass, and no ticket-32b exemption is left.
+- [x] Pseudo-terminal checks of stopping a command, a queued message and a shell command pass against
   `build/freehand` and against Python.
 
 ### 32c: Terminal interface: pickers, settings and commands

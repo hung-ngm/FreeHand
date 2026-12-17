@@ -1,5 +1,6 @@
 import MarkdownIt from "markdown-it"
 import type Token from "markdown-it/lib/token.mjs"
+import * as Effect from "effect/Effect"
 import * as meter from "./meter.ts"
 import { round_ } from "./runtime/pycompat.ts"
 import type { Palette } from "./style.ts"
@@ -554,23 +555,325 @@ export class ScreenLog implements Console, LogMarks {
   }
 }
 
+export const MENU_ROWS = 8
+export const INPUT_ROWS = 12
+export const REWIND = "\x00rewind"
+export const HISTORY = "\x00history"
+export const MODEL = "\x00model"
+export const PLACEHOLDER = /\[Pasted text #\d+ \+\d+ lines\]|\[Image #\d+\]/g
+const HAS_PLACEHOLDER = new RegExp(PLACEHOLDER.source)
+const WORD_RUN = /[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+/g
+
+const placeholders = (text: string): Array<readonly [number, number]> =>
+  Array.from(text.matchAll(PLACEHOLDER), (m) => [m.index, m.index + m[0].length] as const)
+
+const point_before = (text: string, at: number): number =>
+  at >= 2 && /[\udc00-\udfff]/.test(text[at - 1]!) && /[\ud800-\udbff]/.test(text[at - 2]!) ? 2 : at > 0 ? 1 : 0
+
+const point_after = (text: string, at: number): number =>
+  at < text.length - 1 && /[\ud800-\udbff]/.test(text[at]!) ? 2 : at < text.length ? 1 : 0
+
+export interface History {
+  strings(): ReadonlyArray<string>
+  append_string(text: string): void
+}
+
+export class MemoryHistory implements History {
+  readonly list: Array<string>
+
+  constructor(list: Array<string> = []) {
+    this.list = list
+  }
+
+  strings(): ReadonlyArray<string> {
+    return this.list
+  }
+
+  append_string(text: string): void {
+    this.list.push(text)
+  }
+}
+
+type Doc = readonly [text: string, cursor: number]
+
+export class InputBuffer {
+  text: string
+  cursor: number
+  selection: number | null = null
+  readonly history: History
+  undo_stack: Array<Doc> = []
+  redo_stack: Array<Doc> = []
+  working: Array<string> = []
+  index = 0
+
+  constructor(text = "", cursor = text.length, history: History = new MemoryHistory()) {
+    this.history = history
+    this.text = text
+    this.cursor = cursor
+    this.load_history()
+  }
+
+  load_history(): void {
+    this.working = [...this.history.strings(), this.text]
+    this.index = this.working.length - 1
+  }
+
+  reset(text = ""): void {
+    this.restore_document(text, text.length)
+    this.selection = null
+    this.undo_stack = []
+    this.redo_stack = []
+    this.load_history()
+  }
+
+  span(start: number, end: number): readonly [number, number] {
+    for (const [s, e] of placeholders(this.text)) {
+      if (start === end && s < start && start < e) return [e, e]
+      if (start < e && end > s) {
+        start = Math.min(start, s)
+        end = Math.max(end, e)
+      }
+    }
+    return [start, end]
+  }
+
+  restore_document(text: string, cursor: number = text.length): void {
+    this.text = text
+    this.cursor = Math.max(0, Math.min(cursor, text.length))
+  }
+
+  set_document(text: string, cursor: number): void {
+    const old = this.text
+    if (old !== text && HAS_PLACEHOLDER.test(old)) {
+      let start = 0
+      while (start < Math.min(old.length, text.length) && old[start] === text[start]) start++
+      let end = old.length
+      let tail = text.length
+      while (end > start && tail > start && old[end - 1] === text[tail - 1]) {
+        end--
+        tail--
+      }
+      const [left, right] = this.span(start, end)
+      if (left !== start || right !== end) {
+        const replacement = text.slice(start, tail)
+        const joined = old.slice(0, left) + replacement + old.slice(right)
+        cursor = cursor > tail
+          ? cursor + joined.length - text.length
+          : cursor >= start
+          ? left + replacement.length
+          : Math.min(cursor, left)
+        text = joined
+      }
+    }
+    this.restore_document(text, cursor)
+  }
+
+  before(): string {
+    return this.text.slice(0, this.cursor)
+  }
+
+  insert_text(data: string): void {
+    const [at] = this.span(this.cursor, this.cursor)
+    this.restore_document(this.text.slice(0, at) + data + this.text.slice(at), at + data.length)
+  }
+
+  remove(start: number, end: number): string {
+    const [s, e] = this.span(start, end)
+    const removed = this.text.slice(s, e)
+    this.restore_document(this.text.slice(0, s) + this.text.slice(e), s)
+    return removed
+  }
+
+  delete_before_cursor(count = 1): string {
+    return count <= 0 ? "" : this.remove(Math.max(0, this.cursor - count), this.cursor)
+  }
+
+  delete(count = 1): string {
+    return count <= 0 ? "" : this.remove(this.cursor, Math.min(this.text.length, this.cursor + count))
+  }
+
+  cut_selection(): { readonly text: string } {
+    const from = this.selection ?? this.cursor
+    const start = Math.min(from, this.cursor)
+    const end = Math.min(this.text.length, Math.max(from, this.cursor) + 1)
+    this.selection = null
+    return { text: this.remove(start, end) }
+  }
+
+  paste(data: string, after = false): void {
+    const [at] = this.span(Math.min(this.text.length, this.cursor + (after ? 1 : 0)), Math.min(
+      this.text.length,
+      this.cursor + (after ? 1 : 0)
+    ))
+    this.restore_document(this.text.slice(0, at) + data + this.text.slice(at), at + data.length)
+  }
+
+  save_to_undo_stack(clear_redo = true): void {
+    const top = this.undo_stack.at(-1)
+    if (!top || top[0] !== this.text) this.undo_stack.push([this.text, this.cursor])
+    if (clear_redo) this.redo_stack = []
+  }
+
+  undo(): void {
+    while (this.undo_stack.length && this.undo_stack.at(-1)![0] === this.text) this.undo_stack.pop()
+    const top = this.undo_stack.pop()
+    if (!top) return
+    this.redo_stack.push([this.text, this.cursor])
+    this.restore_document(top[0], top[1])
+  }
+
+  redo(): void {
+    const top = this.redo_stack.pop()
+    if (!top) return
+    this.save_to_undo_stack(false)
+    this.restore_document(top[0], top[1])
+  }
+
+  row(): number {
+    return (this.before().match(/\n/g) ?? []).length
+  }
+
+  line_start(at = this.cursor): number {
+    return this.text.lastIndexOf("\n", at - 1) + 1
+  }
+
+  line_end(at = this.cursor): number {
+    const end = this.text.indexOf("\n", at)
+    return end < 0 ? this.text.length : end
+  }
+
+  go_to_history(index: number): void {
+    this.working[this.index] = this.text
+    this.index = index
+    this.restore_document(this.working[index]!)
+  }
+
+  auto_up(): void {
+    if (this.row() > 0) {
+      const column = this.cursor - this.line_start()
+      const start = this.line_start(this.line_start() - 1)
+      this.cursor = Math.min(start + column, this.line_end(start))
+    } else if (this.selection === null && this.index > 0) {
+      this.go_to_history(this.index - 1)
+    }
+  }
+
+  auto_down(): void {
+    if (this.line_end() < this.text.length) {
+      const column = this.cursor - this.line_start()
+      const start = this.line_end() + 1
+      this.cursor = Math.min(start + column, this.line_end(start))
+    } else if (this.selection === null && this.index < this.working.length - 1) {
+      this.go_to_history(this.index + 1)
+    }
+  }
+
+  word_end(): number {
+    const after = this.text.slice(this.cursor + 1)
+    WORD_RUN.lastIndex = 0
+    const m = WORD_RUN.exec(after)
+    return m ? this.cursor + 1 + m.index + m[0].length : this.text.length
+  }
+
+  word_start(): number {
+    const m = /(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+)\s*$/.exec(this.before())
+    return m ? m.index : 0
+  }
+
+  next_word(): number {
+    const rest = this.text.slice(this.cursor)
+    const m = /^(?:[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+)?[ \t]*/.exec(rest)!
+    const n = m[0].length
+    return n ? Math.min(this.cursor + n, this.line_end()) : this.cursor + point_after(this.text, this.cursor)
+  }
+}
+
+export interface Key {
+  readonly name: string
+  readonly ctrl: boolean
+  readonly meta: boolean
+  readonly shift: boolean
+  readonly sequence: string
+}
+
+export interface Suggestions {
+  matches(query: string, limit: number): ReadonlyArray<string>
+}
+
 export interface InputHost {
   readonly busy: boolean
   readonly palette: Palette
   footer_parts(): readonly [string, number | null, string]
+  readonly running?: boolean
+  readonly queued?: ReadonlyArray<string>
+  interrupt?(): void
+  on_paste?(data: string): Effect.Effect<string>
+  paste_image?(): Effect.Effect<string | null>
+  take_back?(): string | null
+  for_history?(text: string): string
+  edit?(text: string): Effect.Effect<string | null>
 }
+
+export interface InputOptions {
+  readonly commands?: Record<string, string>
+  readonly files?: Suggestions | null
+  readonly history?: History
+  readonly needs_arg?: ReadonlySet<string>
+  readonly vim?: boolean
+  readonly rows?: number
+}
+
+type MenuRow = readonly [insert: string, label: string, description: string]
 
 export class InputArea {
   readonly host: InputHost
   columns: number
+  rows: number
   bar_kind: string = "wide"
   flash_text = ""
   flash_until = 0
   on_change: () => void = () => {}
+  on_submit: (text: string | null) => void = () => {}
+  fork: (effect: Effect.Effect<void>) => void = (effect) => {
+    Effect.runFork(effect)
+  }
+  readonly buffer: InputBuffer
+  commands: Record<string, string>
+  readonly files: Suggestions | null
+  readonly needs_arg: ReadonlySet<string>
+  vim: boolean
+  vi_mode: "insert" | "navigation" = "insert"
+  vi_operator = ""
+  vi_register: string | null = null
+  clipboard = ""
+  readonly registers = new Map<string, string>()
+  menu: Array<MenuRow> = []
+  menu_at = 0
+  menu_closed = false
+  help = false
+  help_page = 0
+  left = ""
+  last_esc = 0
+  last_ctrl_c = 0
+  last_ctrl_d = 0
+  ctrl_x = false
+  waiting = false
+  readonly backlog: Array<() => void> = []
 
-  constructor(host: InputHost, columns = 80) {
+  constructor(host: InputHost, columns = 80, options: InputOptions = {}) {
     this.host = host
     this.columns = columns
+    this.rows = options.rows ?? 24
+    this.commands = options.commands ?? {}
+    this.files = options.files ?? null
+    this.needs_arg = options.needs_arg ?? new Set()
+    this.vim = options.vim ?? false
+    this.buffer = new InputBuffer("", 0, options.history)
+  }
+
+  set_vim(on: boolean): void {
+    this.vim = on
+    this.vi_mode = "insert"
   }
 
   flash(text: string, seconds = 4.0): void {
@@ -579,14 +882,490 @@ export class InputArea {
     this.on_change()
   }
 
+  shell_mode(): boolean {
+    return this.buffer.text.startsWith("!")
+  }
+
   placeholder(): string {
     return this.host.busy
       ? "Write to the model; it reads this before its next step"
       : "Ask anything · / commands · @ files"
   }
 
+  press(key: Key): void {
+    this.feed(() => this.key(key))
+  }
+
+  paste(data: string): void {
+    this.feed(() => this.pasted(data.replaceAll("\r\n", "\n").replaceAll("\r", "\n")))
+  }
+
+  prefill(text: string): void {
+    this.feed(() => {
+      if (!text) return
+      if (this.buffer.text) this.give_back(text)
+      else this.buffer.reset(text)
+    })
+  }
+
+  give_back(text: string): void {
+    const typed = this.buffer.text
+    this.buffer.restore_document(text + (typed.trim() ? "\n\n" + typed : ""), text.length)
+    this.text_changed()
+    this.on_change()
+  }
+
+  clear_input(): void {
+    this.buffer.history.append_string(this.buffer.text)
+    this.buffer.reset()
+    this.flash("Cleared · ↑ brings it back", 2.0)
+  }
+
+  feed(step: () => void): void {
+    if (this.waiting) this.backlog.push(step)
+    else this.step(step)
+  }
+
+  step(step: () => void): void {
+    const before = this.buffer.text
+    step()
+    if (this.buffer.text !== before) this.text_changed()
+    this.on_change()
+  }
+
+  later<A>(work: Effect.Effect<A>, then: (value: A) => void): void {
+    this.waiting = true
+    this.fork(Effect.flatMap(work, (value) => Effect.sync(() => this.step(() => then(value)))).pipe(
+      Effect.ensuring(Effect.sync(() => {
+        this.waiting = false
+        while (!this.waiting && this.backlog.length) this.step(this.backlog.shift()!)
+      }))
+    ))
+  }
+
+  pasted(data: string): void {
+    const on_paste = this.host.on_paste
+    if (on_paste) this.later(on_paste.call(this.host, data), (token) => this.buffer.insert_text(token))
+    else this.buffer.insert_text(data)
+  }
+
+  text_changed(): void {
+    this.menu_closed = false
+    this.help = false
+    this.menu = this.suggest(this.buffer.before())
+    this.menu_at = 0
+  }
+
+  suggest(before: string): Array<MenuRow> {
+    if (before.startsWith("/") && !before.includes(" ") && !before.includes("\n")) {
+      const names = Object.keys(this.commands)
+      const starts = names.filter((c) => c.startsWith(before))
+      const inside = names.filter((c) =>
+        before.length > 1 && c.slice(1).includes(before.slice(1)) && !starts.includes(c))
+      return [...starts, ...inside].map((c) => [c, c, this.commands[c]!])
+    }
+    const word = before && !/\s$/.test(before) ? before.split(/\s+/).at(-1)! : ""
+    if (word.startsWith("@") && this.files !== null) {
+      return this.files.matches(word.slice(1), 30).map((p) =>
+        ["@" + p + (p.endsWith("/") ? "" : " "), p, p.endsWith("/") ? "folder" : ""] as const
+      )
+    }
+    return []
+  }
+
+  menu_visible(): boolean {
+    return this.menu.length > 0 && !this.menu_closed
+  }
+
+  accept_menu(): string {
+    const insert = this.menu[this.menu_at]![0]
+    const before = this.buffer.before()
+    const token = insert.startsWith("/") ? before : before.split(/\s+/).at(-1)!
+    this.buffer.delete_before_cursor(token.length)
+    this.buffer.insert_text(insert)
+    this.text_changed()
+    this.menu_closed = !insert.endsWith("/")
+    return insert
+  }
+
+  submit(result?: string | null): void {
+    if (result !== undefined) {
+      this.on_submit(result)
+      return
+    }
+    const text = this.buffer.text
+    if (text.trim()) {
+      const kept = this.host.for_history ? this.host.for_history(text) : text
+      const strings = this.buffer.history.strings()
+      if (kept.trim() && strings.at(-1) !== kept) this.buffer.history.append_string(kept)
+    }
+    this.buffer.reset()
+    this.vi_mode = "insert"
+    this.on_submit(text)
+  }
+
+  stoppable(): boolean {
+    return this.host.busy || Boolean(this.host.running)
+  }
+
+  edit(): void {
+    const edit = this.host.edit
+    if (!edit) return
+    this.later(edit.call(this.host, this.buffer.text), (text) => {
+      if (text !== null) this.buffer.restore_document(text)
+    })
+  }
+
+  newline(): void {
+    this.buffer.insert_text("\n")
+  }
+
+  key(k: Key): void {
+    const b = this.buffer
+    const name = k.name
+    const now = Date.now() / 1000
+    const plain = !k.ctrl && !k.meta
+    const vi_nav = this.vim && this.vi_mode === "navigation"
+    const ctrl_x = this.ctrl_x
+    this.ctrl_x = false
+    const undoing = (vi_nav && plain && name === "u") || (k.ctrl && (name === "_" || (vi_nav && name === "r")))
+    if (!undoing) b.save_to_undo_stack()
+    if (ctrl_x && k.ctrl && name === "e") return this.edit()
+    if ((name === "return" && (k.meta || k.shift)) || name === "linefeed" || (k.ctrl && name === "j")) {
+      return this.newline()
+    }
+    if (name === "return") {
+      if (this.menu_visible()) {
+        const insert = this.menu[this.menu_at]![0]
+        if (!insert.startsWith("/")) return void this.accept_menu()
+        this.accept_menu()
+        if (this.needs_arg.has(insert)) return b.insert_text(" ")
+        return this.submit()
+      }
+      if (b.before().endsWith("\\")) {
+        b.delete_before_cursor(1)
+        return this.newline()
+      }
+      return this.submit()
+    }
+    if (name === "tab" && this.menu_visible()) return void this.accept_menu()
+    if (name === "escape" && this.vim && this.vi_mode === "insert") {
+      this.vi_mode = "navigation"
+      if (b.cursor > b.line_start()) b.cursor -= point_before(b.text, b.cursor)
+      return
+    }
+    if (vi_nav && this.vi_key(k)) return
+    if ((name === "up" && plain) || (k.ctrl && name === "p")) {
+      if (this.menu_visible()) this.menu_at = (this.menu_at - 1 + this.menu.length) % this.menu.length
+      else if (this.help && name === "up") this.help_page = Math.max(0, this.help_page - 1)
+      else if (!b.text && this.host.busy && (this.host.queued?.length ?? 0) > 0) this.take_back()
+      else b.auto_up()
+      return
+    }
+    if ((name === "down" && plain) || (k.ctrl && name === "n")) {
+      if (this.menu_visible()) this.menu_at = (this.menu_at + 1) % this.menu.length
+      else if (this.help && name === "down") this.help_page += 1
+      else b.auto_down()
+      return
+    }
+    if (name === "escape" && plain) return this.escape(now)
+    if (k.ctrl) return this.control(name, now)
+    if (k.meta) return this.meta(name)
+    if (name === "backspace") return void b.delete_before_cursor(point_before(b.text, b.cursor))
+    if (name === "delete") return void b.delete(point_after(b.text, b.cursor))
+    if (name === "left") b.cursor -= point_before(b.text, b.cursor)
+    else if (name === "right") b.cursor += point_after(b.text, b.cursor)
+    else if (name === "home") b.cursor = b.line_start()
+    else if (name === "end") b.cursor = b.line_end()
+    else if (name === "pageup" && this.help) this.help_page = Math.max(0, this.help_page - 1)
+    else if (name === "pagedown" && this.help) this.help_page += 1
+    else if (name === "?" && !b.text && !vi_nav) {
+      this.help = !this.help
+      this.help_page = 0
+    } else if (!vi_nav) this.type(k)
+  }
+
+  type(k: Key): void {
+    const text = k.name === "space" ? " " : k.sequence
+    if (text && !Array.from(text).some((ch) => ch.charCodeAt(0) < 32 || ch === "\u007f")) this.buffer.insert_text(text)
+  }
+
+  take_back(): void {
+    const text = this.host.take_back?.() ?? null
+    if (text === null) this.flash("The model has read it already", 2.0)
+    else this.buffer.set_document(text, text.length)
+  }
+
+  escape(now: number): void {
+    if (this.menu_visible()) this.menu_closed = true
+    else if (this.help) this.help = false
+    else if (this.stoppable()) this.host.interrupt?.()
+    else if (now - this.last_esc < 1.0) {
+      this.last_esc = 0
+      if (this.buffer.text) this.clear_input()
+      else this.submit(REWIND)
+    } else {
+      this.last_esc = now
+      this.flash(this.buffer.text ? "Esc again to clear the input" : "Esc again to rewind", 1.0)
+    }
+  }
+
+  kill(start: number, end: number): void {
+    const removed = this.buffer.remove(start, end)
+    if (removed) this.clipboard = removed
+  }
+
+  control(name: string, now: number): void {
+    const b = this.buffer
+    if (name === "c") {
+      if (this.stoppable()) this.host.interrupt?.()
+      else if (b.text) this.clear_input()
+      else if (now - this.last_ctrl_c < 1.5) this.submit(null)
+      else {
+        this.last_ctrl_c = now
+        this.flash("Press Ctrl-C again to quit", 1.5)
+      }
+    } else if (name === "d") {
+      if (b.text) b.delete(point_after(b.text, b.cursor))
+      else if (this.host.busy && now - this.last_ctrl_d > 3.0) {
+        this.last_ctrl_d = now
+        this.flash("The model is working: Esc stops the turn; Ctrl-D again stops it and quits", 3.0)
+      } else this.submit(null)
+    } else if (name === "g" && !this.menu_visible()) {
+      this.edit()
+    } else if (name === "x") {
+      this.ctrl_x = true
+    } else if (name === "r" && !this.menu_visible()) {
+      this.left = b.text
+      this.submit(HISTORY)
+    } else if (name === "v") {
+      const paste_image = this.host.paste_image
+      if (paste_image) this.later(paste_image.call(this.host), (token) => token && b.insert_text(token))
+    } else if (name === "w") {
+      const m = /\S+\s*$/.exec(b.before())
+      this.kill(m ? m.index : 0, b.cursor)
+    } else if (name === "k") {
+      this.kill(b.cursor, b.cursor === b.line_end() ? b.cursor + 1 : b.line_end())
+    } else if (name === "u") {
+      this.kill(b.cursor === b.line_start() ? Math.max(0, b.cursor - 1) : b.line_start(), b.cursor)
+    } else if (name === "y") {
+      if (this.clipboard) b.paste(this.clipboard)
+    } else if (name === "a") {
+      b.cursor = b.line_start()
+    } else if (name === "e") {
+      b.cursor = b.line_end()
+    } else if (name === "b") {
+      b.cursor -= point_before(b.text, b.cursor)
+    } else if (name === "h") {
+      b.delete_before_cursor(point_before(b.text, b.cursor))
+    } else if (name === "_") {
+      b.undo()
+    }
+  }
+
+  meta(name: string): void {
+    const b = this.buffer
+    if (name === "d") this.kill(b.cursor, b.word_end())
+    else if (name === "backspace") this.kill(b.word_start(), b.cursor)
+    else if (name === "b") b.cursor = b.word_start()
+    else if (name === "f") b.cursor = b.word_end()
+    else if (name === "p" || name === "P") {
+      if (this.host.busy) this.flash("Alt-P switches the model once it is done (esc stops it)", 2.0)
+      else {
+        this.left = b.text
+        this.submit(MODEL)
+      }
+    }
+  }
+
+  vi_target(name: string): readonly [number, number] | "line" | null {
+    const b = this.buffer
+    if (name === "w" || name === "W") return [b.cursor, b.next_word()]
+    if (name === "e") return [b.cursor, b.word_end()]
+    if (name === "b") return [b.word_start(), b.cursor]
+    if (name === "$") return [b.cursor, b.line_end()]
+    if (name === "0") return [b.line_start(), b.cursor]
+    if (name === "l" || name === "right") return [b.cursor, b.cursor + point_after(b.text, b.cursor)]
+    if (name === "h" || name === "left") return [b.cursor - point_before(b.text, b.cursor), b.cursor]
+    return null
+  }
+
+  vi_store(text: string): void {
+    if (!text) return
+    if (this.vi_register !== null) this.registers.set(this.vi_register, text)
+    else this.clipboard = text
+  }
+
+  vi_put(after: boolean): void {
+    const text = this.vi_register !== null ? this.registers.get(this.vi_register) ?? "" : this.clipboard
+    this.vi_register = null
+    if (!text) return
+    const b = this.buffer
+    b.paste(text, after && b.text.length > 0)
+    b.cursor = Math.max(0, b.cursor - 1)
+  }
+
+  vi_key(k: Key): boolean {
+    const b = this.buffer
+    const name = k.sequence.length === 1 && !k.ctrl ? k.sequence : k.name
+    if (k.ctrl && k.name === "r") {
+      b.redo()
+      return true
+    }
+    if (k.ctrl || k.meta) return false
+    if (this.vi_operator === '"') {
+      this.vi_register = name
+      this.vi_operator = ""
+      return true
+    }
+    if (this.vi_operator) {
+      const op = this.vi_operator
+      this.vi_operator = ""
+      const target = name === op ? "line" : this.vi_target(op === "c" && name === "w" ? "e" : name)
+      if (target === null) {
+        this.vi_register = null
+        return true
+      }
+      const [start, end] = target === "line" ? [b.line_start(), b.line_end()] : target
+      const [s, e] = b.span(Math.min(start, end), Math.max(start, end))
+      this.vi_store(b.text.slice(s, e))
+      this.vi_register = null
+      if (op !== "y") b.remove(s, e)
+      if (op === "c") this.vi_mode = "insert"
+      return true
+    }
+    if (["d", "c", "y", '"'].includes(name)) this.vi_operator = name
+    else if (name === "i") this.vi_mode = "insert"
+    else if (name === "a") {
+      b.cursor += point_after(b.text, b.cursor)
+      this.vi_mode = "insert"
+    } else if (name === "I") {
+      b.cursor = b.line_start()
+      this.vi_mode = "insert"
+    } else if (name === "A") {
+      b.cursor = b.line_end()
+      this.vi_mode = "insert"
+    } else if (name === "x") {
+      this.vi_store(b.delete(point_after(b.text, b.cursor)))
+      this.vi_register = null
+    } else if (name === "D" || name === "C") {
+      this.vi_store(b.remove(b.cursor, b.line_end()))
+      this.vi_register = null
+      if (name === "C") this.vi_mode = "insert"
+    } else if (name === "p" || name === "P") this.vi_put(name === "p")
+    else if (name === "u") b.undo()
+    else if (name === "j") b.auto_down()
+    else if (name === "k") b.auto_up()
+    else if (name === "h" || name === "left") {
+      b.cursor = Math.max(b.cursor - point_before(b.text, b.cursor), b.line_start())
+    } else if (name === "l" || name === "right") {
+      b.cursor = Math.min(b.cursor + point_after(b.text, b.cursor), Math.max(b.line_end() - 1, b.line_start()))
+    } else if (name === "0") b.cursor = b.line_start()
+    else if (name === "$") b.cursor = Math.max(b.line_end() - 1, b.line_start())
+    else if (name === "w" || name === "W") b.cursor = b.next_word()
+    else if (name === "b") b.cursor = b.word_start()
+    else if (name === "e") b.cursor = Math.max(b.word_end() - 1, b.cursor)
+    else return false
+    return true
+  }
+
   hints(): Line {
+    if (this.vim && this.vi_mode === "navigation") return [["accent", "-- NORMAL --"], ["dim", " · i or a to type"]]
+    if (this.shell_mode()) {
+      return [["prompt.shell", "! shell"], ["dim", " · the model sees the output · !! keeps it private"]]
+    }
     return this.host.busy ? [["dim", "enter queues a message"]] : [["dim", "? for shortcuts"]]
+  }
+
+  input_lines(width: number = this.columns, most = INPUT_ROWS): Lines {
+    const b = this.buffer
+    const room = Math.max(width - 2, 1)
+    const rows: Array<Array<Span>> = []
+    let cursor_row = 0
+    if (!b.text) {
+      const hint = fit(this.placeholder(), Math.max(room - 1, 1))
+      return [[["accent.bold", "› "], ["reverse", " "], ["placeholder", hint]]]
+    }
+    const shell = b.text.startsWith("!") ? (b.text.startsWith("!!") ? 2 : 1) : 0
+    let row: Array<Span> = shell ? [["prompt.shell", "!".repeat(shell) + " "]] : [["accent.bold", "› "]]
+    let used = shell ? shell + 1 - 2 : 0
+    const put = (style: string, ch: string, w: number) => {
+      if (used + w > room) {
+        rows.push(row)
+        row = [["", "  "]]
+        used = 0
+      }
+      const last = row.at(-1)
+      if (last && last[0] === style && row.length > 1) row[row.length - 1] = [style, last[1] + ch]
+      else row.push([style, ch])
+      used += w
+    }
+    let at = shell
+    for (const ch of b.text.slice(shell)) {
+      const here = at === b.cursor
+      if (here) cursor_row = rows.length
+      if (ch === "\n") {
+        if (here) put("reverse", " ", 1)
+        rows.push(row)
+        row = [["", "  "]]
+        used = 0
+      } else {
+        put(here ? "reverse" : "", ch, char_width(ch))
+      }
+      at += ch.length
+    }
+    if (b.cursor >= b.text.length) {
+      cursor_row = rows.length + (used + 1 > room ? 1 : 0)
+      put("reverse", " ", 1)
+    }
+    rows.push(row)
+    if (rows.length <= most) return rows
+    const start = Math.max(0, Math.min(cursor_row - most + 1, rows.length - most))
+    return rows.slice(start, start + most)
+  }
+
+  menu_lines(width: number = this.columns): Lines {
+    if (!this.menu.length) return []
+    const start = Math.max(0, Math.min(this.menu_at - Math.floor(MENU_ROWS / 2), this.menu.length - MENU_ROWS))
+    const rows = this.menu.slice(start, start + MENU_ROWS)
+    const label_w = Math.min(Math.max(...this.menu.map((r) => cell_len(r[1]))) + 3, 40, Math.max(width - 4, 10))
+    const out: Lines = rows.map(([, label, desc], n) => {
+      const sel = start + n === this.menu_at
+      const line: Array<Span> = [sel ? ["suggest.mark", " ❯ "] : ["", "   "],
+        [sel ? "suggest.selected" : "suggest", pad(fit(label, label_w - 1), label_w)]]
+      if (desc && width - label_w - 4 >= 12) {
+        line.push([sel ? "suggest.desc.selected" : "suggest.desc", fit(desc, width - label_w - 4)])
+      }
+      return line
+    })
+    if (this.menu.length > MENU_ROWS) {
+      out.push([["dim", `   ${this.menu_at + 1} of ${this.menu.length} · ↑↓ for more`]])
+    }
+    return out
+  }
+
+  help_lines(width: number = this.columns): Lines {
+    const key_w = Math.max(...SHORTCUTS.map(([k]) => cell_len(k))) + 1
+    const what_w = Math.max(...SHORTCUTS.map(([, w]) => cell_len(w))) + 1
+    const cols = Math.max(1, Math.min(3, Math.floor((width - 1) / (2 + key_w + what_w))))
+    const count_rows = Math.ceil(SHORTCUTS.length / cols)
+    const lines: Lines = []
+    for (let r = 0; r < count_rows; r++) {
+      const line: Array<Span> = []
+      for (let c = 0; c < cols; c++) {
+        const shortcut = SHORTCUTS[c * count_rows + r]
+        if (shortcut) line.push(["key", "  " + pad(shortcut[0], key_w)], ["dim", pad(shortcut[1], what_w)])
+      }
+      lines.push(line)
+    }
+    const available = Math.max(2, this.rows - 5 - (this.host.busy ? 2 : 0))
+    const paged = lines.length > available
+    const count = paged ? available - 1 : available
+    const pages = Math.max(1, Math.ceil(lines.length / count))
+    this.help_page = Math.min(this.help_page, pages - 1)
+    const shown = lines.slice(this.help_page * count, (this.help_page + 1) * count)
+    if (paged) shown.push([["dim", ` ${this.help_page + 1}/${pages} · ↑↓ more · esc close`]])
+    return shown
   }
 
   footer(): Line {

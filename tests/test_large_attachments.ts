@@ -1,13 +1,17 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { createJimp } from "@jimp/core"
 import jpeg from "@jimp/js-jpeg"
-import { openSync, closeSync, ftruncateSync, writeFileSync, writeSync } from "node:fs"
+import png from "@jimp/js-png"
+import { openSync, closeSync, ftruncateSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import * as attachments from "../src/freehand/attachments.ts"
 import * as inputs from "../src/freehand/inputs.ts"
 import { image_mime } from "../src/freehand/runtime/agent.ts"
+import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import { FakeResponses, say } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
+import { started } from "./repl_driver.ts"
 
 interface Bitmap {
   readonly width: number
@@ -15,7 +19,7 @@ interface Bitmap {
   getBuffer(mime: string, options?: object): Promise<Uint8Array>
 }
 
-const Jimp = createJimp({ formats: [jpeg] } as never) as unknown as {
+const Jimp = createJimp({ formats: [jpeg, png] } as never) as unknown as {
   new(bitmap: { readonly width: number; readonly height: number; readonly data: Buffer }): Bitmap
   fromBuffer(data: Buffer): Promise<Bitmap>
 }
@@ -75,3 +79,81 @@ it.live("test_multiple_named_images_respect_the_space_left_by_pastes", () =>
       expect(notes.length).toBe(1)
       expect(notes[0]).toContain("8 images")
     }).pipe(Effect.provide(cli_layer(tmp_path)))))
+
+const incompressible = (n: number, seed: number): Buffer => {
+  const out = Buffer.alloc(n)
+  let x = seed
+  for (let i = 0; i < n; i++) {
+    x ^= x << 13
+    x ^= x >>> 17
+    x ^= x << 5
+    out[i] = x & 255
+  }
+  return out
+}
+
+const screenshot = (tmp_path: string) =>
+  Effect.gen(function*() {
+    const rgba = incompressible(1800 * 900 * 4, 42)
+    for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255
+    const image = new Jimp({ width: 1800, height: 900, data: rgba })
+    const path = join(tmp_path, "shot.png")
+    writeFileSync(path, yield* Effect.promise(() => image.getBuffer("image/png", { deflateLevel: 0 })))
+    const size = statSync(path).size
+    expect(size).toBeGreaterThan(4_000_000)
+    expect(size).toBeLessThan(20_000_000)
+    return path
+  })
+
+const sent_image = (srv: FakeResponses) =>
+  Effect.gen(function*() {
+    const part = ((srv.requests[0]!.input as Array<Dict>).at(-1)!.content as Array<Dict>).at(-1)!
+    expect(part.type).toBe("input_image")
+    const url = String(part.image_url)
+    expect(url.startsWith("data:image/png;base64,")).toBe(true)
+    const data = Buffer.from(url.split(",")[1]!, "base64")
+    expect(data.length).toBeGreaterThan(0)
+    expect(data.length).toBeLessThanOrEqual(4_000_000)
+    const image = yield* Effect.promise(() => Jimp.fromBuffer(data))
+    expect(image.width).toBeGreaterThan(0)
+    expect(image.width).toBeLessThan(1800)
+    expect(Math.abs(image.width - 2 * image.height)).toBeLessThanOrEqual(1)
+  })
+
+const clipboard = (data: Uint8Array) =>
+  Effect.provideService(inputs.Native, {
+    platform: "darwin",
+    wslpath: () => Effect.succeed(null),
+    capture: (argv) =>
+      Effect.sync(() => {
+        const target = /POSIX file "([^"]+)"/.exec(argv.join(" "))
+        if (argv[0] === "osascript" && target && target[1]!.endsWith(".png")) writeFileSync(target[1]!, data)
+        return { code: 0, stdout: new Uint8Array() }
+      })
+  })
+
+describe("test_terminal_large_image", () => {
+  for (const kind of ["named", "clipboard", "drop"]) {
+    it.live(kind, () =>
+      in_tmp((tmp_path) => {
+        const srv = new FakeResponses([[say("A screenshot.")]])
+        return Effect.scoped(Effect.gen(function*() {
+          const path = yield* screenshot(tmp_path)
+          const original = readFileSync(path)
+          const drv = yield* started(tmp_path, srv.url)
+          let token = "shot.png"
+          if (kind === "clipboard") {
+            token = (yield* drv.app.paste_image().pipe(clipboard(new Uint8Array(original)))) ?? ""
+            expect(token).toBeTruthy()
+          } else if (kind === "drop") {
+            token = yield* drv.app.on_paste(path)
+            expect(token.trim()).toBe("[Image #1]")
+          }
+          yield* drv.turn("Review " + token)
+          expect(yield* drv.quit()).toBe(0)
+          yield* sent_image(srv)
+          expect(readFileSync(path).equals(original)).toBe(true)
+        })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+      }))
+  }
+})

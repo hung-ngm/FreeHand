@@ -148,61 +148,6 @@ export const csv_rows = (text: string, delimiter: string, most = 1000): Array<Ar
 export const require = (condition: unknown, message: string, status = 400): Effect.Effect<void, WorkbenchError> =>
   condition ? Effect.void : fail(message, status)
 
-const SHLEX_SPACE = " \t\r\n"
-
-const shlex_split = (text: string): Array<string> => {
-  const chars = Array.from(text)
-  const out: Array<string> = []
-  let token = ""
-  let started = false
-  let i = 0
-  while (i < chars.length) {
-    const c = chars[i]!
-    if (SHLEX_SPACE.includes(c)) {
-      if (started) out.push(token)
-      token = ""
-      started = false
-      i += 1
-    } else if (c === "\\") {
-      if (i + 1 >= chars.length) throw new Error("No escaped character")
-      token += chars[i + 1]
-      started = true
-      i += 2
-    } else if (c === "'") {
-      const close = chars.indexOf("'", i + 1)
-      if (close < 0) throw new Error("No closing quotation")
-      token += chars.slice(i + 1, close).join("")
-      started = true
-      i = close + 1
-    } else if (c === "\"") {
-      started = true
-      i += 1
-      while (true) {
-        if (i >= chars.length) throw new Error("No closing quotation")
-        const d = chars[i]!
-        if (d === "\"") {
-          i += 1
-          break
-        }
-        if (d === "\\") {
-          if (i + 1 >= chars.length) throw new Error("No escaped character")
-          const next = chars[i + 1]!
-          token += next === "\"" || next === "\\" ? next : d + next
-          i += 2
-          continue
-        }
-        token += d
-        i += 1
-      }
-    } else {
-      token += c
-      started = true
-      i += 1
-    }
-  }
-  if (started) out.push(token)
-  return out
-}
 
 export const parse_mcp = (
   command: string,
@@ -212,8 +157,8 @@ export const parse_mcp = (
     let argv: Array<string>
     let entries: Array<string>
     try {
-      argv = shlex_split(command)
-      entries = shlex_split(pairs)
+      argv = session.shlex_split(command)
+      entries = session.shlex_split(pairs)
     } catch (error) {
       return yield* fail(`Check the quotes: ${error instanceof Error ? error.message : String(error)}`)
     }
