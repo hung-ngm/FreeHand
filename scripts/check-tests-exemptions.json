@@ -64,6 +64,7 @@
   "tests/test_service_tier.py::test_invalid_tiers_fail_before_saving": "tier validation in the settings and connection endpoints belongs to ticket 28",
   "tests/test_service_tier.py::test_tier_model_overrides_restore_connection_default": "per-model tiers of a saved connection go through the controller and connection settings of ticket 28",
   "tests/test_service_tier.py::test_tier_profiles_and_advanced_clear_do_not_change_existing_session": "connection profiles and the advanced settings endpoint belong to ticket 28",
+  "tests/test_setup.py::test_a_message_without_credentials_is_kept_in_the_input_and_nothing_is_sent": "drives the terminal's sign-in question, which belongs to ticket 32",
   "tests/test_snapshots.py::test_undo_command_in_the_repl_restores_files_and_tells_the_model": "drives the terminal interface of ticket 32",
   "tests/test_snapshots.py::test_undo_in_the_repl_asks_before_overwriting_an_edit_and_the_next_undo_puts_it_back": "drives the terminal interface of ticket 32",
   "tests/test_stop_under_lock.py::test_output_is_not_shared_into_a_turn_another_window_is_running": "drives the terminal interface of ticket 32 beside the browser's shell command; the browser half is ported with ticket 25",
