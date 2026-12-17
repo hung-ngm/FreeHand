@@ -547,6 +547,7 @@ it.effect("test_with_summaries_off_a_fallback_waits_for_the_window_edge", () =>
         const event = journal(a.h).filter((e) => e.kind === "compaction").at(-1)
         expect(event?.reason).toBe("fallback")
         expect(event?.fallback).toBe(true)
+        expect(ui.compaction_note(event!).startsWith("Context nearly full, compacted as a fallback: ")).toBe(true)
       })
     )
   ))

@@ -1,12 +1,22 @@
+import { closeSync, openSync, readSync, statSync } from "node:fs"
+import * as Cause from "effect/Cause"
 import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
+import * as FiberSet from "effect/FiberSet"
 import * as FileSystem from "effect/FileSystem"
 import type * as HttpClient from "effect/http/HttpClient"
 import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
+import * as brand from "./brand.ts"
 import * as connections from "./connections.ts"
 import * as hooks from "./hooks.ts"
-import { Agent, type AgentServices, plan_signs, type SessionBusy, VERSION } from "./runtime/agent.ts"
+import * as mcp from "./mcp.ts"
+import * as meter from "./meter.ts"
+import { Agent, type AgentServices, plan_signs, SessionBusy, VERSION } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
 import { USAGE_URL } from "./runtime/auth.ts"
 import * as copilot from "./runtime/copilot.ts"
@@ -16,6 +26,7 @@ import {
   dict_of,
   dumps,
   field,
+  float_,
   getenv,
   format_fixed,
   group_thousands,
@@ -24,8 +35,12 @@ import {
   path_join,
   py_float,
   py_int,
+  py_head,
   py_or,
+  py_repr,
   py_str,
+  py_strip,
+  round_,
   rstrip,
   sha256_hex,
   truthy,
@@ -34,6 +49,9 @@ import {
   utf8_encode
 } from "./runtime/pycompat.ts"
 import * as session from "./session.ts"
+import { Snapshots } from "./snapshots.ts"
+import * as style from "./style.ts"
+import * as tui from "./tui.ts"
 import * as usercommands from "./usercommands.ts"
 
 export type Writer = (text: string) => void
@@ -91,18 +109,7 @@ const ESCAPES = new RegExp(
 
 export const clean = (text: unknown): string => py_str(text).replace(ESCAPES, "")
 
-export const fit = (text: string, width: number): string => {
-  if (Bun.stringWidth(text) <= width) return text
-  let out = ""
-  let used = 0
-  for (const ch of text) {
-    const w = Bun.stringWidth(ch)
-    if (used + w > width - 1) break
-    out += ch
-    used += w
-  }
-  return out + "…"
-}
+export const fit = tui.fit
 
 export const compaction_note = (data: Dict): string => {
   if (truthy(field(data, "error"))) return "Context compaction skipped: " + py_str(data.error)
@@ -471,33 +478,219 @@ export class JsonEvents {
   settle(_finished = true): void {}
 }
 
+type Block = tui.Block
+const Block = tui.Block
+type Console = tui.Console
+export const TextConsole = tui.TextConsole
+type LogMarks = tui.LogMarks
+
+const wrapped = (style: string, value: string): Block => new Block(tui.text(style, value))
+const line_block = (line: tui.Line): Block => new Block((width) => tui.wrap(line, width))
+
+export const DOT = "●"
+export const CLOSE = " ╰─ "
+export const FAILED_LINES = 8
+export const FAILED_SHOWN = 3
+export const TAIL_LINES = 4
+export const WAIT_NOTE_S = 5.0
+
+export const KINDS: Record<string, readonly [string, string, string, string]> = {
+  search: ["Searching for", "Searched for", "pattern", "patterns"],
+  read: ["Reading", "Read", "file", "files"],
+  list: ["Listing", "Listed", "directory", "directories"],
+  run: ["Running", "Ran", "shell command", "shell commands"]
+}
+const SEARCH = new Set(["grep", "rg", "ag", "ack", "find", "fd", "git grep"])
+const READ = new Set(["cat", "head", "tail", "less", "more", "nl", "wc", "bat"])
+const LIST = new Set(["ls", "tree", "du", "exa", "eza"])
+const WRITES = /(?<![0-9&])>>?\s*(?!\/dev\/null\b|&)\S|\btee\b|\bsed\s+(?:-\w+\s+)*-i|\s-(?:delete|exec)\b/
+
+export const command_kind = (command: string): string => {
+  if (WRITES.test(command)) return "run"
+  for (const seg of py_strip(command).split(/\s*(?:&&|\|\||;|\||\n)\s*/)) {
+    const words = seg.split(/\s+/).filter(Boolean)
+    if (!words.length || ["cd", "export", "set", "source", ".", "pushd", "popd"].includes(words[0]!)) continue
+    const first = words[0] === "git" && words[1] === "grep" ? "git grep" : words[0]!
+    return SEARCH.has(first) ? "search" : READ.has(first) ? "read" : LIST.has(first) ? "list" : "run"
+  }
+  return "run"
+}
+
+export const summary_text = (commands: ReadonlyArray<string>, active: boolean): Array<tui.Span> => {
+  const counts = new Map<string, number>()
+  for (const c of commands) counts.set(command_kind(c), (counts.get(command_kind(c)) ?? 0) + 1)
+  const out: Array<tui.Span> = []
+  Object.keys(KINDS).filter((k) => counts.has(k)).forEach((kind, i) => {
+    const [doing, did, one, many] = KINDS[kind]!
+    const verb = active ? doing : did
+    const n = counts.get(kind)!
+    out.push(["", (i === 0 ? verb : ", " + verb[0]!.toLowerCase() + verb.slice(1)) + " "])
+    out.push(["bold", String(n)])
+    out.push(["", " " + (n === 1 ? one : many)])
+  })
+  if (active) out.push(["", "…"])
+  return out
+}
+
+export const plain_line = (line: string): string => clean(line.replace(/\t/g, "    "))
+
+export const paste_lines = (data: string): number => (data.replace(/\n+$/, "").match(/\n/g)?.length ?? 0) + 1
+
+export const tail_lines = (body: string, limit: number, hint = ""): Array<string> => {
+  const lines = session.splitlines(body.replace(/\n+$/, ""))
+  if (lines.length <= limit) return lines
+  return [`… +${lines.length - limit + 1} earlier lines${hint}`, ...lines.slice(-(limit - 1))]
+}
+
+interface Call {
+  readonly command: string
+  readonly args: Dict
+  result: string | null
+}
+
+export class Commands {
+  readonly calls: Array<Call> = []
+  done = false
+  block: Block | null = null
+  printed = false
+}
+
+const restyle = (line: tui.Line, style: string): tui.Line =>
+  line.map(([s, t]) => [[style, s].filter(Boolean).join(" "), t] as const)
+
+
+const wall_s = (): number => Date.now() / 1000
+
 export class Renderer {
+  static readonly THINKING = ["titles", "full", "off"]
   static readonly TITLE = /^\s*\*\*(.+?)\*\*\s*/s
-  readonly out: Writer
-  readonly width: number
+  readonly c: Console
+  readonly live: boolean
+  workdir: string
   open: string | null = null
   partial = ""
   md: Array<string> = []
   fence = false
   in_reply = false
+  thinking: string
   summary = ""
   summary_shown = 0
   printed = false
+  in_turn = false
+  last_kind: string | null = null
+  phase: string | null = null
+  phase_t0 = 0
+  tool: readonly [string, Dict] | null = null
   title: string | null = null
+  last_output: readonly [Block, string] | null = null
+  group: Commands | null = null
+  live_blocks = false
+  expanded = false
+  stream_chars = 0
+  retrying: string | null = null
+  retry_until = 0
+  heard = false
+  server = "the server"
+  tool_file: string | null = null
+  _tail: readonly [string | null, Array<string>] = [null, []]
+  logc: LogMarks | null = null
+  call_state: readonly [number, boolean, string | null, boolean, number] | null = null
+  theme = "dark"
+  p: style.Palette = style.PALETTES.dark!
 
-  constructor(out: Writer, width = 80) {
-    this.out = out
-    this.width = width
+  constructor(
+    console: Console,
+    options: {
+      readonly thinking?: string
+      readonly live?: boolean
+      readonly workdir?: string
+      readonly theme?: string
+    } = {}
+  ) {
+    this.c = console
+    this.live = options.live ?? false
+    this.workdir = options.workdir ?? process.cwd()
+    this.thinking = Renderer.THINKING.includes(options.thinking ?? "") ? options.thinking! : "titles"
+    this.set_theme(options.theme ?? "dark")
   }
 
-  print(text: string): void {
-    this.out(text + "\n")
+  doing(): string {
+    if (this.tool && this.tool[0] === "bash") return "Running"
+    if (this.retrying) {
+      const left = Math.ceil(this.retry_until - wall_s())
+      return left > 0 ? `Retrying in ${left}s · ${this.retrying}` : `Retrying now · ${this.retrying}`
+    }
+    if (this.phase === "thinking" && !this.heard && wall_s() - this.phase_t0 > WAIT_NOTE_S) {
+      return `Waiting for ${this.server} to answer`
+    }
+    return this.title ?? (this.phase === "writing" ? "Writing" : "Thinking")
   }
 
-  gap(kind: string): void {
+  live_tail(limit: number): Array<string> {
+    const path = this.tool_file
+    if (!path || limit <= 0) return []
+    let size: number
+    try {
+      size = statSync(path).size
+    } catch {
+      return []
+    }
+    const key = `${path}\u0000${size}\u0000${Math.trunc(wall_s() * 5)}`
+    if (this._tail[0] !== key) {
+      const start = Math.max(size - 16384, 0)
+      const buffer = Buffer.alloc(size - start)
+      const fd = openSync(path, "r")
+      try {
+        readSync(fd, buffer, 0, buffer.length, start)
+      } finally {
+        closeSync(fd)
+      }
+      let text = utf8_decode(buffer)
+      if (size <= 16384 && this.tool) {
+        const prefix = `$ ${py_str(field(this.tool[1], "command", ""))}\n`
+        if (text.startsWith(prefix)) text = text.slice(prefix.length)
+      }
+      const lines = text.replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n").map((l) => l.split("\r").at(-1)!)
+      this._tail = [key, py_strip(text) ? lines.filter((l) => py_strip(l)) : []]
+    }
+    return this._tail[1].slice(-limit)
+  }
+
+  set_theme(name: string): void {
+    this.theme = Object.hasOwn(style.PALETTES, name) ? name : "dark"
+    this.p = style.PALETTES[this.theme]!
+  }
+
+  gap(kind: string, aside = false): void {
+    if (!(aside && this.group && this.group.calls.some((c) => c.result === null))) this.end_group()
     if (kind !== "reply") this.in_reply = false
-    if (this.printed) this.print("")
+    if (this.printed) this.c.print(this.in_turn ? wrapped("rule", PIPE) : wrapped("", ""))
     this.printed = true
+    this.last_kind = kind
+  }
+
+  close_turn(text: tui.Line): void {
+    this.close_line()
+    this.gap("done")
+    this.c.print(new Block((w) => tui.gutter(w, [["rule", CLOSE]], (x) => tui.wrap(text, x))))
+    this.in_turn = false
+  }
+
+  lead(): tui.Line {
+    return this.in_turn ? [["rule", PIPE + "  "]] : [["", "  "]]
+  }
+
+  threaded(text: tui.Line, lead?: tui.Line): Block {
+    const mark = lead ?? this.lead()
+    return new Block((w) => tui.gutter(w, mark, (x) => tui.wrap(text, x), mark))
+  }
+
+  fit(text: string, margin = 7): string {
+    return tui.fit(text, Math.max(this.c.width - margin, 20))
+  }
+
+  elbow(lines: ReadonlyArray<string>, style_ = "dim", indent = INDENT): tui.Lines {
+    return lines.map((line) => [["rule", indent], [style_, this.fit(clean(line), INDENT.length + 1)]])
   }
 
   close_line(): void {
@@ -517,16 +710,20 @@ export class Renderer {
     this.reply(text)
   }
 
-  reply(text: string): void {
-    let mark = PIPE + "  "
+  reply(text: string, mark_style = ""): void {
+    const rest: tui.Line = [["rule", PIPE + "  "]]
+    let mark: tui.Line
     if (this.in_reply) {
-      this.print(PIPE)
+      this.c.print(wrapped("rule", PIPE))
+      mark = rest
     } else {
       this.gap("reply")
       this.in_reply = true
-      mark = BRANCH
+      mark = mark_style ? [["rule", BRANCH], [mark_style, "✓ "]] : [["rule", BRANCH]]
     }
-    session.splitlines(text).forEach((line, i) => this.print((i ? PIPE + "  " : mark) + line))
+    const body = tui.markdown(clean(text))
+    this.c.print(new Block((w) => tui.gutter(w, mark, body, rest)))
+    this.last_kind = "reply"
   }
 
   write(text: string, kind: string): void {
@@ -534,6 +731,7 @@ export class Renderer {
       this.close_line()
       this.open = kind
     }
+    if (kind === "text") this.phase = "writing"
     this.partial += text
     while (this.partial.includes("\n")) {
       const cut = this.partial.indexOf("\n")
@@ -546,10 +744,10 @@ export class Renderer {
   emit(line: string, kind: string): void {
     if (kind === "reasoning") {
       this.flush_md()
-      if (line.trim()) this.print(PIPE + " " + clean(line))
+      if (py_strip(line)) this.c.print(this.threaded([["dim italic", clean(line)]], [["rule", PIPE + " "]]))
       return
     }
-    const stripped = line.trim()
+    const stripped = py_strip(line)
     if (stripped.startsWith("```") || stripped.startsWith("~~~")) {
       this.md.push(line)
       this.fence = !this.fence
@@ -563,14 +761,8 @@ export class Renderer {
     }
   }
 
-  notice(text: string): void {
-    this.close_line()
-    this.gap("notice")
-    this.print("  " + clean(text))
-  }
-
   retry(data: Dict, fallback = false): void {
-    const streamed = this.partial || this.md.length || this.open
+    let streamed = Boolean(this.partial || this.md.length || this.open)
     this.partial = ""
     this.open = null
     this.md = []
@@ -578,43 +770,78 @@ export class Renderer {
     this.summary = ""
     this.summary_shown = 0
     this.title = null
+    if (this.call_state !== null) {
+      const [mark, printed, last_kind, in_reply, stream_chars] = this.call_state
+      this.printed = printed
+      this.last_kind = last_kind
+      this.in_reply = in_reply
+      this.stream_chars = stream_chars
+      if (this.logc !== null) {
+        this.logc.drop_from(mark)
+        streamed = false
+      }
+    }
     const reason = py_str(py_or(field(data, "reason"), ""))
     const status = truthy(field(data, "status")) ? `HTTP ${py_str(data.status)}`
       : reason.includes("cut") ? "connection cut"
       : reason.includes("refused") ? "connection refused"
       : reason.includes("answer") || reason.includes("reach") ? "no answer" : reason || "failed"
-    const detail = py_str(py_or(field(data, "detail"), ""))
+    let detail = py_str(py_or(field(data, "detail"), ""))
+    if (reason.includes("refused") && !truthy(field(data, "status"))) {
+      detail = `is the server running at ${this.server}?`
+    }
+    this.retrying = detail ? `${status}: ${detail}` : status
     const attempt = field(data, "attempt", 1)
     const maximum = field(data, "max_retries")
+    if (truthy(field(data, "waiting_for_network"))) this.retrying = "Waiting for network · " + this.retrying
+    if (!fallback) {
+      this.retrying += maximum !== null
+        ? ` · ${py_str(field(data, "layer", "stream"))} retry ${py_str(attempt)}/${py_str(maximum)}`
+        : ` · attempt ${py_int(attempt) + 1}`
+    }
+    const retry_at = field(data, "retry_at")
+    this.retry_until = truthy(retry_at) ? py_float(retry_at) : wall_s() + py_float(py_or(field(data, "wait_s"), 0))
     if (fallback) {
-      this.notice(detail ? `${status}: ${detail}` : status)
-    } else {
+      this.notice(this.retrying, "warn")
+    } else if (!this.live) {
       const said = truthy(field(data, "detail")) ? `: ${py_str(data.detail)}` : ""
       const count = maximum !== null ? `retry ${py_str(attempt)}/${py_str(maximum)}` : `attempt ${py_int(attempt) + 1}`
       this.notice(`⚠ ${py_str(field(data, "reason"))}${said}; retrying in ` +
-        `${format_fixed(py_float(field(data, "wait_s", 0)), 1)}s (${count})`)
+        `${format_fixed(py_float(field(data, "wait_s", 0)), 1)}s (${count})`, "warn")
     }
-    if (streamed) this.notice("The reply was cut off; it starts again below.")
+    if (streamed) this.notice("The reply was cut off; it starts again below.", "dim")
   }
 
   observe(kind: string, data: Dict): void {
     if (kind === "model_call") {
       this.settle()
       this.in_reply = false
+      this.retrying = null
+      this.heard = false
+      this.phase = "thinking"
+      this.phase_t0 = wall_s()
+      this.call_state = [this.logc !== null ? this.logc.mark() : 0, this.printed, this.last_kind, this.in_reply,
+        this.stream_chars]
     } else if (kind === "retry") {
       this.retry(data)
     } else if (kind === "transport_fallback") {
       this.retry({ reason: data.message, detail: field(data, "detail", ""), wait_s: 0 }, true)
     } else if (kind === "stream") {
+      this.retrying = null
+      this.heard = true
       const event = py_str(data.event)
       const d = data.data as Dict
       if (event === "response.output_text.delta") {
         this.settle()
-        this.write(py_str(field(d, "delta", "")), "text")
+        const delta = py_str(field(d, "delta", ""))
+        this.stream_chars += delta.length
+        this.write(delta, "text")
       } else if (event === "response.reasoning_summary_part.added") {
         this.settle()
       } else if (event === "response.reasoning_summary_text.delta") {
-        this.summary += py_str(field(d, "delta", ""))
+        const delta = py_str(field(d, "delta", ""))
+        this.stream_chars += delta.length
+        this.summary += delta
         this.find_title(false)
       } else if (event === "response.reasoning_summary_part.done") {
         this.find_title(true)
@@ -624,20 +851,19 @@ export class Renderer {
       }
     } else if (kind === "tool_start") {
       this.settle()
+      const output = field(data, "output")
+      this.tool_file = output === null ? null : py_str(output)
+      this._tail = [null, []]
       this.tool_start(py_str(data.name), data.args as Dict)
     } else if (kind === "tool_end") {
-      this.tool_end(py_str(data.name), py_str(data.result))
+      this.tool_end(py_str(data.name), data.args as Dict, py_str(data.result))
     } else if (kind === "compaction" || kind === "compaction_failed") {
-      this.notice(compaction_note(data))
+      this.notice(compaction_note(data), truthy(field(data, "error")) ? "warn" : "dim")
     } else if (kind === "transcript_edit") {
-      this.close_line()
-      this.gap("edit")
-      const who = data.when === "between turns" ? "You edited the context" : "The model edited its own context"
-      this.print(` ◆ ${who} · ${edit_note(data)}`)
+      if (truthy(field(data, "viewed"))) this.images_viewed(data)
+      else this.context_edit(data)
     } else if (kind === "delivered") {
-      this.close_line()
-      this.gap("user")
-      this.print(" › " + clean(py_str(field(data, "text", ""))))
+      this.user(py_str(field(data, "text", "")))
     }
   }
 
@@ -645,10 +871,10 @@ export class Renderer {
     if (this.title !== null) return
     const match = Renderer.TITLE.exec(this.summary)
     if (match) {
-      this.title = match[1]!.trim()
+      this.title = py_strip(match[1]!)
       this.summary_shown = match[0].length
-    } else if (final && this.summary.trim()) {
-      const first = session.splitlines(this.summary.trim())[0]!
+    } else if (final && py_strip(this.summary)) {
+      const first = session.splitlines(py_strip(this.summary))[0]!
       this.title = first.slice(0, 100)
       this.summary_shown = this.summary.indexOf(first) + first.length
     }
@@ -657,60 +883,255 @@ export class Renderer {
   settle(finished = true): void {
     this.find_title(true)
     const title = this.title
+    const body = py_strip(this.summary.slice(this.summary_shown))
     this.title = null
     this.summary = ""
     this.summary_shown = 0
-    if (title === null) return
+    if (title === null || this.thinking === "off" || (this.live && this.thinking !== "full")) return
     this.close_line()
     this.gap("reasoning")
-    this.print(" ◇ " + clean(finished ? past_tense(title) : title))
+    this.c.print(wrapped("", " ◇ " + clean(finished ? past_tense(title) : title)))
+    if (this.thinking === "full") {
+      for (const line of session.splitlines(body)) {
+        if (py_strip(line)) this.c.print(this.threaded([["dim italic", clean(line)]], [["rule", PIPE + " "]]))
+      }
+    }
   }
 
-  header(name: string, args: Dict): string {
-    const edge = Math.min(this.width, 110) - 1
-    let room = edge - BRANCH.length
+  user(text: string, attachments: ReadonlyArray<string> = []): void {
+    this.close_line()
+    this.gap("user")
+    let lines = session.splitlines(text)
+    if (!lines.length) lines = [""]
+    if (lines.length > 12) lines = [...lines.slice(0, 6), `… ${lines.length - 9} more lines`, ...lines.slice(-3)]
+    const body: Array<tui.Span> = [["bold", lines.map((line) => clean(line)).join("\n")]]
+    for (const label of attachments) body.push(["dim", "\n⎿  " + label])
+    const band = (width: number): tui.Lines =>
+      tui.gutter(width, [["accent.bold", " › "]], (x) => tui.wrap(body, x)).map((line) => {
+        const padded = [...line, ["", " ".repeat(Math.max(width - tui.line_len(line), 0))] as const]
+        return tui.wrap(restyle(padded, "band"), width)[0] ?? []
+      })
+    this.c.print(new Block(band, "user"))
+    this.in_turn = true
+  }
+
+  command(text: string): void {
+    this.close_line()
+    this.gap("command", true)
+    this.c.print(new Block((w) => tui.gutter(w, [["accent.bold", " › "]], tui.text("", clean(text)))))
+  }
+
+  info(body: tui.Renderable, kind = "info"): void {
+    this.close_line()
+    const lead = this.lead()
+    this.c.print(new Block((w) => tui.gutter(w, lead, body, lead)))
+    this.printed = true
+    this.last_kind = kind
+  }
+
+  notice(text: string, style_ = "dim"): void {
+    this.close_line()
+    this.gap("notice", true)
+    this.c.print(this.threaded([[style_, clean(text)]]))
+  }
+
+  interrupted(): void {
+    const last = this.group?.calls.at(-1)
+    if (last && last.result === null) last.result = STOPPED
+    this.settle(false)
+    this.close_turn([["err", "Interrupted"], ["dim", " · tell the model what to do instead"]])
+  }
+
+  header_parts(name: string, args: Dict, room_: number): Array<tui.Span> {
+    let room = room_
     if (name === "bash") {
-      const lines = session.splitlines(clean(py_or(field(args, "command"), "")).trim())
+      const lines = session.splitlines(py_strip(clean(py_or(field(args, "command"), ""))))
       if (!lines.length) lines.push("")
-      const notes: Array<string> = []
-      if (lines.length > 1) notes.push(` +${lines.length - 1} line${lines.length > 2 ? "s" : ""}`)
+      const notes: Array<tui.Span> = []
+      if (lines.length > 1) notes.push(["dim", ` +${lines.length - 1} line${lines.length > 2 ? "s" : ""}`])
       const timeout = truthy(field(args, "timeout_s")) ? seconds(args.timeout_s) : null
-      if (timeout !== null) notes.push(` · timeout ${duration(timeout)}`)
-      room -= 2 + notes.reduce((n, note) => n + note.length, 0)
-      return BRANCH + "$ " + fit(lines[0]!, Math.max(room, 12)) + notes.join("")
+      if (timeout !== null) notes.push(["dim", ` · timeout ${tui.duration(timeout)}`])
+      room -= 2 + notes.reduce((n, [, t]) => n + t.length, 0)
+      return [["shell", "$ "], ["", tui.fit(lines[0]!, Math.max(room, 12))], ...notes]
     }
-    const shown = fit(clean(dumps(args, { ensure_ascii: false })), Math.max(room - name.length - 2, 12))
-    return `${BRANCH}${name}(${shown})`
+    const shown = tui.fit(clean(dumps(args, { ensure_ascii: false })), Math.max(room - name.length - 2, 12))
+    return [["bold", name], ["", `(${shown})`]]
+  }
+
+  header(name: string, args: Dict, meta: tui.Line | null = null, parts: tui.Line | null = null,
+    lead = BRANCH): tui.Line {
+    const edge = Math.min(this.c.width, 110) - 1
+    const out: Array<tui.Span> = [["rule", lead]]
+    const room = edge - lead.length - (meta ? tui.line_len(meta) + 2 : 0)
+    out.push(...(parts ?? this.header_parts(name, args, room)))
+    if (meta) {
+      out.push(["", " ".repeat(Math.max(2, edge - tui.line_len(out) - tui.line_len(meta)))])
+      out.push(...meta)
+    }
+    return out
   }
 
   tool_start(name: string, args: Dict): void {
     this.close_line()
+    this.tool = [name, args]
+    this.phase = "tool"
+    this.phase_t0 = wall_s()
+    if (this.live && name === "bash") {
+      let g = this.group
+      if (g === null) {
+        this.gap("tool")
+        const fresh = new Commands()
+        g = this.group = fresh
+        fresh.block = new Block(() => this.group_text(fresh))
+        if (this.live_blocks) {
+          this.c.print(fresh.block)
+          fresh.printed = true
+        }
+      }
+      g.calls.push({ command: py_str(field(args, "command", "")), args, result: null })
+      g.block!.changed()
+      return
+    }
+    if (this.live) return
     this.gap("tool")
-    this.print(this.header(name, args))
+    this.c.print(new Block(() => [this.header(name, args)]))
   }
 
-  tool_end(name: string, result: string): void {
-    if (name === "bash") {
+  tool_end(name: string, args: Dict, result: string): void {
+    this.tool = null
+    this.phase = "thinking"
+    this.phase_t0 = wall_s()
+    this.tool_file = null
+    this.heard = true
+    if (name === "bash" && this.live && this.group) {
+      const g = this.group
+      const running = g.calls.find((c) => c.result === null)
+      if (running) running.result = result
+      const [, ok, status] = bash_parts(result)
+      this.last_output = [new Block(() => [this.header(name, args, [[ok ? "dim" : "err", status]])]), result]
+      g.block!.changed()
+    } else if (name === "bash") {
       const [body, ok, status] = bash_parts(result)
-      this.output_lines(body, ok ? "" : status)
+      const head = new Block(() => [this.header(name, args, [[ok ? "dim" : "err", status]])])
+      if (this.live) {
+        this.gap("tool")
+        this.c.print(head)
+      }
+      this.output_lines(body, this.live || ok ? "" : status)
+      this.last_output = [head, result]
     } else {
-      this.elbow(session.splitlines(result).slice(0, 3))
+      this.result(name, args, false, session.splitlines(result).slice(0, 3))
     }
   }
 
-  elbow(lines: ReadonlyArray<string>): void {
-    for (const line of lines) this.print(INDENT + fit(clean(line), Math.max(this.width - INDENT.length - 1, 20)))
+  end_group(): void {
+    const g = this.group
+    this.group = null
+    if (g === null || g.block === null) return
+    g.done = true
+    if (g.printed) g.block.changed()
+    else this.c.print(g.block)
   }
 
-  output_lines(body: string, status = "", keep = 6): void {
+  group_text(g: Commands): tui.Lines {
+    if (this.expanded) return this.group_detail(g)
+    const running = g.calls.length > 0 && g.calls.at(-1)!.result === null
+    let line: tui.Line = summary_text(g.calls.map((c) => c.command), running)
+    const failed = g.calls.filter((c) => c.result !== null && c.result !== STOPPED && !bash_parts(c.result)[1])
+    if (!running) line = restyle(line, "dim")
+    if (failed.length) line = [...line, ["err", ` · ${failed.length} failed`]]
+    if (g.calls.some((c) => c.result === STOPPED)) line = [...line, ["dim", " · stopped"]]
+    const out = tui.gutter(this.c.width, [["rule", BRANCH]], (x) => tui.wrap(line, x), [["rule", PIPE + "  "]])
+    for (const c of failed.slice(0, FAILED_SHOWN)) out.push(...this.failure(c))
+    if (failed.length > FAILED_SHOWN) {
+      const more = `… and ${failed.length - FAILED_SHOWN} more failed` +
+        (this.live ? " (ctrl+o for every command)" : "")
+      const lead: tui.Line = [["rule", PIPE + "    "]]
+      out.push(...tui.gutter(this.c.width, lead, tui.text("dim", more), lead))
+    }
+    return out
+  }
+
+  failure(c: Call): tui.Lines {
+    const [body, , status] = bash_parts(c.result!)
+    const out: tui.Lines = [this.header("bash", c.args, [["err", status]], null, PIPE + "    ")]
+    const hint = !this.live ? "" : this.c.width >= 56 ? " (ctrl+o for all of it)" : " (ctrl+o)"
+    for (const line of tail_lines(body, FAILED_LINES, hint)) {
+      out.push([["rule", PIPE + "      "], ["dim", this.fit(clean(line), 9)]])
+    }
+    return out
+  }
+
+  group_detail(g: Commands): tui.Lines {
+    const out: tui.Lines = []
+    g.calls.forEach((c, i) => {
+      if (i) out.push([["rule", PIPE]])
+      let body: string
+      if (c.result === null) {
+        out.push(this.header("bash", c.args, [["accent", "running"]]))
+        body = ""
+      } else {
+        const [b, ok, status] = bash_parts(c.result)
+        body = b
+        out.push(this.header("bash", c.args, [[ok ? "dim" : "err", status]]))
+      }
+      for (const line of session.splitlines(py_strip(py_str(field(c.args, "command", "")))).slice(1)) {
+        out.push([["rule", PIPE + "  "], ["", this.fit(clean("  " + line.replace(/\t/g, "    ")), 5)]])
+      }
+      if (c.result === null && !py_strip(body)) return
+      let lines = session.splitlines(body.replace(/\n+$/, ""))
+      if (!lines.length) lines = ["(no output)"]
+      if (lines.length > 500) lines = [...lines.slice(0, 500), `… +${lines.length - 500} lines`]
+      for (const line of lines) out.push([["rule", INDENT], ["dim", this.fit(clean(line), INDENT.length + 1)]])
+    })
+    return out
+  }
+
+  result(name: string, args: Dict, ok: boolean, lines: ReadonlyArray<string>): void {
+    if (this.live) {
+      this.gap("tool")
+      this.c.print(new Block(() => [this.header(name, args, ok ? null : [["err", "failed"]])]))
+    }
+    this.c.print(new Block(() => this.elbow(lines, ok ? "dim" : "err")))
+  }
+
+  output_lines(body: string, status = "", indent = INDENT, keep = 6): void {
     let lines = session.splitlines(body.replace(/\n+$/, ""))
     if (lines.length > keep) {
       const head = Math.floor(keep / 2)
       const tail = keep - head - 1
-      lines = [...lines.slice(0, head), `… +${lines.length - head - tail} lines`, ...lines.slice(-tail)]
+      const more = `… +${lines.length - head - tail} lines` + (this.live ? " (ctrl+o for all of it)" : "")
+      lines = [...lines.slice(0, head), more, ...lines.slice(-tail)]
     }
-    this.elbow(lines.length ? lines : ["(no output)"])
-    if (status) this.print(INDENT + clean(status))
+    this.c.print(new Block(() => {
+      const out = this.elbow(lines.length ? lines : ["(no output)"], "dim", indent)
+      if (status) out.push([["rule", indent], ["err", clean(status)]])
+      return out
+    }))
+  }
+
+  context_edit(data: Dict): void {
+    this.close_line()
+    this.gap("edit")
+    this.c.print(line_block([
+      ["", " ◆ "],
+      ["bold", data.when === "between turns" ? "You edited the context" : "The model edited its own context"],
+      ["dim", " · "],
+      ["", edit_note(data)]
+    ]))
+  }
+
+  images_viewed(data: Dict): void {
+    this.close_line()
+    this.gap("tool")
+    const t0 = py_int(py_or(field(data, "tokens_before"), 0))
+    const t1 = field(data, "tokens_after_est")
+    const meta: tui.Line | null = t0 && t1 !== null
+      ? [["dim", `≈${py_float(t1) >= t0 ? "+" : "-"}${kfmt(Math.abs(py_float(t1) - t0))} tokens`]]
+      : null
+    const viewed = data.viewed as ReadonlyArray<Dict>
+    const parts: tui.Line = [["accent", "◉ "], ["", "Viewed " + viewed_note(viewed)]]
+    this.c.print(line_block(this.header("view_image", {}, meta, parts)))
   }
 }
 
@@ -720,14 +1141,6 @@ const seconds = (value: unknown): number | null => {
   } catch {
     return null
   }
-}
-
-const duration = (seconds: number): string => {
-  const s = Math.trunc(seconds)
-  const two = (n: number) => String(n).padStart(2, "0")
-  if (s < 60) return `${s}s`
-  if (s < 3600) return `${Math.floor(s / 60)}m ${two(s % 60)}s`
-  return `${Math.floor(s / 3600)}h ${two(Math.floor((s % 3600) / 60))}m`
 }
 
 export type HeadlessServices = AgentServices | session.Services
@@ -757,7 +1170,9 @@ export const run_headless = (
     }
     const workdir = py_str(py_or(isDict(saved_cfg) ? field(saved_cfg, "workdir") : null, yield* session.Cwd))
     yield* hooks.attach(agent, session_dir, workdir)
-    const renderer = json_out !== null ? new JsonEvents(json_out) : new Renderer(options.console)
+    const renderer = json_out !== null
+      ? new JsonEvents(json_out)
+      : new Renderer(new TextConsole(options.console), { workdir })
     agent.observer = (kind, data) => renderer.observe(kind, data)
     const emit = (obj: Dict) => (renderer as JsonEvents).emit(obj)
     if (json_out !== null) {
@@ -839,3 +1254,658 @@ export const user_item_text = (item: unknown): string => {
     .map((b) => py_str("text" in b ? b.text : ""))
     .join(" ")
 }
+
+export const short_path = (p: string, home: string): string =>
+  home && (p === home || p.startsWith(home + "/")) ? "~" + p.slice(home.length) : p
+
+export const shimmer = (value: string, now: number, p: style.Palette, theme: string): Array<tui.Span> => {
+  const chars = Array.from(value)
+  const colours = meter.shimmer(chars.length, now, p, theme === "dark")
+  return chars.map((ch, i) => [`fg:${colours[i]!}`, ch] as const)
+}
+
+export const footer_parts = (agent: Agent): readonly [string, string] => {
+  const after: Array<string> = []
+  const cost = cost_text(agent, false)
+  if (cost && py_float(py_or(field(agent.meta, "cost_usd"), 0)) >= 0.01) after.push(cost)
+  return [`${py_str(field(agent.cfg, "model"))} · ${py_str(field(agent.cfg, "reasoning_effort"))}`, after.join(" · ")]
+}
+
+const matched_blocks = (a: string, b: string): number => {
+  const find = (alo: number, ahi: number, blo: number, bhi: number): number => {
+    let best_i = alo
+    let best_j = blo
+    let best = 0
+    let lengths = new Map<number, number>()
+    for (let i = alo; i < ahi; i++) {
+      const next = new Map<number, number>()
+      for (let j = blo; j < bhi; j++) {
+        if (a[i] !== b[j]) continue
+        const k = (lengths.get(j - 1) ?? 0) + 1
+        next.set(j, k)
+        if (k > best) {
+          best_i = i - k + 1
+          best_j = j - k + 1
+          best = k
+        }
+      }
+      lengths = next
+    }
+    if (!best) return 0
+    return best + find(alo, best_i, blo, best_j) + find(best_i + best, ahi, best_j + best, bhi)
+  }
+  return find(0, a.length, 0, b.length)
+}
+
+export const close_match = (word: string, possibilities: ReadonlyArray<string>, cutoff = 0.6): string | null => {
+  let found: readonly [number, string] | null = null
+  for (const x of possibilities) {
+    const score = 2 * matched_blocks(x, word) / (x.length + word.length || 1)
+    if (score >= cutoff && (found === null || score > found[0] || (score === found[0] && x > found[1]))) {
+      found = [score, x]
+    }
+  }
+  return found === null ? null : found[1]
+}
+
+export const ALIASES: Record<string, string> = { "/exit": "/quit", "/clear": "/new", "/branch": "/fork" }
+export const UNPORTED_NOTE = "is not ported to this version yet (ticket 32c)"
+
+const grid = (rows: ReadonlyArray<readonly [string, tui.Line]>): tui.Renderable => (width) => {
+  const label_w = Math.max(...rows.map(([label]) => tui.cell_len(label)))
+  const room = Math.max(width - label_w - 3, 1)
+  const out: tui.Lines = []
+  for (const [label, value] of rows) {
+    tui.wrap(value, room).forEach((line, i) => {
+      out.push([["dim", tui.pad(i ? "" : label, label_w)], ["", "   "], ...line])
+    })
+  }
+  return out
+}
+
+export interface Prompt {
+  readonly read: (prefill: string) => Effect.Effect<string | null>
+  readonly refresh: () => void
+  readonly flash: (text: string) => void
+}
+
+export interface InteractiveOptions {
+  readonly console: Console
+  readonly log?: LogMarks | null
+  readonly first?: string | null
+  readonly overrides?: Dict
+  readonly key_names?: ReadonlyArray<string>
+}
+
+export type InteractiveServices = AgentServices
+
+export class Interactive {
+  static readonly BUSY_OK = new Set(["/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy",
+    "/quit", "/vim", "/mouse"])
+  readonly cwd: string
+  readonly c: Console
+  readonly logc: LogMarks | null
+  readonly overrides: Dict
+  readonly key_names: ReadonlyArray<string>
+  readonly renderer: Renderer
+  readonly workers: FiberSet.FiberSet
+  home = ""
+  dir = ""
+  agent!: Agent
+  snaps!: Snapshots
+  prompt: Prompt | null = null
+  worker: Fiber.Fiber<void> | null = null
+  submitting: Fiber.Fiber<unknown, unknown> | null = null
+  busy = false
+  stopping = false
+  turns_started = 0
+  turn_t0 = 0
+  queued: Array<string> = []
+  sent_as = new Map<string, string>()
+  prefill = ""
+  resumed = false
+  fresh = true
+  snap_warned = false
+  titling = false
+  setup_due = false
+  first: string | null = null
+  context_estimate: readonly [number, unknown] | null = null
+  _said = ""
+  _said_at = -1
+
+  constructor(cwd: string, options: InteractiveOptions, renderer: Renderer, workers: FiberSet.FiberSet) {
+    this.cwd = cwd
+    this.c = options.console
+    this.logc = options.log ?? null
+    this.overrides = { ...options.overrides }
+    this.key_names = options.key_names ?? []
+    this.renderer = renderer
+    this.workers = workers
+  }
+
+  static make(
+    session_dir: string,
+    cwd: string,
+    options: InteractiveOptions
+  ): Effect.Effect<Interactive, never, InteractiveServices | Scope.Scope> {
+    return Effect.gen(function*() {
+      const settings = yield* session.load_settings
+      const renderer = new Renderer(options.console, {
+        thinking: py_str(py_or(field(settings, "show_thinking"), "titles")),
+        live: true,
+        workdir: cwd,
+        theme: yield* style.detect(field(settings, "theme"))
+      })
+      renderer.live_blocks = options.log !== undefined && options.log !== null
+      renderer.logc = options.log ?? null
+      const workers = yield* FiberSet.make()
+      const app = new Interactive(cwd, options, renderer, workers)
+      app.home = (yield* getenv("HOME")) ?? ""
+      yield* app.open(session_dir)
+      app.setup_due = (yield* session.credentials_problem(app.agent.cfg)) !== null
+      const first = options.first ?? null
+      app.first = app.setup_due ? null : first
+      if (first && app.setup_due) app.prefill = first
+      return app
+    })
+  }
+
+  open(session_dir: string): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      this.dir = session_dir
+      const agent = yield* Agent.make(session_dir)
+      this.agent = agent
+      agent.log_to_stderr = false
+      agent.login_hint = "/login"
+      agent.observer = (kind, data) => this.observe(kind, data)
+      agent.steerable = true
+      yield* hooks.attach(agent, session_dir, this.cwd)
+      this.resumed = Boolean(yield* agent.start())
+      this.fresh = !this.resumed || agent.items.length === 0
+      const workdir = py_str(py_or(field(agent.cfg, "workdir"), this.cwd))
+      this.renderer.workdir = workdir
+      this.renderer.server = urlparse_host(field(agent.cfg, "api_base"))
+      this.snaps = yield* Snapshots.make(session_dir, workdir)
+      this.snap_warned = false
+      this._said = ""
+      this._said_at = -1
+    })
+  }
+
+  observe(kind: string, data: Dict): void {
+    if (kind === "delivered" && this.queued.length) this.queued.shift()
+    if (kind === "model_call") {
+      this._said = ""
+      this._said_at = this.agent.items.length
+    } else if (kind === "stream" && data.event === "response.output_text.delta") {
+      this._said += py_str(field(isDict(data.data) ? data.data : {}, "delta", ""))
+    } else if (["retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"].includes(kind)) {
+      this._said = ""
+    }
+    if (kind === "transcript_edit") this.context_edited(data)
+    this.renderer.observe(kind, data)
+    this.refresh()
+  }
+
+  context_edited(data: Dict): void {
+    const before = this.context_level()
+    const window = field(this.agent.cfg, "context_window")
+    const t1 = field(data, "tokens_after_est")
+    if (before === null || !truthy(window) || t1 === null) return
+    const used = field(this.agent.meta, "last_context_tokens")
+    this.context_estimate = [Math.min(1, py_float(t1) / py_float(window)), used]
+  }
+
+  context_level(): number | null {
+    if (this.context_estimate && this.context_estimate[1] === field(this.agent.meta, "last_context_tokens")) {
+      return this.context_estimate[0]
+    }
+    return context_share(this.agent)
+  }
+
+  footer_parts(): readonly [string, number | null, string] {
+    const [head, tail] = footer_parts(this.agent)
+    return [head, this.context_level(), tail]
+  }
+
+  get palette(): style.Palette {
+    return this.renderer.p
+  }
+
+  activity(now: number = Date.now() / 1000): tui.Lines {
+    const r = this.renderer
+    const p = r.p
+    const width = this.c.width
+    const pulse = 0.5 + 0.5 * Math.sin(now * 2 * Math.PI / meter.BREATH)
+    const first: Array<tui.Span> = [[`fg:${meter.tint(p.dim!, p.accent!, 0.35 + 0.65 * pulse)}`, " " + DOT + " "]]
+    const parts = [tui.duration(now - this.turn_t0)]
+    const tokens = round_(r.stream_chars / 4, 0)
+    if (tokens) parts.push(`↓ ${kfmt(tokens).toLowerCase()} tokens`)
+    if (!this.stopping) parts.push("esc to interrupt")
+    let doing = this.stopping ? "Stopping" : r.doing()
+    while (parts.length > 1 && tui.cell_len(doing) + ("  " + parts.join(" · ")).length + 5 > width) parts.pop()
+    const tail = "  " + parts.join(" · ")
+    doing = tui.fit(doing, Math.max(width - tail.length - 6, 12))
+    first.push(...shimmer(doing.endsWith("…") ? doing : doing + "…", now, p, r.theme), ["dim", tail])
+    const out: tui.Lines = [first]
+    const tool = r.tool
+    if (tool && tool[0] === "bash") {
+      const clock = " · " + tui.duration(now - r.phase_t0)
+      const command = session.splitlines(py_strip(py_str(field(tool[1], "command", ""))))[0] ?? ""
+      out.push([["rule", PIPE + "  "], ["shell", "$ "], ["", tui.fit(command, Math.max(width - 8 - clock.length, 12))],
+        ["dim", clock]])
+      for (const line of r.expanded && this.logc !== null ? [] : r.live_tail(TAIL_LINES)) {
+        out.push([["rule", PIPE + "    "], ["dim", tui.fit(plain_line(line), Math.max(width - 8, 12))]])
+      }
+    }
+    this.queued.forEach((text, n) => {
+      const head = text ? text.split("\n")[0]! : ""
+      let note = " · at the next step"
+      if (n === this.queued.length - 1 && tui.cell_len(head) + note.length + 26 <= width) note += " · ↑ takes it back"
+      out.push([["rule", PIPE + "  "], ["accent", "↳ "],
+        ["dim", tui.fit(head, Math.max(width - 8 - note.length, 12)) + note]])
+    })
+    return out
+  }
+
+  interrupt(): void {
+    if (!this.busy) return
+    this.stopping = true
+    this.refresh()
+    this.agent.cancel()
+    this.submitting?.interruptUnsafe()
+  }
+
+  flash(text: string): void {
+    this.prompt?.flash(text)
+  }
+
+  refresh(): void {
+    this.prompt?.refresh()
+  }
+
+  plan(): Effect.Effect<string, never, InteractiveServices> {
+    return Effect.map(plan_text(this.agent), (text) => {
+      const head = text.split(" · Manage")[0]!
+      return head.startsWith("Using ") ? head.slice("Using ".length) : head
+    })
+  }
+
+  banner(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      if (this.logc === null) this.c.print(new Block(() => [[]]))
+      yield* this.print_banner(this.c)
+      this.renderer.printed = true
+      this.renderer.last_kind = "banner"
+    })
+  }
+
+  print_banner(c: Console): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const cfg = this.agent.cfg
+      const plan = yield* this.plan()
+      const provider = py_str(py_or(field(cfg, "provider"), "openai-responses"))
+      const where_full = short_path(this.cwd, this.home)
+      c.print(new Block((width) => {
+        const drawn = width >= brand.WIDTH + 24
+        const room = width - (drawn ? brand.WIDTH + 5 : 2) - 1
+        const parts = [py_str(field(cfg, "model")), py_str(field(cfg, "reasoning_effort"))]
+        const extra = [...(provider !== "openai-responses" ? [provider] : []), plan]
+        while (extra.length && tui.cell_len([...parts, ...extra].join(" · ")) > room) extra.pop()
+        let where = where_full
+        const w = tui.cell_len(where)
+        if (w > room) where = "…" + tui.cells(where, w - room + 1, w)
+        const lines: Array<tui.Line> = [[["dim", [...parts, ...extra].join(" · ")]], [["dim", where]]]
+        return brand.banner(this.renderer.p, VERSION, lines, drawn).map((line) => tui.crop(line, width))
+      }))
+    })
+  }
+
+  goodbye(): string {
+    const m = this.agent.meta
+    const used = truthy(field(m, "input_tokens"))
+      ? [`${kfmt(py_float(m.input_tokens))} in · ${kfmt(py_float(m.output_tokens))} out`]
+      : []
+    const cost = cost_text(this.agent, false)
+    const name = this.dir.slice(this.dir.lastIndexOf("/") + 1)
+    return ["Session saved", ...used, ...(cost ? [cost] : []), `freehand -c resumes it here (or --resume ${name})`]
+      .join(" · ")
+  }
+
+  run(prompt: Prompt): Effect.Effect<number, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      this.prompt = prompt
+      yield* this.banner()
+      while (true) {
+        if (this.setup_due) {
+          this.setup_due = false
+          this.say(`The first-start sign-in ${UNPORTED_NOTE}; run \`freehand login\` and start again.`, "warn")
+          continue
+        }
+        const prefill = this.prefill
+        this.prefill = ""
+        let text: string | null
+        if (this.first) {
+          text = this.first
+          this.first = null
+        } else {
+          text = yield* prompt.read(prefill)
+        }
+        if (text === null) break
+        if (!py_strip(text)) continue
+        if ((yield* this.handle(text)) === "quit") break
+      }
+      if (this.busy) {
+        this.interrupt()
+        const worker = this.worker
+        if (worker) yield* Fiber.await(worker).pipe(Effect.timeoutOption(30_000))
+      }
+      if (this.logc === null) this.renderer.notice("Session saved · freehand -c resumes it here")
+      return 0
+    })
+  }
+
+  trusted(): boolean {
+    return field(this.agent.cfg, "project_instructions", true) !== false
+  }
+
+  menu_commands(): Effect.Effect<Record<string, string>, never, InteractiveServices> {
+    return Effect.map(usercommands.available(this.cwd, this.trusted(), Object.keys(COMMANDS)), (found) => ({
+      ...COMMANDS,
+      ...Object.fromEntries(found.map((c) => [
+        "/" + c.name,
+        c.description + (c.kind === "skill" ? " (skill)" : "")
+      ]))
+    }))
+  }
+
+  say(text: string, style_ = ""): void {
+    this.renderer.info(tui.text(style_, text))
+  }
+
+  handle(given: string): Effect.Effect<"quit" | null, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      let stripped = py_strip(given)
+      const literal = /^\s/.test(given)
+      let cmd = stripped && !literal ? stripped.split(/\s+/)[0]! : ""
+      if (Object.hasOwn(ALIASES, cmd)) {
+        stripped = ALIASES[cmd]! + stripped.slice(cmd.length)
+        cmd = ALIASES[cmd]!
+      }
+      if (!literal && stripped.startsWith("!")) {
+        this.say(`Shell commands ${UNPORTED_NOTE.replace("32c", "32b")}.`, "warn")
+        return null
+      }
+      if (stripped.startsWith("/") && Object.hasOwn(COMMANDS, cmd)) {
+        this.renderer.command(stripped)
+        if (this.busy && !Interactive.BUSY_OK.has(cmd)) {
+          this.prefill = stripped
+          this.renderer.info(tui.text("dim", `${cmd} runs once the model is done; it is back in the input (esc stops ` +
+            "the model)"))
+          return null
+        }
+        return yield* this.command(stripped)
+      }
+      let model_text: string | null = null
+      if (/^\/[a-z0-9][a-z0-9_-]*$/.test(cmd)) {
+        model_text = yield* usercommands.expand(this.cwd, stripped, this.trusted(), Object.keys(COMMANDS))
+      }
+      if (model_text === null && /^\/[a-z0-9_-]+$/.test(cmd)) {
+        const near = close_match(cmd, Object.keys(yield* this.menu_commands()))
+        this.renderer.command(stripped)
+        const meant = near ? ` Did you mean ${near}?` : ""
+        this.say(`No command ${cmd}.${meant} /help lists them; a space first sends it to the model.`, "warn")
+        this.prefill = stripped
+        return null
+      }
+      const text = model_text ?? given
+      if (this.busy) {
+        this.queued.push(given)
+        this.sent_as.set(given, text)
+        yield* this.agent.queue_message(text)
+        this.refresh()
+        return null
+      }
+      this.renderer.user(stripped)
+      yield* this.start_turn(text)
+      return null
+    })
+  }
+
+  command(text: string): Effect.Effect<"quit" | null, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const cmd = text.split(" ")[0]!
+      if (cmd === "/quit") return "quit"
+      if (cmd === "/status") yield* this.status()
+      else this.say(`${cmd} ${UNPORTED_NOTE}.`, "warn")
+      return null
+    })
+  }
+
+  credentials(): Effect.Effect<Array<string>, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const store = yield* auth.Store.make()
+      const acct = yield* store.active().pipe(Effect.orElseSucceed(() => null))
+      const found: Array<string> = []
+      const chatgpt = field(this.agent.meta, "auth") === "chatgpt" || plan_signs(this.agent.cfg)
+      const env = py_str(py_or(field(this.agent.cfg, "api_key_env"), ""))
+      if (acct && truthy(field(acct, "refresh_token"))) {
+        found.push(`ChatGPT sign-in (${py_str(py_or(field(acct, "email"), field(acct, "subject")))})` +
+          (truthy(field(acct, "plan_usage")) ? "" : ", plan usage not enabled") + (chatgpt ? " (in use)" : ""))
+      }
+      if (yield* copilot.ready) found.push("GitHub Copilot (official runtime)")
+      const saved = yield* store.api_keys().pipe(Effect.orElseSucceed((): Record<string, string> => ({})))
+      for (const name of [...new Set([...this.key_names, ...Object.keys(saved)])].sort()) {
+        const used = name === env && !chatgpt ? " (in use)" : ""
+        if (yield* getenv(name)) found.push(`${name} in the environment${used}`)
+        else if (Object.hasOwn(saved, name)) found.push(`${name} saved${used}`)
+      }
+      return found
+    })
+  }
+
+  status(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const m = this.agent.meta
+      const cfg = this.agent.cfg
+      const window = py_int(py_or(field(cfg, "context_window"), 0))
+      const used = py_int(field(m, "last_context_tokens", 0))
+      const input = py_int(field(m, "input_tokens", 0))
+      const pct = (x: number) => format_fixed(round_(x, 0), 0)
+      const cached = input ? ` (${pct(100 * py_int(field(m, "cached_tokens", 0)) / input)}% cached)` : ""
+      const credentials = (yield* this.credentials()).join(" · ")
+      const cost = cost_text(this.agent)
+      const settings = yield* session.load_settings
+      const servers = Object.keys(mcp.servers(settings)).length
+      const skills = (yield* session.skills(this.cwd, this.trusted())).length
+      const plain = (value: string): tui.Line => [["", value]]
+      this.renderer.info(grid([
+        ["Model", plain(`${py_str(cfg.model)} · ${py_str(field(cfg, "reasoning_effort"))} · ` +
+          py_str(py_or(field(cfg, "provider"), "openai-responses")))],
+        ["Account", plain(yield* plan_text(this.agent))],
+        ["Credentials", credentials ? plain(credentials) : [["warn", "none: /login"]]],
+        ["Context", plain(`${group_thousands(used)} tokens` +
+          (window ? ` of ${group_thousands(window)} (${pct(100 * used / window)}%)` : ""))],
+        ["This session", plain(`model calls ${py_str(m.model_calls)} · tool calls ${py_str(m.tool_calls)} · ` +
+          `context edits ${py_str(m.transcript_edits)}`)],
+        ["Tokens", plain(`in ${group_thousands(input)}${cached} · out ${group_thousands(py_int(m.output_tokens))}` +
+          (cost ? ` · ${cost}` : ""))],
+        ["Extras", plain(`${servers} MCP server${servers !== 1 ? "s" : ""} (/mcp) · ` +
+          `${skills} skill${skills !== 1 ? "s" : ""} (/skills)`)],
+        ["Session", plain(short_path(this.dir, this.home))]
+      ]))
+    })
+  }
+
+  start_turn(text: string): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      this.agent.reset_cancel()
+      this.busy = true
+      this.stopping = false
+      this.turns_started += 1
+      this.turn_t0 = Date.now() / 1000
+      this.renderer.stream_chars = 0
+      const work = Effect.gen({ self: this }, function*() {
+        let message: string | null = text
+        while (message) {
+          if (!(yield* this.send(message))) break
+          const leftovers = this.agent.take_inbox()
+          if (leftovers.length) this.queued = []
+          message = leftovers.length ? leftovers.join("\n\n") : null
+          if (message) this.renderer.user(message)
+        }
+      }).pipe(Effect.ensuring(Effect.sync(() => {
+        this.return_pending()
+        this.stopping = false
+        this.renderer.close_line()
+        this.busy = false
+        this.refresh()
+      })))
+      this.worker = yield* FiberSet.run(this.workers, work, { startImmediately: true })
+      this.refresh()
+    })
+  }
+
+  return_pending(): void {
+    const pending = this.agent.take_inbox()
+    const queued = [...this.queued]
+    this.queued = []
+    const restored: Array<string> = []
+    for (const message of pending) {
+      const index = queued.findIndex((t) => (this.sent_as.get(t) ?? t) === message)
+      restored.push(index >= 0 ? queued.splice(index, 1)[0]! : message)
+    }
+    this.sent_as.clear()
+    if (!restored.length) return
+    this.renderer.info(tui.text("dim", "Not sent: " + restored.map((t) => t.split("\n")[0]!.slice(0, 60)).join(" / ") +
+      " · back in the input"))
+    this.prefill = [...restored, ...(this.prefill ? [this.prefill] : [])].join("\n\n")
+  }
+
+  messages(): Effect.Effect<Array<unknown>, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const fs = yield* FileSystem.FileSystem
+      const raw = yield* Effect.option(fs.readFileString(path_join(this.dir, "messages.json")))
+      if (Option.isNone(raw)) return []
+      try {
+        const value = loads(raw.value)
+        return Array.isArray(value) ? value : []
+      } catch {
+        return []
+      }
+    })
+  }
+
+  finish_snapshot(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const entries = this.snaps.disabled ? [] : yield* this.snaps.entries()
+      const last = entries.at(-1)
+      if (!last || truthy(field(last, "end"))) return
+      const commit = py_str(last.commit)
+      yield* this.snaps.diff(commit, null, 0).pipe(
+        Effect.flatMap((d) => this.snaps.finish(commit, py_str(d.to))),
+        Effect.ignore
+      )
+    })
+  }
+
+  send(given: string): Effect.Effect<boolean, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const agent = this.agent
+      yield* agent.sync()
+      const asked = given
+      const at = agent.items.length
+      const sent = float_(Date.now() / 1000)
+      const record = (commit: string | null) =>
+        Effect.gen({ self: this }, function*() {
+          yield* session._atomic_write_json(path_join(this.dir, "messages.json"), [
+            ...(yield* this.messages()),
+            { items: at, commit, text: py_head(asked, 4000), time: sent }
+          ])
+        })
+      const ready = yield* this.snaps.checkpoint_async(
+        tui.fit(session.splitlines(py_strip(asked))[0] ?? "", 80),
+        record,
+        this.workers
+      )
+      agent.tools_gate = ready
+      let text = given
+      if (this.fresh) {
+        text = (yield* session.context_block(this.cwd, { project: this.trusted() })) + text
+        this.fresh = false
+      }
+      const t0 = Date.now() / 1000
+      const stopped = Effect.gen({ self: this }, function*() {
+        const cut = agent.items.length === this._said_at ? py_strip(this._said) : ""
+        const kept = cut ? said_item(agent.provider.name, cut) : null
+        if (kept) yield* agent.journal("assistant", { text: cut })
+        yield* agent.interrupted()
+        if (kept) {
+          agent.items.push(kept)
+          yield* agent.save_transcript()
+          yield* agent.save_meta()
+        }
+      })
+      const submitting = yield* Effect.forkChild(agent.submit(text, [], stopped, false), { startImmediately: true })
+      this.submitting = submitting
+      const exit = yield* Fiber.await(submitting)
+      this.submitting = null
+      agent.tools_gate = null
+      if (Exit.isFailure(exit)) {
+        if (Cause.hasInterruptsOnly(exit.cause)) {
+          this._said = ""
+          this.renderer.interrupted()
+          this.return_pending()
+          return false
+        }
+        yield* Deferred.await(ready)
+        this.renderer.settle(false)
+        const busy = Cause.findErrorOption(exit.cause)
+        const said = Option.isSome(busy) && busy.value instanceof SessionBusy
+          ? busy.value.message
+          : `error: ${error_repr(Cause.squash(exit.cause))}`
+        this.renderer.close_turn([["err", said]])
+        return false
+      }
+      yield* Deferred.await(ready)
+      yield* this.finish_snapshot()
+      if (this.snaps.disabled && !this.snap_warned) {
+        this.renderer.notice(this.snaps.disabled, "warn")
+        this.snap_warned = true
+      }
+      this.renderer.settle()
+      this.renderer.close_line()
+      const [status, summary] = exit.value
+      const elapsed = Date.now() / 1000 - t0
+      yield* hooks.run_event("post_turn", {
+        session: this.dir.slice(this.dir.lastIndexOf("/") + 1),
+        cwd: this.cwd,
+        status,
+        elapsed_s: float_(round_(elapsed, 1))
+      }, this.cwd, false)
+      if (status === "context_full") {
+        this.renderer.close_turn([["err", `The conversation no longer fits: ${py_str(summary)}. /context opens the ` +
+          "transcript so you can cut it down (the model's own edits work the same way), /new starts a fresh session, " +
+          "/model can switch to a model with a larger window."]])
+      } else if (status !== "replied" && status !== "done") {
+        this.renderer.close_turn([["err", `${status}: ${py_str(summary)}`]])
+      } else {
+        this.renderer.close_turn([["ok", "✓ "], ["dim", `Worked for ${tui.duration(elapsed)}`]])
+        if (!this.titling && (yield* session.auto_titles)) {
+          this.titling = true
+          yield* FiberSet.run(this.workers, session.auto_title(this.dir))
+        }
+      }
+      const window = py_float(py_or(field(agent.cfg, "context_window"), 0))
+      const last = py_float(field(agent.meta, "last_context_tokens", 0))
+      if (window && last >= 0.85 * window && status !== "context_full") {
+        this.renderer.notice(`The context is ${format_fixed(round_(100 * last / window, 0), 0)}% full. The model ` +
+          "sees this too and can trim its transcript; /context lets you do it.", "warn")
+      }
+      return status === "replied" || status === "done"
+    })
+  }
+}
+
+const error_repr = (error: unknown): string =>
+  error instanceof Error ? `${error.name}(${py_repr(error.message)})` : py_repr(String(error))

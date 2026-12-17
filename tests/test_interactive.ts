@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -12,7 +12,9 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
+import * as progress from "../src/freehand/runtime/progress.ts"
 import * as session from "../src/freehand/session.ts"
+import * as ui from "../src/freehand/ui.ts"
 import { FakeChat } from "./fake_providers.ts"
 import {
   agent_layer,
@@ -32,6 +34,7 @@ import {
   until
 } from "./fakes.ts"
 import { cli_layer, in_tmp, run_cli } from "./headless.ts"
+import { Driver, wait_until } from "./repl_driver.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -249,6 +252,14 @@ it.effect("test_bash_tool_names_the_real_account", () =>
     }).pipe(Effect.provide(agent_layer(join(tmp_path, "s"), new FakeChat([]).client)))
   ))
 
+const titled = (d: string): unknown => {
+  try {
+    return (JSON.parse(readFileSync(join(d, "session.json"), "utf8")) as Dict).title
+  } catch {
+    return null
+  }
+}
+
 const config_of = (d: string): Dict => JSON.parse(readFileSync(join(d, "config.json"), "utf8"))
 
 it.live("test_interactive_session_layout_and_user_settings", () =>
@@ -272,6 +283,96 @@ it.live("test_interactive_session_layout_and_user_settings", () =>
       expect("max_turns" in config_of(headless)).toBe(false)
     }).pipe(Effect.provide(cli_layer(tmp_path)))
   ))
+
+const rendered = (width: number, live = false) => {
+  const out = { text: "" }
+  const r = new ui.Renderer(new ui.TextConsole((t) => {
+    out.text += t
+  }, width), { live })
+  return [r, out] as const
+}
+
+it("test_renderer_shows_text_commands_output_and_context_edits", () => {
+  const [r, out] = rendered(100)
+  r.observe("stream", { event: "response.output_text.delta", data: { delta: "Checking " } })
+  r.observe("stream", { event: "response.output_text.delta", data: { delta: "the tests." } })
+  r.observe("stream", { event: "response.output_item.done", data: {} })
+  r.observe("tool_start", { name: "bash", args: { command: "pytest -q", timeout_s: 600 } })
+  r.observe("tool_end", {
+    name: "bash",
+    args: {},
+    result: Array.from({ length: 20 }, (_, i) => `line ${i}`).join("\n") + "\n[exit 1, 2.0s]"
+  })
+  r.observe("transcript_edit", { when: "mid-turn", before: 40, after: 12 })
+  for (const shown of [" ├─ Checking the tests.", " ├─ $ pytest -q · timeout 10m 00s", " │    line 0", "… +15 lines",
+    "line 19", "exit 1 · 2.0s", " ◆ The model edited its own context · 40 → 12 items"]) {
+    expect(out.text).toContain(shown)
+  }
+})
+
+it("test_live_commands_fold_into_one_summary_line_and_thinking_stays_out", () => {
+  const [r, out] = rendered(100, true)
+  r.observe("stream", {
+    event: "response.reasoning_summary_text.delta",
+    data: { delta: "**Looking around**\n\nI will list." }
+  })
+  r.observe("stream", { event: "response.reasoning_summary_part.done", data: {} })
+  for (const [cmd, result] of [["cd /x && ls -la", "a\n[exit 0, 0.1s]"], ["cat a.txt", "hi\n[exit 0, 0.1s]"],
+    ["pytest -q", "boom\n[exit 1, 2.0s]"]]) {
+    r.observe("tool_start", { name: "bash", args: { command: cmd } })
+    r.observe("tool_end", { name: "bash", args: { command: cmd }, result })
+  }
+  r.observe("stream", { event: "response.output_text.delta", data: { delta: "Done.\n" } })
+  r.observe("stream", { event: "response.completed", data: {} })
+  for (const hidden of ["Looking", "cat a.txt", "ls -la"]) expect(out.text).not.toContain(hidden)
+  expect(out.text).toContain(" ├─ Read 1 file, listed 1 directory, ran 1 shell command · 1 failed")
+  const failed = out.text.split("1 failed\n")[1]!.split("\n")
+  expect(failed[0]!.startsWith(" │    $ pytest -q")).toBe(true)
+  expect(failed[0]!.endsWith("exit 1 · 2.0s")).toBe(true)
+  expect(failed[1]).toBe(" │      boom")
+  expect(out.text.indexOf("ran 1 shell command")).toBeLessThan(out.text.indexOf("Done."))
+  expect(ui.command_kind("rg -n foo src")).toBe("search")
+  expect(ui.command_kind("python3 x.py")).toBe("run")
+})
+
+describe("test_a_command_that_writes_a_file_is_not_summed_up_as_reading_it", () => {
+  for (const [command, kind] of [
+    ["cat > calc.py << 'EOF'\ndef add(a, b):\n    return a + b\nEOF\n", "run"],
+    ["cat a >> b", "run"],
+    ["echo x | tee out.txt", "run"],
+    ["sed -i '' 's/a/b/' f.py", "run"],
+    ["find . -name '*.pyc' -delete", "run"],
+    ["cat a.txt 2>/dev/null", "read"],
+    ["head -5 f > /dev/null", "read"],
+    ["grep -n x f 2>&1", "search"],
+    ["sed -n 1,5p f.py", "run"],
+    ["ls -la", "list"]
+  ] as const) {
+    it(command, () => expect(ui.command_kind(command)).toBe(kind))
+  }
+})
+
+it.live("test_repl_sends_a_message_with_context_runs_a_command_and_quits", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[say("Hello from the model.")]])
+    return Effect.scoped(Effect.gen(function*() {
+      yield* session.save_setting("api_base", srv.url)
+      const d = yield* session.create(tmp_path, { interactive: true })
+      const drv = yield* Driver.make(d, tmp_path)
+      yield* drv.turn("hello there")
+      drv.send("/status\r")
+      yield* wait_until(() => drv.out.includes("model calls 1"), "/status output")
+      expect(yield* drv.quit()).toBe(0)
+      const sent = srv.requests[0]!
+      const first = (((sent.input as Array<Dict>)[0]!.content as Array<Dict>)[0]!).text as string
+      expect(first.startsWith("<context>\n<environment>")).toBe(true)
+      expect(first.endsWith("</context>\n\nhello there")).toBe(true)
+      expect((sent.instructions as string).endsWith(session.INTERACTIVE_NOTE + progress.PROMPT)).toBe(true)
+      expect((sent.reasoning as Dict).summary).toBe("auto")
+      expect(drv.out).toContain("Hello from the model.")
+      expect(drv.out).toContain("Session saved")
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
 
 it.live("test_print_mode_writes_the_summary_to_stdout", () =>
   in_tmp((tmp_path) => {
@@ -328,4 +429,39 @@ it.live("test_sessions_are_listed_per_directory_most_recent_first", () =>
       expect(found.map((s) => s.path)).toEqual([second, first])
       expect(found[1]!.title).toBe("first task")
     }).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+it("test_replies_render_as_markdown_blocks", () => {
+  const [r, out] = rendered(80)
+  const reply = "# Plan\nSome **bold** text and `code`.\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n" +
+    "```python\nx = 1\n\ny = 2\n```\nafter"
+  for (let i = 0; i < reply.length; i += 7) {
+    r.observe("stream", { event: "response.output_text.delta", data: { delta: reply.slice(i, i + 7) } })
+  }
+  r.observe("stream", { event: "response.output_item.done", data: {} })
+  const text = out.text
+  expect(text).not.toContain("**")
+  expect(text).not.toContain("`code`")
+  expect(text).toContain("Some bold text and code.")
+  for (const shown of [" │  - one", " │  - two", "Plan", "│ a │ b │", "├───┼───┤", "x = 1", "y = 2"]) {
+    expect(text).toContain(shown)
+  }
+  expect(text).not.toContain("# Plan")
+  expect(text).not.toContain("```")
+  expect(text.indexOf("x = 1")).toBeLessThan(text.indexOf("y = 2"))
+  expect(text.indexOf("y = 2")).toBeLessThan(text.indexOf("after"))
+})
+
+it.live("test_the_terminal_names_a_session_after_its_first_exchange", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[say("Hello from the model.")], [say("Greeting the model")]])
+    return Effect.scoped(Effect.gen(function*() {
+      yield* session.save_setting("api_base", srv.url)
+      const d = yield* session.create(tmp_path, { interactive: true })
+      const drv = yield* Driver.make(d, tmp_path)
+      yield* drv.turn("hello there")
+      yield* wait_until(() => titled(d) === "Greeting the model", "the name")
+      expect(yield* drv.quit()).toBe(0)
+      expect(srv.requests.length).toBe(2)
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
   }))

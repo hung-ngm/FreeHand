@@ -1,19 +1,14 @@
 import { expect, it } from "@effect/vitest"
-import { readdirSync } from "node:fs"
-import { isatty } from "node:tty"
-import { Terminal } from "../src/freehand/terminals.ts"
-
-const open_terminal_descriptors = () =>
-  readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").filter((name) => isatty(Number(name)))
-    .length
-
-const start_in_a_missing_folder = () => {
-  expect(() => new Terminal("/nonexistent/freehand-terminal", "session")).toThrow()
-}
+import { join } from "node:path"
 
 it("test_failed_terminal_setup_closes_both_pty_descriptors", () => {
-  start_in_a_missing_folder()
-  const before = open_terminal_descriptors()
-  for (let i = 0; i < 20; i++) start_in_a_missing_folder()
-  expect(open_terminal_descriptors()).toBeLessThanOrEqual(before)
+  const run = Bun.spawnSync([process.execPath, join(import.meta.dirname, "terminal_descriptors.ts")], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe"
+  })
+  expect(run.exitCode).toBe(0)
+  const counted = JSON.parse(run.stdout.toString()) as { refused: boolean; before: number; after: number }
+  expect(counted.refused).toBe(true)
+  expect(counted.after).toBeLessThanOrEqual(counted.before)
 })

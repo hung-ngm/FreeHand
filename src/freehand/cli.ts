@@ -55,6 +55,7 @@ import {
   which
 } from "./runtime/pycompat.ts"
 import * as server from "./server.ts"
+import * as screen from "./screen.ts"
 import * as session from "./session.ts"
 import * as stats from "./stats.ts"
 import * as ui from "./ui.ts"
@@ -2580,7 +2581,75 @@ export const main = (
       output.err("The interactive session needs a terminal; use `freehand -p \"<task>\"` for scripts.\n")
       return 2
     }
-    return unported_command("the interactive session")
+    return yield* run_interactive(output, cwd, args, overrides)
+  })
+
+const pick_session = (
+  output: Output,
+  cwd: string,
+  wanted: string | null,
+  latest: boolean
+): Effect.Effect<string | null, never, Services> =>
+  Effect.gen(function*() {
+    if (wanted) {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* session.sessions_dir
+      const names = (yield* fs.readDirectory(root).pipe(Effect.orElseSucceed((): Array<string> => [])))
+        .filter((name) => name.startsWith(wanted)).sort()
+      const matches: Array<string> = []
+      for (const name of names) {
+        const info = yield* fs.stat(path_join(root, name)).pipe(Effect.option)
+        if (Option.isSome(info) && info.value.type === "Directory") matches.push(path_join(root, name))
+      }
+      if (matches.length !== 1) {
+        output.err(matches.length
+          ? `${py_repr(wanted)} is ambiguous.\n`
+          : `No single session matches ${py_repr(wanted)}.\n`)
+        return null
+      }
+      return matches[0]!
+    }
+    const found = yield* session.for_cwd(cwd)
+    if (!found.length) {
+      output.err("No earlier session in this directory; starting a new one.\n")
+      return null
+    }
+    if (latest) return py_str(found[0]!.path)
+    return unported_command("picking a session to resume")
+  })
+
+const run_interactive = (
+  output: Output,
+  cwd: string,
+  args: Args,
+  overrides: Dict
+): Effect.Effect<number, never, Services> =>
+  Effect.gen(function*() {
+    if (args.fork) return unported_command("--fork in the terminal")
+    const resuming = args.cont || args.resume !== null
+    let d = resuming ? yield* pick_session(output, cwd, args.resume || null, args.cont) : null
+    const resumed = d !== null
+    if (d === null) {
+      const unasked = (yield* session.trust(cwd)) === null
+      if (unasked) {
+        output.err("This folder's AGENTS.md and project skills are left out: the question whether to trust a folder " +
+          "is not ported yet (ticket 32c).\n")
+      }
+      d = yield* session.create(cwd, {
+        interactive: true,
+        overrides: unasked ? { ...overrides, project_instructions: false } : overrides
+      })
+    }
+    const key_names = Object.values(KEY_SERVICES).map(([, , env]) => env)
+    let bound: Array<string> = []
+    if (resumed) {
+      bound = ["provider", "api_base", "api_key_env"].filter((k) => Object.hasOwn(overrides, k))
+      if (bound.length) {
+        output.err(`Ignored for a resumed session: ${bound.map((k) => "--" + k.replaceAll("_", "-")).join(", ")}.\n`)
+      }
+    }
+    const applied = resumed ? Object.fromEntries(Object.entries(overrides).filter(([k]) => !bound.includes(k))) : {}
+    return yield* screen.run(d, cwd, { first: args.first, overrides, key_names, applied })
   })
 
 const unported_command = (name: string): never => {

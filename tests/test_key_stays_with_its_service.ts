@@ -11,6 +11,7 @@ import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
+import * as ui from "../src/freehand/ui.ts"
 import { FakeChat } from "./fake_providers.ts"
 import { agent_layer, FakeResponses, make_session, say } from "./fakes.ts"
 import { cli_layer, in_tmp, run_cli } from "./headless.ts"
@@ -203,3 +204,28 @@ it.live("test_a_key_typed_for_another_address_is_not_saved_over_the_openai_key",
       expect((yield* store.api_keys()).OPENAI_API_KEY).toBe(OPENAI)
     }).pipe(Effect.provide(cli_layer(tmp_path, undefined, KEYS)))
   ))
+
+describe("test_the_banner_does_not_name_a_key_that_is_not_sent", () => {
+  const cases: ReadonlyArray<readonly [Dict, string]> = [
+    [{ api_base: "http://127.0.0.1:4000/v1" }, "No API key via 127.0.0.1:4000: --api-key-env names one"],
+    [
+      { provider: "anthropic", api_base: "http://127.0.0.1:4000" },
+      "Anthropic API · no API key via 127.0.0.1:4000: --api-key-env names one"
+    ],
+    [
+      { api_base: "http://127.0.0.1:4000/v1", api_key_env: "OPENAI_API_KEY" },
+      "Using OPENAI_API_KEY in the environment via 127.0.0.1:4000"
+    ],
+    [{}, "Using OPENAI_API_KEY in the environment"]
+  ]
+  for (const [overrides, shown] of cases) {
+    it.live(shown, () =>
+      in_tmp((tmp_path) =>
+        Effect.gen(function*() {
+          const agent = yield* runtime.Agent.make(yield* session.create(tmp_path, { interactive: true, overrides }))
+          yield* agent.start()
+          expect(yield* ui.plan_text(agent)).toBe(shown)
+        }).pipe(Effect.provide(cli_layer(tmp_path, undefined, KEYS)))
+      ))
+  }
+})

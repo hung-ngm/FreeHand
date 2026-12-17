@@ -845,13 +845,14 @@ through the daemon. Servers are still reached from bash and never become model t
 
 ### 32: Terminal interface
 
-- [ ] Done
+Split into 32a to 32d along instruction 3 below, because it does not fit one context window. Ticket 32 is done
+when all four are done.
 
 **Delivers:** running `freehand` with no arguments opens the terminal interface, which looks and behaves as today.
 
 **Blocked by:** 04, 25, 27.
 
-**Instructions**
+**Instructions** (shared by 32a to 32d)
 
 1. Build on the approach chosen in ticket 04.
 2. This is the one place the same-shape rule does not apply. Keep the module names; design the internals for the
@@ -860,10 +861,111 @@ through the daemon. Servers are still reached from bash and never become model t
    activity display; interrupt and queued messages; shell commands; pickers and settings; themes and styles;
    full-screen mode.
 4. If this does not fit one context window, split it along that list by editing this plan first.
-5. Port `ui.compaction_note` with the terminal's notes, then add the last check of the Python
+
+Each sub-ticket ports the tests of its part. A sub-ticket that creates a TypeScript twin of a Python test file
+exempts the tests a later sub-ticket owns in `scripts/check-tests-exemptions.json`, naming that sub-ticket, and the
+later sub-ticket removes those exemptions. The pseudo-terminal checks are Python tests that drive `freehand` in a
+pseudo-terminal through `tests/pty_driver.py`; they run against the executable with `--terminal-binary
+build/freehand` and against Python without it.
+
+### 32a: Terminal interface: the prompt, one turn, streaming, markdown and tool activity
+
+- [x] Done
+
+**Delivers:** `freehand` with no arguments in a terminal opens the terminal interface on the alternate screen: the
+welcome, the log above the input, the input with its rules and footer, one message sent and its turn shown as it
+streams, replies rendered as Markdown, reasoning titles, tool calls folded into summary lines with failed commands
+in sight, the activity line while the model works, Ctrl-D to quit, and the conversation and goodbye line left in
+the terminal on leaving.
+
+**Blocked by:** 04, 25, 27.
+
+**Instructions**
+
+1. Add `@effect/ui-opentui` and `@opentui/core` at the versions ADR 0005 names. Port `brand` and the footer's
+   context bar from `meter` (the slam stays for 32d), and the palettes of `style` that the log and footer use.
+2. Port the terminal renderer of `ui.Renderer` (live mode), `ui.Interactive` as far as one turn needs (open,
+   banner, observe, send, the read loop, goodbye, the session title after the first exchange, `/status`), and the
+   parts of `tui.InputArea` that show the input, its placeholder, the activity line and the footer.
+3. Add `--terminal-binary` to `tests/conftest.py`, so `tests/pty_driver.py` starts that executable instead of
+   `python -m freehand`, and give the driver a screen that replays the escape sequences into rows of cells.
+4. Port `ui.compaction_note` with the terminal's notes, then add the last check of the Python
    `test_with_summaries_off_a_fallback_waits_for_the_window_edge` to its twin in `tests/test_compaction.ts`; ticket 18
    left it out because it calls the terminal's note.
-6. Port `meter` and `brand` with `tests/test_meter.py`; ticket 27 left them because only the terminal draws them.
+5. Port the tests of this part: the 15 exemptions that name ticket 32a; `tests/test_terminal_safety.py` and
+   `tests/test_wrap.py`; and create `tests/test_terminal.ts` with the welcome, failed-command, long-line, activity
+   line, footer, link and `/status` tests, exempting the rest of that file for 32c and 32d.
+
+**Verify**
+
+- [x] Translated tests of this part pass, and `bun run check:tests` reports no ticket-32a exemption left.
+- [x] Pseudo-terminal checks of a first message, a streamed Markdown reply and a run of commands pass against
+  `build/freehand` and against Python.
+- [x] `bun run check:deps` passes and `build/freehand` compiles for all six targets with the terminal toolkit in it.
+
+### 32b: Terminal interface: interrupt, queued messages and shell commands
+
+- [ ] Done
+
+**Delivers:** Esc and Ctrl-C stop a turn; a message typed while the model works waits for its next step and ↑ takes
+it back; `!` and `!!` shell commands; pasted text and images as placeholders; image paths attached.
+
+**Blocked by:** 32a.
+
+**Instructions**
+
+1. Port the rest of `tui.InputArea`'s editing: paste placeholders, history, the `/` and `@` menus, shell mode,
+   Ctrl-G, vim keys, and the queued-message lines of the activity display.
+2. Port `ui.Interactive` interrupt, `shell`, `compose`, `take_back` and `return_pending`.
+3. Port the tests of this part: the 9 exemptions that name ticket 32b; create `tests/test_tui.ts`,
+   `tests/test_tui_audit.ts` and `tests/test_tui_details.ts`, exempting what 32c and 32d own.
+
+**Verify**
+
+- [ ] Translated tests of this part pass, and no ticket-32b exemption is left.
+- [ ] Pseudo-terminal checks of stopping a command, a queued message and a shell command pass against
+  `build/freehand` and against Python.
+
+### 32c: Terminal interface: pickers, settings and commands
+
+- [ ] Done
+
+**Delivers:** every slash command, the pickers and questions (`select`, `confirm`, `ask`, `secret`, `wait`), the
+first-start sign-in and the trust question, `/model`, `/effort`, `/login`, `/logout`, `/resume`, `/new`, `/fork`,
+`/undo`, Esc Esc rewind, `/diff`, `/copy`, `/mcp` and the replay of a resumed session.
+
+**Blocked by:** 32b.
+
+**Instructions**
+
+1. Port the pickers of `tui` and the commands of `ui.Interactive`, and `cli.pick_session` and `cli.ask_trust`.
+2. Port the tests of this part: the 27 exemptions that name ticket 32c (16 of them in `tests/test_terminal.ts`),
+   `tests/test_snapshot_repository_terminal.py`, and create `tests/test_tui_fixes.ts`, exempting
+   what 32d owns.
+
+**Verify**
+
+- [ ] Translated tests of this part pass, and no ticket-32c exemption is left.
+- [ ] Pseudo-terminal checks of the first-start sign-in, the model picker and the trust question pass against
+  `build/freehand` and against Python.
+
+### 32d: Terminal interface: themes, styles and full-screen mode
+
+- [ ] Done
+
+**Delivers:** dark and light palettes, the terminal's background asked for and followed, syntax colours in code
+blocks, the context-edit slam, and the full screen's scrolling, search, selection, copy, Ctrl-O and resize.
+
+**Blocked by:** 32c.
+
+**Instructions**
+
+1. Port `style`, `terminal_theme`, the rest of `meter` (the slam and its stage) and the full screen of `tui`
+   (`ScreenLog`, `LogConsole`); 32a has the log, tail and resize parts of `ScreenLog` in `src/freehand/tui.ts`.
+2. Port `meter` and `brand` with `tests/test_meter.py`; ticket 27 left them because only the terminal draws them,
+   and 32a ported only the parts the welcome and the footer draw.
+3. Port the tests of this part: `tests/test_terminal_theme.py`, `tests/test_meter.py`, and the tests of
+   `tests/test_terminal.ts` and `tests/test_tui_fixes.ts` exempted for 32d.
 
 **Verify**
 
@@ -902,7 +1004,7 @@ through the daemon. Servers are still reached from bash and never become model t
 **Delivers:** a person installs FreeHand with one command and gets the right binary; the repository contains no
 Python harness.
 
-**Blocked by:** 26, 29, 30, 31, 32, 33.
+**Blocked by:** 26, 29, 30, 31, 32d, 33.
 
 **Instructions**
 
@@ -965,9 +1067,12 @@ Python harness.
 | 29 | MCP client and daemon | 27 |
 | 30 | ACP | 25 |
 | 31 | Copilot | 27 |
-| 32 | Terminal interface | 04, 25, 27 |
+| 32a | Terminal interface: the prompt, one turn, streaming, markdown and tool activity | 04, 25, 27 |
+| 32b | Terminal interface: interrupt, queued messages and shell commands | 32a |
+| 32c | Terminal interface: pickers, settings and commands | 32b |
+| 32d | Terminal interface: themes, styles and full-screen mode | 32c |
 | 33 | Desktop app bundles the executable | 28 |
-| 34 | Release pipeline, install script, and removal of the Python harness | 26, 29, 30, 31, 32, 33 |
+| 34 | Release pipeline, install script, and removal of the Python harness | 26, 29, 30, 31, 32d, 33 |
 
 Tickets that can start immediately: 01 and 02. After 06, up to seven runtime tickets can proceed in parallel.
 

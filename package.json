@@ -11,10 +11,11 @@
     "check:tests": "bun scripts/check-tests.ts",
     "build:runtime": "bun build --compile src/freehand/runtime/agent.ts --outfile build/freehand-runtime",
     "build:runtimes": "bun scripts/build-runtimes.ts",
-    "build": "bun build --compile src/freehand/cli.ts --outfile build/freehand"
+    "build": "bun scripts/build.ts"
   },
   "dependencies": {
     "@effect/platform-bun": "4.2.1",
+    "@effect/ui-opentui": "4.2.1",
     "@jimp/core": "2.3.1",
     "@jimp/js-gif": "2.3.1",
     "@jimp/js-jpeg": "2.3.1",
@@ -22,6 +23,7 @@
     "@jimp/plugin-resize": "2.3.1",
     "@jsquash/webp": "1.5.0",
     "@microsoft/copilot-sdk": "2.0.6",
+    "@opentui/core": "0.9.17",
     "effect": "4.2.1",
     "google-auth-library": "11.4.1",
     "markdown-it": "14.1.0"
