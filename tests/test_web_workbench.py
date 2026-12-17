@@ -16,7 +16,7 @@ client = wb.client
 
 
 def start(page, client, sid):
-    page.navigate(server.address(client.httpd, client.hub) + "#" + sid)
+    page.navigate(client.address() + "#" + sid)
     page.wait_for(f"view.session === {json.dumps(sid)} && Boolean(view.state) && Boolean(window.freehandWorkbench)")
 
 

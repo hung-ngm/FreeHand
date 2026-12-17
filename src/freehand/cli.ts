@@ -4,6 +4,8 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
+import * as ChildProcess from "effect/process/ChildProcess"
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Queue from "effect/Queue"
 import type * as Scope from "effect/Scope"
 import * as Stdio from "effect/Stdio"
@@ -12,6 +14,7 @@ import * as agent from "./runtime/agent.ts"
 import * as calltrace from "./runtime/calltrace.ts"
 import * as providers from "./runtime/providers.ts"
 import { type Dict, dumps, exception_text, py_repr, py_strip, utf8_decode } from "./runtime/pycompat.ts"
+import * as server from "./server.ts"
 import * as session from "./session.ts"
 import * as ui from "./ui.ts"
 import * as usercommands from "./usercommands.ts"
@@ -111,7 +114,7 @@ export const COMMANDS: Record<string, number | null> = {
   skills: null,
   mcp: 29,
   acp: 30,
-  web: 24,
+  web: null,
   stats: 27,
   doctor: 27,
   gc: 27,
@@ -443,6 +446,65 @@ export const run_print = (
     return rc
   })
 
+const WEB_USAGE = "usage: freehand web [-h] [--port PORT] [--no-open] [--background] [--json]\n"
+
+export const cmd_web = (output: Output, rest: ReadonlyArray<string>): Effect.Effect<number, never, Services> =>
+  Effect.scoped(Effect.gen(function*() {
+    let port = 0
+    let no_open = false
+    let as_json = false
+    const unrecognized: Array<string> = []
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!
+      const value = arg === "--port" ? rest[++i] : arg.startsWith("--port=") ? arg.slice("--port=".length) : null
+      if (arg === "--port" || value !== null) {
+        if (value === undefined || value === null || !/^[+-]?\d+$/.test(value.trim())) {
+          output.err(WEB_USAGE + `freehand web: error: argument --port: ${value === undefined
+            ? "expected one argument"
+            : `invalid int value: ${py_repr(value)}`}\n`)
+          return 2
+        }
+        port = Number(value)
+      } else if (arg === "--no-open") no_open = true
+      else if (arg === "--json") as_json = true
+      else if (arg === "--background" || arg === "--daemon") return unported_command("web --background")
+      else unrecognized.push(arg)
+    }
+    if (unrecognized.length) {
+      output.err(USAGE + `freehand: error: unrecognized arguments: ${unrecognized.join(" ")}\n`)
+      return 2
+    }
+    const cwd = yield* session.Cwd
+    const started = yield* Effect.exit(server.make_server(cwd, port))
+    if (Exit.isFailure(started)) {
+      output.err(`Could not listen on 127.0.0.1:${port} (${exception_text(Cause.squash(started.cause))}).\n`)
+      return 1
+    }
+    const { hub, port: bound } = started.value
+    const url = server.address(bound, hub)
+    if (as_json) {
+      output.out(dumps({ url, version: agent.VERSION }) + "\n")
+    } else {
+      output.out(`Freehand ${agent.VERSION} is at ${url}\n` +
+        "It answers this machine only, and only someone with this address. Ctrl-C stops it.\n")
+      if (!no_open) yield* Effect.forkScoped(open_browser(url))
+    }
+    yield* yield* ui.Sigint
+    return 0
+  }))
+
+const open_browser = (url: string): Effect.Effect<void, never, session.Services> =>
+  Effect.scoped(Effect.gen(function*() {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+    const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open"
+    const handle = yield* spawner.spawn(ChildProcess.make(opener, [url], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore"
+    }))
+    yield* handle.exitCode
+  })).pipe(Effect.ignore)
+
 export const cmd_skills = (output: Output): Effect.Effect<number, never, session.Services> =>
   Effect.gen(function*() {
     const cwd = yield* session.Cwd
@@ -491,6 +553,9 @@ export const main = (
         output.err(problem.value.message + "\n")
         return 2
       }
+    }
+    if (args.command === "web" && !args.rest.some((a) => a === "-h" || a === "--help")) {
+      return yield* cmd_web(output, args.rest)
     }
     if (args.command !== null) {
       if (args.rest.some((a) => a === "-h" || a === "--help") || COMMANDS[args.command] !== null) {

@@ -3,11 +3,14 @@ import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
 import * as Option from "effect/Option"
 import * as hooks from "./hooks.ts"
-import { Agent, type AgentServices, type SessionBusy, VERSION } from "./runtime/agent.ts"
+import { Agent, type AgentServices, plan_signs, type SessionBusy, VERSION } from "./runtime/agent.ts"
+import { USAGE_URL } from "./runtime/auth.ts"
+import * as providers from "./runtime/providers.ts"
 import {
   type Dict,
   dumps,
   field,
+  getenv,
   format_fixed,
   group_thousands,
   isDict,
@@ -17,9 +20,13 @@ import {
   py_int,
   py_or,
   py_str,
+  rstrip,
+  sha256_hex,
   truthy,
   unported,
-  utf8_decode
+  urlsplit,
+  utf8_decode,
+  utf8_encode
 } from "./runtime/pycompat.ts"
 import * as session from "./session.ts"
 import * as usercommands from "./usercommands.ts"
@@ -121,6 +128,126 @@ export const cost_text = (agent: Agent, long = true): string => {
   if (m.auth === "chatgpt") return `≈$${cost}` + (long ? " at API prices" : "")
   return `$${cost}`
 }
+
+export const viewed_note = (viewed: ReadonlyArray<Dict>): string => {
+  const sizes = viewed.map((v) =>
+    truthy(field(v, "w")) ? `${py_str(v.w)}×${py_str(v.h)}` : `${py_str(field(v, "kb", 0))} KB`
+  )
+  const shown = sizes.slice(0, 3).join(", ") + (sizes.length > 3 ? `, +${sizes.length - 3}` : "")
+  return `${viewed.length} image${viewed.length !== 1 ? "s" : ""} · ${shown}`
+}
+
+export const context_share = (agent: Agent): number | null => {
+  const window = field(agent.cfg, "context_window")
+  const used = py_or(field(agent.meta, "last_context_tokens"), 0)
+  return truthy(window) && truthy(used) ? Math.min(1.0, py_float(used) / py_float(window)) : null
+}
+
+export const PLAN_SERVICES = ["ChatGPT plan", "GitHub Copilot"] as const
+export const NAME_A_KEY = "--api-key-env names one"
+
+export const urlparse_host = (api_base: unknown): string => urlsplit(py_str(py_or(api_base, ""))).netloc || "the server"
+
+const own_base = (provider: string): string => {
+  try {
+    return rstrip(py_str(py_or(providers.get(provider).api_base, "")), "/")
+  } catch {
+    return ""
+  }
+}
+
+export const key_text = (env: string): Effect.Effect<string, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    if (env && (yield* getenv(env))) return `${env} in the environment`
+    return env && (yield* providers.api_key(env)) ? `${env} saved` : ""
+  })
+
+export const service_text = (cfg: Dict, kind = ""): Effect.Effect<string, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const provider = py_str(py_or(field(cfg, "provider"), "openai-responses"))
+    const base = rstrip(py_str(py_or(field(cfg, "api_base"), "")), "/")
+    const own = own_base(provider)
+    if (provider === providers.COPILOT) return "GitHub Copilot"
+    if (base && own && base !== own) return urlparse_host(base)
+    if (provider === "anthropic") return "Anthropic API"
+    if (provider === "openai-chat") {
+      for (const spec of Object.values(session.SERVICES)) {
+        if (spec.provider === provider && rstrip(py_str(py_or(field(spec, "api_base"), "")), "/") === base) {
+          return `${py_str(spec.label)} API`
+        }
+      }
+      return base ? urlparse_host(base) : "No service set"
+    }
+    if (kind === "chatgpt" || (!kind && (yield* plan_signs(cfg)))) return "ChatGPT plan"
+    return "OpenAI API"
+  })
+
+export const plan_text = (agent: Agent): Effect.Effect<string, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const provider = py_str(py_or(field(agent.cfg, "provider"), "openai-responses"))
+    const env = py_str(py_or(field(agent.cfg, "api_key_env"), ""))
+    const base = rstrip(py_str(py_or(field(agent.cfg, "api_base"), "")), "/")
+    const own = rstrip(py_str(py_or(providers.get(provider).api_base, "")), "/")
+    const via = base && own && base !== own ? ` via ${urlparse_host(base)}` : ""
+    const unnamed = via && !env ? `no API key${via}: ${NAME_A_KEY}` : ""
+    const key = yield* key_text(env)
+    if (provider === "anthropic") {
+      return key ? `Anthropic API${via} · ${key}` : unnamed ? `Anthropic API · ${unnamed}`
+        : "Anthropic API · no key: freehand login anthropic"
+    }
+    if (provider === providers.COPILOT) return "Using GitHub Copilot subscription (official SDK)"
+    if (provider === "openai-chat") {
+      return `${py_str(py_or(field(agent.cfg, "api_base"), "set api_base"))} · ${key || "no API key"}`
+    }
+    const kind = py_str(py_or(field(agent.meta, "auth"), ""))
+    if (kind === "chatgpt" || (!kind && (yield* plan_signs(agent.cfg)))) {
+      return `Using ChatGPT plan · Manage usage: ${USAGE_URL}`
+    }
+    if (key) return `Using ${key}${via}`
+    if (kind === "api_key") return `Using an API key${via}`
+    return unnamed ? unnamed[0]!.toUpperCase() + unnamed.slice(1) : "Not signed in: /login, or set OPENAI_API_KEY"
+  })
+
+export const models_key = (cfg: Dict): Array<string> => {
+  const gw = field(cfg, "gateway")
+  if (truthy(gw) && isDict(gw)) {
+    return ["gateway", py_str(py_or(field(gw, "api_base"), "")), py_str(py_or(field(gw, "api_key_env"), "")),
+      dumps(gw, { sort_keys: true })]
+  }
+  return [py_str(py_or(field(cfg, "provider"), "openai-responses")), py_str(py_or(field(cfg, "api_base"), "")),
+    py_str(py_or(field(cfg, "api_key_env"), "")), py_str(py_or(field(cfg, "auth"), "auto"))]
+}
+
+export const models_scope = (cfg: Dict): string =>
+  sha256_hex(utf8_encode(dumps([py_or(field(cfg, "connection_id"), "current"), models_key(cfg)])))
+
+const offered_models = (cfg: Dict): Effect.Effect<Array<string>, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const profiles = field(yield* session.load_settings, "connections")
+    const profile = isDict(profiles) ? field(profiles, py_str(field(cfg, "connection_id"))) : null
+    if (isDict(profile) && Array.isArray(profile.models) && profile.models.length) {
+      return unported(27, "a connection's saved model list")
+    }
+    const provider = py_str(py_or(field(cfg, "provider"), "openai-responses"))
+    if (provider === providers.COPILOT || truthy(field(cfg, "gateway")) || field(cfg, "auth") === "google") {
+      return unported(27, "model discovery")
+    }
+    if (yield* plan_signs(cfg)) return unported(27, "model discovery")
+    const env = py_str(py_or(field(cfg, "api_key_env"), ""))
+    const key = field(cfg, "auth") === "none" ? null : yield* providers.api_key(env)
+    if (provider === "anthropic" || key || provider === "openai-chat" || field(cfg, "auth") === "none") {
+      return unported(27, "model discovery")
+    }
+    return []
+  })
+
+export const models_reply = (cfg: Dict): Effect.Effect<Dict, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const models = yield* offered_models(cfg)
+    const efforts: Dict = {}
+    for (const name of models) efforts[name] = yield* session.model_efforts(cfg, name)
+    return { models, current: field(cfg, "model"), models_scope: models_scope(cfg), efforts }
+  })
 
 export const status_text = (agent: Agent): string => {
   const m = agent.meta

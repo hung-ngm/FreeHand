@@ -26,6 +26,8 @@ def pytest_addoption(parser):
                      help="Run conformance scenarios on the Python runtime, the compiled runtime, or both and compare")
     parser.addoption("--binary", type=Path, default=None,
                      help="The compiled runtime --impl=binary runs (default: build/freehand-runtime)")
+    parser.addoption("--web-binary", type=Path, default=None,
+                     help="Serve the browser tests' workbench client from this executable's `web` command")
     parser.addoption("--container", metavar="IMAGE", default=None,
                      help="Run the compiled runtime inside this Docker image instead of on the host")
     parser.addoption("--update-expected", action="store_true",

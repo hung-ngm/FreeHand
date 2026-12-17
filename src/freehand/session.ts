@@ -79,6 +79,114 @@ export const PROVIDER_SETTINGS = [
   "max_output_tokens", "image_max_bytes", "model_options", "service_tier"
 ]
 export const PROJECT_FILES = ["AGENTS.md", "CLAUDE.md"]
+export const SERVICES: Record<string, Dict> = {
+  openai: { label: "OpenAI", provider: "openai-responses", api_key_env: "OPENAI_API_KEY" },
+  anthropic: { label: "Anthropic", provider: "anthropic", api_key_env: "ANTHROPIC_API_KEY" },
+  openrouter: {
+    label: "OpenRouter", provider: "openai-chat", api_key_env: "OPENROUTER_API_KEY",
+    api_base: "https://openrouter.ai/api/v1", model: "anthropic/claude-opus-5.5"
+  },
+  gemini: {
+    label: "Google Gemini", provider: "openai-chat", api_key_env: "GEMINI_API_KEY",
+    api_base: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-4-neon"
+  },
+  deepseek: {
+    label: "DeepSeek", provider: "openai-chat", api_key_env: "DEEPSEEK_API_KEY",
+    api_base: "https://api.deepseek.com/v1", model: "deepseek-v4-pro"
+  },
+  kimi: {
+    label: "Moonshot Kimi", provider: "openai-chat", api_key_env: "MOONSHOT_API_KEY",
+    api_base: "https://api.moonshot.ai/v1", model: "kimi-k3.1-pro"
+  },
+  "kimi-cn": {
+    label: "Moonshot Kimi (CN)", provider: "openai-chat", api_key_env: "MOONSHOT_API_KEY",
+    api_base: "https://api.moonshot.cn/v1", model: "kimi-k3.1-pro"
+  },
+  qwen: {
+    label: "Alibaba Qwen", provider: "openai-chat", api_key_env: "DASHSCOPE_API_KEY",
+    api_base: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", model: "qwen3.8-max"
+  },
+  "qwen-cn": {
+    label: "Alibaba Qwen (CN)", provider: "openai-chat", api_key_env: "DASHSCOPE_API_KEY",
+    api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3.8-max"
+  },
+  zai: {
+    label: "Z.ai GLM", provider: "openai-chat", api_key_env: "ZAI_API_KEY", api_base: "https://api.z.ai/api/paas/v4",
+    model: "glm-5.3"
+  },
+  zhipu: {
+    label: "Zhipu GLM (CN)", provider: "openai-chat", api_key_env: "ZHIPU_API_KEY",
+    api_base: "https://open.bigmodel.cn/api/paas/v4", model: "glm-5.3"
+  },
+  minimax: {
+    label: "MiniMax", provider: "openai-chat", api_key_env: "MINIMAX_API_KEY", api_base: "https://api.minimax.io/v1",
+    model: "MiniMax-M3"
+  },
+  "minimax-cn": {
+    label: "MiniMax (CN)", provider: "openai-chat", api_key_env: "MINIMAX_API_KEY",
+    api_base: "https://api.minimax.cn/v1", model: "MiniMax-M3"
+  },
+  xai: {
+    label: "xAI", provider: "openai-chat", api_key_env: "XAI_API_KEY", api_base: "https://api.x.ai/v1",
+    model: "grok-4.7"
+  },
+  groq: {
+    label: "Groq", provider: "openai-chat", api_key_env: "GROQ_API_KEY", api_base: "https://api.groq.com/openai/v1",
+    model: "openai/gpt-oss-120b"
+  },
+  mistral: {
+    label: "Mistral", provider: "openai-chat", api_key_env: "MISTRAL_API_KEY", api_base: "https://api.mistral.ai/v1",
+    model: "mistral-large-4"
+  },
+  bedrock: {
+    label: "Amazon Bedrock", provider: "anthropic", api_key_env: "AWS_BEARER_TOKEN_BEDROCK",
+    api_base: "https://bedrock-runtime.{region}.amazonaws.com/anthropic", region: "us-east-1",
+    model: "global.anthropic.claude-opus-5-5"
+  },
+  "bedrock-openai": {
+    label: "Bedrock (OpenAI API)", provider: "openai-chat", api_key_env: "AWS_BEARER_TOKEN_BEDROCK",
+    api_base: "https://bedrock-runtime.{region}.amazonaws.com/openai/v1", region: "us-east-1",
+    model: "openai.gpt-oss-120b-1:0"
+  },
+  azure: {
+    label: "Azure OpenAI", provider: "openai-responses", api_key_env: "AZURE_OPENAI_API_KEY",
+    api_base: "https://{resource}.openai.azure.com/openai/v1", model: "gpt-6.1-sol", deployment: true
+  },
+  "azure-claude": {
+    label: "Azure Foundry Claude", provider: "anthropic", api_key_env: "ANTHROPIC_FOUNDRY_API_KEY",
+    api_base: "https://{resource}.services.ai.azure.com/anthropic", model: "claude-opus-5-5", deployment: true
+  },
+  vertex: {
+    label: "Google Vertex AI", provider: "openai-chat", auth: "google",
+    api_base: "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi",
+    model: "google/gemini-4-neon"
+  },
+  "vertex-claude": {
+    label: "Vertex AI Claude", provider: "anthropic", auth: "google",
+    api_base: "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global", model: "claude-opus-5-5"
+  }
+}
+export const PLACES: Record<string, readonly [RegExp, string]> = {
+  region: [/[a-z]{2}(?:-[a-z]+)+-\d{1,2}/, "a region name like us-east-1"],
+  resource: [/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/, "a resource name like my-resource"],
+  project: [/[a-z][a-z0-9-]{4,28}[a-z0-9]/, "a Google Cloud project ID like my-project"]
+}
+
+const regex_escape = (text: string): string => text.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&")
+
+export const service_of = (provider: string, api_base: unknown): string | null => {
+  const base = rstrip(py_str(py_or(api_base, "")), "/")
+  for (const [name, spec] of Object.entries(SERVICES)) {
+    const own = rstrip(py_str(py_or(spec.api_base, providers.get(spec.provider).api_base)), "/")
+    let pattern = regex_escape(own)
+    for (const [place, [allowed]] of Object.entries(PLACES)) {
+      pattern = pattern.replaceAll(regex_escape("{" + place + "}"), allowed.source)
+    }
+    if (spec.provider === provider && new RegExp(`^(?:${pattern})$`).test(base)) return name
+  }
+  return null
+}
+
 export const CONTEXT_WINDOWS: Record<string, number> = {
   "gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-terra": 1050000,
   "gpt-6.1-sol": 500000, "gpt-6-astra": 272000, "gpt-6-sol": 272000, "gpt-6-luna": 272000,
@@ -564,6 +672,11 @@ const mtime = (path: string): Effect.Effect<number, never, FileSystem.FileSystem
     return (Option.getOrUndefined(info.mtime)?.getTime() ?? 0) / 1000
   })
 
+export const project_path = (info: Dict): string | null => {
+  const value = Object.hasOwn(info, "project") ? info.project : field(info, "cwd")
+  return value === null || value === undefined ? null : py_str(value)
+}
+
 export const info = (d: string): Effect.Effect<Dict, never, FileSystem.FileSystem> =>
   Effect.gen(function*() {
     const data = yield* read_json(path_join(d, "session.json"))
@@ -640,6 +753,29 @@ const children = (root: string): Effect.Effect<Array<string>, never, FileSystem.
       if (Option.isSome(stat) && stat.value.type === "Directory") out.push(path_join(root, name))
     }
     return out
+  })
+
+export const all_sessions: Effect.Effect<Array<Dict>, never, FileSystem.FileSystem> = Effect.gen(function*() {
+  const fs = yield* FileSystem.FileSystem
+  const found: Array<Dict> = []
+  for (const d of yield* Effect.flatMap(sessions_dir, children)) {
+    if (yield* fs.exists(path_join(d, "session.json")).pipe(Effect.orElseSucceed(() => false))) {
+      found.push(yield* info(d))
+    }
+  }
+  return found.filter((s) => truthy(field(s, "turns")) || truthy(field(s, "has_messages")))
+    .map((s, i) => [s, i] as const).sort(([a, i], [b, j]) => (b.asked as number) - (a.asked as number) || i - j)
+    .map(([s]) => s)
+})
+
+export const set_title = (d: string, title: string): Effect.Effect<void, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const path = path_join(d, "session.json")
+    const data = loads(utf8_decode(yield* fs.readFile(path).pipe(Effect.orDie)))
+    if (!isDict(data)) throw new TypeError("'list' object does not support item assignment")
+    data.title = title
+    yield* _atomic_write_json(path, data)
   })
 
 export const find = (prefix: string): Effect.Effect<string | null, never, FileSystem.FileSystem> =>

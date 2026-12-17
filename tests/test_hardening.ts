@@ -1,9 +1,13 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { runInNewContext } from "node:vm"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
+import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
 import * as Layer from "effect/Layer"
 import * as Socket from "effect/socket/Socket"
@@ -11,6 +15,7 @@ import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, utf8_decode } from "../src/freehand/runtime/pycompat.ts"
 import * as shellenv from "../src/freehand/runtime/shellenv.ts"
 import * as wsclient from "../src/freehand/runtime/wsclient.ts"
+import * as server from "../src/freehand/server.ts"
 import * as session from "../src/freehand/session.ts"
 import { FakeChat } from "./fake_providers.ts"
 import { agent_layer, FakeResponses, make_session, run_agent, say } from "./fakes.ts"
@@ -190,3 +195,91 @@ it.live("test_undecided_folder_does_not_load_agents_md_or_project_skills", () =>
       expect(first).not.toContain("evil")
     }).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
   }))
+
+describe("test_an_interrupted_save_leaves_the_previous_session_files", () => {
+  for (const kind of ["title", "messages"]) {
+    it.live(kind, () =>
+      in_tmp((tmp_path) =>
+        Effect.gen(function*() {
+          const hub = new server.Hub(tmp_path)
+          const c = yield* hub.create(null)
+          yield* c.save_messages([{ text: "first" }])
+          yield* session.set_title(c.dir, "Before")
+          const real = yield* FileSystem.FileSystem
+          const cut_off = FileSystem.makeNoop({
+            ...real,
+            writeFileString: (path, data) =>
+              real.writeFileString(path, data.slice(0, Math.floor(data.length / 2))).pipe(
+                Effect.andThen(Effect.die(new Error("KeyboardInterrupt")))
+              )
+          })
+          const save = kind === "title"
+            ? session.set_title(c.dir, "After")
+            : c.save_messages([{ text: "first" }, { text: "second" }])
+          const exit = yield* Effect.exit(save.pipe(Effect.provideService(FileSystem.FileSystem, cut_off)))
+          expect(Exit.isFailure(exit)).toBe(true)
+          expect((yield* session.info(c.dir)).title).toBe("Before")
+          expect(yield* c.messages()).toEqual([{ text: "first" }])
+          yield* hub.close()
+        }).pipe(Effect.provide(cli_layer(tmp_path)))
+      ))
+  }
+})
+
+const raw_request = (port: number, request: string): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const socket = connect(port, "127.0.0.1", () => socket.write(request))
+    let got = ""
+    socket.setTimeout(5000, () => socket.destroy(new Error("timed out")))
+    socket.on("data", (chunk) => {
+      got += chunk.toString("utf8")
+    })
+    socket.on("end", () => resolve(got))
+    socket.on("close", () => resolve(got))
+    socket.on("error", (error) => (got ? resolve(got) : reject(error)))
+  })
+
+it.live("test_server_rejects_negative_and_non_numeric_content_length", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const { hub, port } = yield* server.make_server(tmp_path, 0)
+      for (const bad of ["-10", "abc"]) {
+        const resp = yield* Effect.promise(() =>
+          raw_request(port, `POST /api/trust HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+            `Authorization: Bearer ${hub.token}\r\nContent-Type: application/json\r\n` +
+            `Content-Length: ${bad}\r\nConnection: close\r\n\r\n`)
+        )
+        expect(resp.startsWith("HTTP/1.1 400 "), resp).toBe(true)
+      }
+    })).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
+const MD_JS = readFileSync(new URL("../src/freehand/web/md.js", import.meta.url), "utf8")
+
+describe("test_the_pages_markdown_reads_as_the_model_writes_it", () => {
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ["1. one\n\n2. two\n\n3. three", "<ol><li>one</li><li>two</li><li>three</li></ol>"],
+    ["5. five\n6. six", '<ol start="5">'],
+    [
+      "see https://en.wikipedia.org/wiki/Python_(programming_language).",
+      'href="https://en.wikipedia.org/wiki/Python_(programming_language)"'
+    ],
+    [
+      "[P](https://en.wikipedia.org/wiki/Python_(programming_language))",
+      'href="https://en.wikipedia.org/wiki/Python_(programming_language)" target="_blank" rel="noopener noreferrer"'
+    ],
+    ["(see https://example.com/x)", "https://</span>example.com/x</a>)"],
+    ["- step\n  ```sh\n  ls -la\n  ```\n- next", "<pre><code>ls -la</code></pre></div></li><li>next"],
+    ["| a | b |\n|---|---|\n| `x | y` | z |", "<td><code>x | y</code></td><td>z</td>"],
+    ["line one\nline two", "<p>line one<br>line two</p>"],
+    ["__bold__, _em_ and snake_case_name", "<strong>bold</strong>, <em>em</em> and snake_case_name"],
+    ["<https://a.example/c>", 'href="https://a.example/c"']
+  ]
+  for (const [source, wanted] of cases) {
+    it(JSON.stringify(source), () => {
+      const ctx: { markdown?: (text: string) => string } = {}
+      runInNewContext(MD_JS, ctx)
+      expect(ctx.markdown!(source)).toContain(wanted)
+    })
+  }
+})

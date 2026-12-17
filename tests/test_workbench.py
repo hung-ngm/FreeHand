@@ -13,13 +13,15 @@ from freehand import session, workbench, workbench_state
 from freehand.runtime import auth
 from freehand.snapshots import SnapshotError
 from repl_driver import wait_until
-from test_server import Client
+from test_server import BinaryClient, Client
 
 
 @pytest.fixture()
-def client(tmp_path):
-    c = Client(tmp_path / "project")
-    session.set_trust(c.hub.cwd, True)
+def client(tmp_path, request):
+    binary = request.config.getoption("--web-binary")
+    (tmp_path / "project").mkdir(exist_ok=True)
+    session.set_trust(tmp_path / "project", True)
+    c = BinaryClient(tmp_path / "project", binary.resolve()) if binary else Client(tmp_path / "project")
     yield c
     c.close()
 

@@ -23,7 +23,7 @@ def ui(client, chrome_page):
     click(chrome_page, "#input")
     chrome_page.call("Input.insertText", {"text": "Keep this unsent draft"})
     yield chrome_page
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert client.request(f"/api/sessions/{sid}")[1]["state"]["model_calls"] == 0
     assert chrome_page.eval("input.value") == "Keep this unsent draft"
     assert not chrome_page.exceptions
 
