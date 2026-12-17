@@ -272,7 +272,7 @@ it.effect("test_a_stopped_turn_read_back_ends_when_it_was_stopped", () =>
 
 it.live("test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_turn_ends", () =>
   in_tmp((tmp_path) => {
-    const gpt = new FakeResponses([[tool_call("bash", 1, { command: "sleep 2; echo step1" })], [say("GPT done.")]])
+    const gpt = new FakeResponses([[tool_call("bash", 1, { command: "sleep 1; echo step1" })], [say("GPT done.")]])
     const claude = new FakeAnthropic([[anthropic_text("Claude here.")]])
     const claude_base = "http://127.0.0.1:10"
     const client = HttpClient.make((request, url) =>
@@ -605,7 +605,7 @@ it.live("test_a_new_session_is_listed_at_once_even_while_its_first_snapshot_is_s
       const sid = String(made.data.id)
       const c = yield* s.hub.controller(sid)
       const real = c.snaps.checkpoint.bind(c.snaps)
-      c.snaps.checkpoint = (label) => Effect.andThen(Effect.sleep("1500 millis"), real(label))
+      c.snaps.checkpoint = (label) => Effect.andThen(Effect.sleep("1000 millis"), real(label))
       yield* post(s, `/api/sessions/${sid}/message`, { text: "a big folder" })
       const projects = (yield* call(s, "/api/state")).data.projects as Array<Dict>
       expect(projects[0]!.path).toBe(tmp_path)
@@ -776,7 +776,7 @@ it.live("test_stopped_receipt_is_already_idle_and_can_rewind", () =>
 it.live("test_what_a_turn_changed_is_shown_undone_and_rewound", () =>
   in_tmp((tmp_path) => {
     const fake = new FakeResponses([
-      [tool_call("bash", 1, { command: "echo one > a.txt; echo started; sleep 1.2; echo finished" })],
+      [tool_call("bash", 1, { command: "echo one > a.txt; echo started; sleep 0.6; echo finished" })],
       [say("First.")],
       [tool_call("bash", 2, { command: "echo two > b.txt" })],
       [say("Second.")]
