@@ -5,7 +5,6 @@ import * as Cause from "effect/Cause"
 import * as Clock from "effect/Clock"
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
-import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpServerRequest from "effect/http/HttpServerRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
@@ -32,6 +31,7 @@ import {
   loads,
   path_join,
   py_or,
+  py_split,
   py_str,
   rstrip,
   truthy,
@@ -549,11 +549,8 @@ export class Hub {
     })
   }
 
-  close(): Effect.Effect<void> {
-    return Effect.forEach([...this.controllers.values()], (c) => {
-      c.closed = true
-      return Scope.close(c.scope, Exit.void)
-    }, { discard: true })
+  close(): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return Effect.forEach([...this.controllers.values()], (c) => c.close(), { discard: true })
   }
 }
 
@@ -714,8 +711,6 @@ const body = (request: HttpServerRequest.HttpServerRequest): Effect.Effect<Dict,
   })
 
 const LATER_SESSION_GET: Record<string, number> = {
-  "images": 28,
-  "queued-images": 25,
   "pdf": 28,
   "file-info": 28,
   "file-preview": 28,
@@ -780,6 +775,20 @@ const get = (
         history: yield* history(c.dir),
         asset_ticket: yield* hub.issue_ticket(`/api/sessions/${parts[2]}/`),
         asset_ticket_expires_in: TICKET_TTL_S
+      })
+    }
+    if (parts.length === 5 && parts[0] === "api" && parts[1] === "sessions" &&
+      (parts[3] === "images" || parts[3] === "queued-images")) {
+      if (!PICTURE.test(parts[4]!)) return yield* Effect.fail(api_error(404, "No such image."))
+      const c = yield* hub.controller(parts[2]!)
+      const folder = parts[3] === "queued-images" ? path_join(c.dir, ".state/queue") : c.dir
+      const fs = yield* FileSystem.FileSystem
+      const path = path_join(path_join(folder, "images"), parts[4]!)
+      const info = yield* Effect.option(fs.stat(path))
+      if (Option.isNone(info) || info.value.type !== "File") return yield* Effect.fail(api_error(404, "No such image."))
+      const kind: Record<string, string> = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" }
+      return reply(200, yield* fs.readFile(path).pipe(Effect.orDie), kind[parts[4]!.slice(5)]!, {
+        "Cache-Control": "private, max-age=86400"
       })
     }
     if (parts.length === 5 && parts[0] === "api" && parts[1] === "sessions" && parts[3]! in LATER_SESSION_GET) {
@@ -899,10 +908,32 @@ const post = (hub: Hub, parts: Array<string>, data: Dict): Effect.Effect<unknown
         const text = yield* hub.expand(c, py_str(py_or(field(data, "text"), "")))
         return { result: yield* c.send(text, images.slice(0, IMAGES_MAX), mode) }
       }
-      if (["interrupt", "unqueue", "suggestion", "config", "title", "shell"].includes(action)) {
-        return unported(25, `the session action ${action}`)
+      if (action === "shell") {
+        return yield* c.shell(py_str(py_or(field(data, "command"), "")), field(data, "share") !== false)
+      }
+      if (action === "interrupt") {
+        yield* c.interrupt()
+        return { ok: true }
+      }
+      if (action === "unqueue") {
+        yield* c.unqueue(py_str(py_or(field(data, "text"), "")), py_str(py_or(field(data, "queue_id"), "")))
+        return { state: yield* c.state() }
+      }
+      if (action === "suggestion") {
+        return yield* c.suggest(py_str(py_or(field(data, "turn"), "")), field(data, "cancel") === true)
+      }
+      if (action === "config") {
+        yield* c.configure(py_str(field(data, "key")), field(data, "value"))
+        return { state: yield* c.state() }
+      }
+      if (action === "title") {
+        yield* session.set_title(c.dir, Array.from(py_split(py_str(py_or(field(data, "title"), ""))).join(" "))
+          .slice(0, 200).join(""))
+        c.emit({ type: "title", title: py_or(field(yield* c.state(), "title"), "") })
+        return { state: yield* c.state() }
       }
       if (["revert-files", "put-back", "undo", "rewind", "branch"].includes(action)) {
+        yield* c.idle()
         return unported(26, `the session action ${action}`)
       }
       if (["file-action", "flag", "delete"].includes(action)) return unported(28, `the session action ${action}`)

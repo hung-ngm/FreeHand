@@ -241,6 +241,27 @@ const offered_models = (cfg: Dict): Effect.Effect<Array<string>, never, FileSyst
     return []
   })
 
+export const said_item = (provider: string, text: string): Dict | null => {
+  if (provider === providers.RESPONSES) {
+    return { type: "message", role: "assistant", content: [{ type: "output_text", text }] }
+  }
+  if (provider === providers.CHAT) return { role: "assistant", content: text }
+  if (provider === providers.ANTHROPIC) return { role: "assistant", content: [{ type: "text", text }] }
+  return null
+}
+
+export const effort_label = (effort: unknown, offered: ReadonlyArray<string>): string => {
+  if (effort === "none") return "off"
+  return offered.length === 2 && offered[0] === "none" && offered[1] === "high" && effort === "high"
+    ? "on"
+    : py_str(effort)
+}
+
+export const efforts_text = (offered: ReadonlyArray<string>): string => {
+  const names = offered.map((e) => effort_label(e, offered))
+  return names.length === 1 ? names[0]! : `${names.slice(0, -1).join(", ")} or ${names.at(-1)!}`
+}
+
 export const models_reply = (cfg: Dict): Effect.Effect<Dict, never, FileSystem.FileSystem> =>
   Effect.gen(function*() {
     const models = yield* offered_models(cfg)

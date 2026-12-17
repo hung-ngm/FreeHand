@@ -135,8 +135,14 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build
-          uv run --no-sync pytest -q tests/test_web_interactions.py --require-browser --web-binary build/freehand \
-            -o faulthandler_timeout=120
+          uv run --no-sync pytest -q tests/test_web_interactions.py tests/test_web_notices.py \
+            "tests/test_web_e2e.py::test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed" \
+            "tests/test_web_e2e.py::test_web_e2e_a_queued_message_is_taken_back_before_the_model_reads_it" \
+            "tests/test_web_e2e_more.py::test_a_reply_stopped_midway_stays_and_the_model_goes_on_from_it" \
+            "tests/test_web_e2e_more.py::test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered" \
+            "tests/test_web_e2e_more.py::test_stopping_returns_a_queued_image_to_the_composer" \
+            --deselect "tests/test_web_notices.py::test_rewind_refreshes_stale_busy_state_after_stop" \
+            --require-browser --web-binary build/freehand -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

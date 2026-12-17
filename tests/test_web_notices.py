@@ -2,23 +2,37 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from browser_ui import click
+from freehand import session
+from freehand.runtime.agent import Agent
 from test_web_daily import hold_requests
 from test_web_workbench import start
 import test_web_e2e as e2e
 import test_workbench as wb
+from test_server import BinaryClient
 
 chrome_page = e2e.chrome_page
 client = wb.client
 
 
+def opened_later(client):
+    d = session.create(client.hub.cwd, interactive=True, web=True)
+    agent = Agent(d)
+    agent.start()
+    return d.name, SimpleNamespace(agent=agent, mine=lambda: None)
+
+
 @pytest.fixture()
 def stopped(client, chrome_page):
-    sid = wb.create(client)
-    controller = client.hub.controller(sid)
+    if isinstance(client, BinaryClient):
+        sid, controller = opened_later(client)
+    else:
+        sid = wb.create(client)
+        controller = client.hub.controller(sid)
     text = "Take this stopped message back"
     controller.agent.items.append(controller.agent.provider.user([{"type": "input_text", "text": text}]))
     controller.agent.journal("user", text=text)
@@ -29,6 +43,7 @@ def stopped(client, chrome_page):
     chrome_page.wait_for("view.stream?.readyState === EventSource.OPEN && sessionReady === null")
     yield chrome_page
     assert controller.agent.meta["model_calls"] == 0
+    assert json.loads((session.sessions_dir() / sid / ".state" / "meta.json").read_text())["model_calls"] == 0
     assert not chrome_page.exceptions
 
 

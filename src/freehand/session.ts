@@ -14,7 +14,9 @@ import * as Stream from "effect/Stream"
 import * as mcp from "./mcp.ts"
 import * as modelmetadata from "./modelmetadata.ts"
 import PROMPT_TEXT from "./prompt.md" with { type: "text" }
-import { base_model, DEFAULT_CONFIG } from "./runtime/agent.ts"
+import * as connections from "./connections.ts"
+import * as exporter from "./export.ts"
+import { Agent, type AgentServices, base_model, DEFAULT_CONFIG } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
 import { validate } from "./runtime/compaction.ts"
 import * as providers from "./runtime/providers.ts"
@@ -777,6 +779,97 @@ export const set_title = (d: string, title: string): Effect.Effect<void, never, 
     data.title = title
     yield* _atomic_write_json(path, data)
   })
+
+export const TITLE_PROMPT = "You name conversations. Given the start of one, reply with a title for it and nothing " +
+  "else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not " +
+  "call a tool."
+
+export const auto_titles: Effect.Effect<boolean, never, FileSystem.FileSystem> = Effect.map(
+  load_settings,
+  (settings) => field(settings, "session_titles", "auto") !== "off"
+)
+
+const titled = (d: string): Effect.Effect<boolean, never, FileSystem.FileSystem> =>
+  Effect.map(read_json(path_join(d, "session.json")), (data) => isDict(data) && truthy(field(data, "title")))
+
+const strip_chars = (text: string, chars: string): string => {
+  let start = 0
+  while (start < text.length && chars.includes(text[start]!)) start++
+  return rstrip(text.slice(start), chars)
+}
+
+export const clean_title = (reply: string): string => {
+  let line = splitlines(py_strip(reply ?? "")).find((x) => py_strip(x)) ?? ""
+  for (let i = 0; i < 2; i++) {
+    line = py_strip(strip_chars(py_strip(strip_chars(py_strip(line), "#")), "*_`\"'“”‘’「」『』"))
+    line = line.replace(/^(title|标题)\s*[:：]\s*/i, "")
+  }
+  return Array.from(py_strip(rstrip(line, ".。!！"))).slice(0, 80).join("")
+}
+
+export const auto_title = (d: string): Effect.Effect<string | null, never, AgentServices> =>
+  Effect.gen(function*() {
+    if (yield* titled(d)) return null
+    const entries = yield* exporter.timeline(d)
+    const asked = py_strip(py_str(entries.find((e) => e.kind === "user" && !truthy(field(e, "queued")))?.text ?? ""))
+    const said = py_strip(py_str(entries.find((e) => e.kind === "assistant")?.text ?? ""))
+    if (!asked) return null
+    const fs = yield* FileSystem.FileSystem
+    const config = loads(utf8_decode(yield* fs.readFile(path_join(d, "config.json")).pipe(Effect.orDie)))
+    const cfg: Dict = isDict(config) ? config : {}
+    const answer = yield* Effect.scoped(Effect.gen(function*() {
+      const td = yield* fs.makeTempDirectoryScoped({ prefix: "freehand-title-" })
+      const h = path_join(td, "title")
+      yield* fs.makeDirectory(h)
+      Object.assign(cfg, { workdir: td, reasoning_effort: "low", max_turns: 1, status_line: false,
+        progress_updates: false })
+      yield* fs.writeFileString(path_join(h, "config.json"), dumps(cfg))
+      yield* fs.writeFileString(path_join(h, "prompt.md"), TITLE_PROMPT)
+      const agent = yield* Agent.make(h)
+      agent.log_to_stderr = false
+      yield* agent.start()
+      const text = `The person wrote:\n${py_head(asked, 2000)}` +
+        (said ? `\n\nThe reply began:\n${py_head(said, 1000)}` : "")
+      agent.items = [agent.provider.user([{ type: "input_text", text }])]
+      const [, calls, reply] = agent.provider.digest(yield* agent.call_model(), false)
+      return [calls, reply] as const
+    })).pipe(Effect.catchCause(() => Effect.succeed(null)))
+    if (answer === null) return null
+    const title = clean_title(answer[1])
+    if (!title || answer[0].length || (yield* titled(d))) return null
+    yield* set_title(d, title)
+    return title
+  })
+
+const same = (a: unknown, b: unknown): boolean => {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => same(x, b[i]))
+  }
+  if (isDict(a) || isDict(b)) {
+    if (!isDict(a) || !isDict(b)) return false
+    const keys = Object.keys(a)
+    return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && same(a[k], b[k]))
+  }
+  return py_eq(a ?? null, b ?? null)
+}
+
+export const save_session_setting = (
+  config: Dict,
+  key: string,
+  value: unknown
+): Effect.Effect<void, SettingsError, FileSystem.FileSystem> =>
+  Effect.scoped(Effect.gen(function*() {
+    yield* _settings_lock
+    const data = yield* read_settings
+    if (truthy(field(data, "active_connection")) && !py_eq(field(config, "connection_id"), data.active_connection)) {
+      return
+    }
+    if (!same(field(config, "gateway"), field(data, "gateway"))) return
+    if (!truthy(field(config, "gateway")) && !same(connections.identity(config), connections.identity(data))) return
+    data[key] = value
+    sync_connection(data)
+    yield* write_settings(data)
+  }))
 
 export const find = (prefix: string): Effect.Effect<string | null, never, FileSystem.FileSystem> =>
   Effect.map(Effect.flatMap(sessions_dir, children), (dirs) => {

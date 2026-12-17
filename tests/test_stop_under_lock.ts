@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import * as Cause from "effect/Cause"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -13,6 +13,7 @@ import * as session from "../src/freehand/session.ts"
 import * as ui from "../src/freehand/ui.ts"
 import { agent_layer, call, FakeResponses, make_session, say, transcript } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
+import { start, wait_until, watch } from "./web.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -142,4 +143,61 @@ it.live("test_a_message_run_without_the_interface_is_tidied_once_under_the_lock"
       expect(JSON.parse(readFileSync(join(d, ".state", "meta.json"), "utf8")).status).toBe("interrupted")
       expect(yield* Effect.provide(free(d), layer)).toBe(true)
     }).pipe(Effect.ensuring(restore), Effect.provide(layer))
+  }))
+
+it.live("test_a_turn_stopped_in_the_browser_cannot_replace_one_started_in_another_window", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([
+      [call("bash", 1, { command: "echo begun; sleep 30" })],
+      [say("the other window's answer")]
+    ])
+    return Effect.scoped(Effect.gen(function*() {
+      yield* session.save_setting("session_titles", "off")
+      yield* session.save_setting("api_base", srv.url)
+      yield* session.save_setting("api_key_env", "OPENAI_API_KEY")
+      yield* session.set_trust(tmp_path, true)
+      const s = yield* start(tmp_path)
+      const c = yield* s.hub.controller(basename(yield* session.create(tmp_path, { interactive: true })))
+      const seen = watch(c)
+      const other = yield* runtime.Agent.make(c.dir)
+      yield* other.start()
+      const tidy = c.agent.interrupted.bind(c.agent)
+      const taken: Array<unknown> = []
+      const services = yield* Effect.context<runtime.AgentServices>()
+      c.agent.interrupted = () =>
+        Effect.andThen(
+          other.submit("from the other window").pipe(
+            Effect.catchTag("SessionBusy", () => Effect.succeed(null)),
+            Effect.flatMap((got) => Effect.sync(() => taken.push(got))),
+            Effect.provideContext(services)
+          ),
+          tidy()
+        )
+      yield* c.send("wait a while")
+      yield* wait_until(() => seen.some((e) => e.type === "tool_output"))
+      yield* c.interrupt()
+      yield* wait_until(() => seen.some((e) => e.type === "idle"))
+      expect(taken).toEqual([null])
+      expect(yield* other.submit("from the other window")).toEqual(["replied", "the other window's answer"])
+      expect(said_by_the_person(c.dir)).toEqual(["wait a while", "from the other window"])
+      expect(JSON.parse(readFileSync(join(c.dir, ".state", "meta.json"), "utf8")).status).toBe("idle")
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client, { OPENAI_API_KEY: "sk-test" })))
+  }))
+
+it.effect("test_a_turn_stopped_before_it_began_keeps_what_another_window_did", () =>
+  temporary((tmp_path) => {
+    const srv = new FakeResponses([[say("hi")]])
+    const h = make_session(tmp_path, srv.url)
+    return Effect.gen(function*() {
+      const here = yield* runtime.Agent.make(h)
+      const there = yield* runtime.Agent.make(h)
+      yield* here.start()
+      yield* there.start()
+      expect(yield* there.submit("hello from the other window")).toEqual(["replied", "hi"])
+      here.cancel()
+      const exit = yield* Effect.exit(here.submit("never sent", [], null, false))
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      expect(said_by_the_person(h)).toEqual(["hello from the other window"])
+      expect(srv.requests).toHaveLength(1)
+    }).pipe(Effect.provide(agent_layer(h, srv.client)))
   }))

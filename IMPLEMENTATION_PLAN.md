@@ -684,7 +684,7 @@ sees the reply stream in.
 
 ### 25: Controller: interrupt, queued messages, shell commands and background work
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** in the browser a person can interrupt a turn, queue or steer a message during one, run a shell command,
 watch its output, and see session titles and suggestions appear.
@@ -700,10 +700,10 @@ watch its output, and see session titles and suggestions appear.
 
 **Verify**
 
-- [ ] Translated controller tests pass.
-- [ ] Closing a session leaves no running fiber or child process (asserted in a test).
-- [ ] The real-browser tests for interrupt, queueing and notices pass.
-- [ ] With steering on, the first WebSocket `response.create` frame is byte-identical between implementations
+- [x] Translated controller tests pass.
+- [x] Closing a session leaves no running fiber or child process (asserted in a test).
+- [x] The real-browser tests for interrupt, queueing and notices pass.
+- [x] With steering on, the first WebSocket `response.create` frame is byte-identical between implementations
   for the same session (the standalone runtime never steers, so the ticket 22 gate could not compare it).
 
 ### 26: Snapshots, undo, rewind, branch and the workbench
@@ -720,6 +720,9 @@ workbench and its Git operations work.
 1. Port the snapshot module, its timeout and conflict errors, and the gate that holds the first command until the
    snapshot exists.
 2. Port the Git flow and workbench modules, including branch and remote name validation.
+3. Translate the snapshot half of `test_interrupt_does_not_wait_for_slow_snapshot_and_emits_stopping` (ticket 25
+   ported the slow model call) and drop the `--deselect` of
+   `test_web_notices.py::test_rewind_refreshes_stale_busy_state_after_stop` from Browser shard 1.
 
 **Verify**
 
