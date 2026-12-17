@@ -4,6 +4,7 @@ import type * as FileSystem from "effect/FileSystem"
 import * as PlatformError from "effect/PlatformError"
 import { plan_signs } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
+import * as copilot from "./runtime/copilot.ts"
 import * as providers from "./runtime/providers.ts"
 import {
   type Dict,
@@ -115,14 +116,12 @@ export const switch_provider = (
     return [data, dropped] as const
   })
 
-export const copilot_ready: Effect.Effect<boolean> = Effect.succeed(false)
-
 export const credential = (config: Dict): Effect.Effect<Dict, never, FileSystem.FileSystem> =>
   Effect.gen(function*() {
     const prov = providers.get(py_str(py_or(field(config, "provider"), providers.RESPONSES)))
     const store = yield* auth.Store.make()
     if (prov.name === providers.COPILOT) {
-      const ready = yield* copilot_ready
+      const ready = yield* copilot.ready
       return { source: ready ? "sign-in" : "", variable: "COPILOT_GITHUB_TOKEN", ready, saved: false }
     }
     const mode = py_or(field(config, "auth"), "auto")

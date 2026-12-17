@@ -11,9 +11,11 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import * as Semaphore from "effect/Semaphore"
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import type * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
 import * as _auth from "./auth.ts"
+import * as _copilot from "./copilot.ts"
 import { mark_cache_points } from "./calltrace.ts"
 import {
   type Dict,
@@ -50,7 +52,6 @@ import {
   str_add,
   truthy,
   type_name,
-  unported,
   urlparse_hostname,
   utf8_decode,
   utf8_encode,
@@ -398,6 +399,7 @@ export type SendServices =
   | Digest.Digest
   | FileSystem.FileSystem
   | Stdio.Stdio
+  | ChildProcessSpawner.ChildProcessSpawner
 
 export interface NoteAgent {
   readonly cfg: Dict
@@ -419,6 +421,7 @@ export interface Provider {
   strip_images(items: Array<Dict>): number
   strip_reasoning(items: Array<Dict>): number
   send(agent: SendAgent, token: string | null, kind: string): Effect.Effect<Dict, SendError, SendServices>
+  readonly close?: Effect.Effect<void>
 }
 
 export const read_stream = <E, R>(
@@ -1295,7 +1298,7 @@ export class Chat implements Provider {
     agent: SendAgent,
     token: string | null,
     _kind: string
-  ): Effect.Effect<Dict, SendError, HttpClient.HttpClient | FileSystem.FileSystem | Digest.Digest> {
+  ): Effect.Effect<Dict, SendError, SendServices> {
     return Effect.gen({ self: this }, function*() {
       const api_base = field(agent.cfg, "api_base")
       if (!truthy(api_base)) {
@@ -2435,8 +2438,50 @@ export class Copilot extends Chat {
   override readonly api_base: string = "https://api.githubcopilot.com"
   override readonly api_key_env: string = "COPILOT_GITHUB_TOKEN"
 
-  override send(): Effect.Effect<Dict, SendError, HttpClient.HttpClient> {
-    return Effect.sync(() => unported(31, "the Copilot provider"))
+  bridge: _copilot.Bridge | null = null
+
+  get close(): Effect.Effect<void> {
+    return this.bridge !== null ? this.bridge.close : Effect.void
+  }
+
+  override send(agent: SendAgent): Effect.Effect<Dict, SendError, SendServices> {
+    return Effect.gen({ self: this }, function*() {
+      const cfg = agent.cfg
+      if (
+        truthy(field(cfg, "gateway")) ||
+        rstrip(py_str(py_or(field(cfg, "api_base"), this.api_base)), "/") !== this.api_base ||
+        !py_in(field(cfg, "auth"), [null, "auto"]) || truthy(field(cfg, "request_extra")) ||
+        truthy(field(cfg, "max_output_tokens"))
+      ) {
+        return yield* new HTTPStatusError({
+          status: 400,
+          body: "Copilot uses the official SDK sign-in; custom endpoints, authentication " +
+            "modes, request_extra and max_output_tokens are not supported.",
+          retry_after: null
+        })
+      }
+      if (this.bridge === null) this.bridge = new _copilot.Bridge()
+      const body: Dict = {
+        model: field(cfg, "model"),
+        prompt: agent.prompt,
+        items: agent.items,
+        tools: agent.tools,
+        effort: field(cfg, "reasoning_effort")
+      }
+      yield* agent.sending(body, "items")
+      agent._last_transport = "copilot-sdk"
+      const notify = (message: Dict): Effect.Effect<void> =>
+        Effect.sync(() => {
+          if (truthy(field(message, "event"))) {
+            agent._response_started = true
+            agent._on_stream(py_str(message.event), dict_of(py_or(field(message, "data"), {})))
+          }
+        })
+      const out = yield* this.bridge.request("call", body, { timeout: response_timeout(agent), notify }).pipe(
+        Effect.mapError((exc) => new HTTPStatusError({ status: exc.status, body: exc.message, retry_after: null }))
+      )
+      return dict_of(out)
+    })
   }
 }
 

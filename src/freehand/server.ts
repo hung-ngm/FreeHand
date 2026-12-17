@@ -9,6 +9,7 @@ import * as Data from "effect/Data"
 import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpServerRequest from "effect/http/HttpServerRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
@@ -28,9 +29,11 @@ import * as mcp from "./mcp.ts"
 import * as modelicons from "./modelicons.ts"
 import { type AgentServices, plan_signs, VERSION } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
+import * as copilot from "./runtime/copilot.ts"
 import * as providers from "./runtime/providers.ts"
 import {
   type Dict,
+  dict_of,
   dumps,
   exception_text,
   expanduser,
@@ -49,7 +52,6 @@ import {
   py_strip,
   rstrip,
   truthy,
-  unported,
   unquote,
   urlsplit,
   utf8_decode,
@@ -493,7 +495,7 @@ export class Hub {
       if (!Object.hasOwn(KEYS, service) || !py_strip(key)) return yield* Effect.fail(api_error(400, "No key was given."))
       const [, provider, env] = KEYS[service]!
       const store = yield* auth.Store.make()
-      let others = (yield* Effect.orDie(store.has_login())) || (yield* connections.copilot_ready)
+      let others = (yield* Effect.orDie(store.has_login())) || (yield* copilot.ready)
       for (const [, , name] of Object.values(KEYS)) if (!others && (yield* providers.api_key(name))) others = true
       const preset = make_default || !others ? yield* Hub.preset(service) : null
       yield* Effect.orDie(store.set_api_key(env, py_strip(key)))
@@ -530,9 +532,44 @@ export class Hub {
     return Effect.gen(function*() {
       const store = yield* auth.Store.make()
       if (Object.hasOwn(KEYS, service)) yield* Effect.orDie(store.set_api_key(KEYS[service]![2], null))
-      else if (service === "copilot") return unported(31, "the Copilot sign-out")
+      else if (service === "copilot") yield* Effect.mapError(copilot.invoke("logout"), (e) => api_error(400, e.message))
       else if (service === "chatgpt") yield* auth.logout(store)
       else return yield* Effect.fail(api_error(400, "There is no such credential."))
+    })
+  }
+
+  sign_in_copilot(allow_plaintext: boolean): Effect.Effect<Dict, ApiError, ServerServices> {
+    return Effect.gen({ self: this }, function*() {
+      if (!(yield* copilot.available)) return yield* Effect.fail(api_error(400, copilot.INSTALL))
+      if (!allow_plaintext) {
+        return { service: "copilot", consent: yield* copilot.storage, url: null, code: null, error: null, done: false }
+      }
+      if (field(this.signin, "service") === "copilot" && !truthy(field(this.signin, "done")) &&
+        !truthy(field(this.signin, "error"))) {
+        return { ...this.signin }
+      }
+      const state: Dict = { url: null, code: null, error: null, done: false, service: "copilot" }
+      const ready = Deferred.makeUnsafe<void>()
+      this.signin = state
+      const notify = (message: Dict) => Effect.sync(() => {
+        const login = field(message, "login")
+        if (!truthy(login) || !isDict(login)) return
+        Object.assign(state, login)
+        Deferred.doneUnsafe(ready, Exit.void)
+      })
+      yield* Effect.forkDetach(copilot.invoke("login", { notify, timeout: 600, data: { allow_plaintext: true } }).pipe(
+        Effect.flatMap((result) => truthy(field(dict_of(result), "authenticated")) ? Effect.void
+          : Effect.fail(copilot.copilot_error("GitHub Copilot sign-in was not completed."))),
+        Effect.andThen(Effect.sync(() => { state.done = true })),
+        Effect.catchCause((cause) => Effect.sync(() => {
+          const error = Option.getOrNull(Cause.findErrorOption(cause))
+          state.error = error !== null ? error.message
+            : "Could not sign in with GitHub Copilot. Check the SDK installation and network."
+        })),
+        Effect.ensuring(Effect.sync(() => Deferred.doneUnsafe(ready, Exit.void)))
+      ))
+      yield* Deferred.await(ready).pipe(Effect.timeoutOption(Duration.seconds(1)))
+      return { ...state }
     })
   }
 
@@ -815,6 +852,7 @@ export class Hub {
       const store = yield* auth.Store.make()
       const acct = Option.getOrNull(yield* Effect.option(store.active())) ?? {}
       const signed_in = truthy(field(acct, "refresh_token"))
+      const copilot_ready = yield* copilot.ready
       const rows: Array<Dict> = [{
         id: "chatgpt",
         label: "ChatGPT",
@@ -827,9 +865,9 @@ export class Hub {
         id: "copilot",
         name: "GitHub Copilot",
         label: "GitHub Copilot",
-        present: false,
-        source: "",
-        detail: "",
+        present: copilot_ready,
+        source: copilot_ready ? "sign-in" : "",
+        detail: py_str(py_or(field(yield* copilot.cached_status, "login"), "")),
         provider: providers.COPILOT,
         primary: true
       }]
@@ -1450,7 +1488,9 @@ const post = (hub: Hub, parts: Array<string>, data: Dict): Effect.Effect<unknown
     }
     if (at("api", "login")) {
       if (field(data, "service") === "chatgpt") return { signin: yield* hub.sign_in() }
-      if (field(data, "service") === "copilot") return unported(31, "the Copilot sign-in")
+      if (field(data, "service") === "copilot") {
+        return { signin: yield* hub.sign_in_copilot(field(data, "allow_plaintext") === true) }
+      }
       yield* hub.save_key(py_str(field(data, "service")), py_str(py_or(field(data, "key"), "")),
         truthy(field(data, "default")))
       return yield* hub.settings(yield* hub.location(data))

@@ -145,6 +145,7 @@ jobs:
             tests/test_web_branch_picker.py tests/test_web_workbench.py \
             tests/test_web_attachments.py tests/test_web_images.py tests/test_web_sent_files.py \
             tests/test_web_dialogs.py tests/test_web_layout.py tests/test_web_usage.py tests/test_web_syntax.py \
+            tests/test_web_copilot.py \
             --deselect "tests/test_web_workbench.py::test_activity_shows_what_runs" \
             --require-browser --web-binary build/freehand -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

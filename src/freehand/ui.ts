@@ -9,9 +9,11 @@ import * as hooks from "./hooks.ts"
 import { Agent, type AgentServices, plan_signs, type SessionBusy, VERSION } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
 import { USAGE_URL } from "./runtime/auth.ts"
+import * as copilot from "./runtime/copilot.ts"
 import * as providers from "./runtime/providers.ts"
 import {
   type Dict,
+  dict_of,
   dumps,
   field,
   getenv,
@@ -27,7 +29,6 @@ import {
   rstrip,
   sha256_hex,
   truthy,
-  unported,
   urlsplit,
   utf8_decode,
   utf8_encode
@@ -238,13 +239,22 @@ export type ModelsFailure =
   | auth.RequestFailed
   | auth.NeedLogin
   | auth.AuthError
+  | copilot.CopilotError
 
 const slugs = (models: ReadonlyArray<Dict>): Array<string> => models.map((m) => m.slug as string)
+
+export const copilot_models: Effect.Effect<Array<Dict>, copilot.CopilotError, copilot.BridgeServices> = Effect.gen(
+  function*() {
+    const result = dict_of(yield* copilot.invoke("models"))
+    yield* copilot.remember(dict_of(result.status))
+    return (Array.isArray(result.models) ? result.models : []).map(dict_of)
+  }
+)
 
 export const _fetch_models = (cfg: Dict): Effect.Effect<Array<string>, ModelsFailure, ModelServices> =>
   Effect.gen(function*() {
     const provider = py_str(py_or(field(cfg, "provider"), "openai-responses"))
-    if (provider === providers.COPILOT) return unported(31, "the Copilot model list")
+    if (provider === providers.COPILOT) return slugs(yield* copilot_models)
     const gw = field(cfg, "gateway")
     if (truthy(gw) && isDict(gw)) {
       const key = yield* providers.api_key(py_str(py_or(field(gw, "api_key_env"), "")) || null)

@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Scope from "effect/Scope"
+import * as copilot from "../src/freehand/runtime/copilot.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as server from "../src/freehand/server.ts"
 import * as session from "../src/freehand/session.ts"
@@ -173,8 +174,7 @@ it.live("the server answers only its own page, with the token or a ticket scoped
       expect([icon.status, icon.headers.get("cache-control")]).toEqual([200, "max-age=604800"])
       expect((yield* call(s, "/api/nothing")).data).toEqual({ error: "Not found.", code: "error" })
       const later = yield* call(s, "/api/login", { body: { service: "copilot" } })
-      expect([later.status, later.data.code]).toEqual([500, "error"])
-      expect(String(later.data.detail)).toContain("not ported yet (ticket 31)")
+      expect([later.status, later.data.code, later.data.error]).toEqual([400, "error", copilot.INSTALL])
     })).pipe(Effect.provide(cli_layer(tmp_path)))
   ))
 

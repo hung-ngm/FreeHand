@@ -18,6 +18,7 @@ import * as Stream from "effect/Stream"
 import * as acp from "./acp.ts"
 import * as acp_mcp from "./acp_mcp.ts"
 import * as connections from "./connections.ts"
+import * as copilot_bridge from "./copilot_bridge.ts"
 import * as daemon from "./daemon.ts"
 import * as export_ from "./export.ts"
 import * as google from "./google.ts"
@@ -25,6 +26,7 @@ import * as mcp from "./mcp.ts"
 import * as agent from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
 import * as calltrace from "./runtime/calltrace.ts"
+import * as copilot from "./runtime/copilot.ts"
 import * as providers from "./runtime/providers.ts"
 import {
   type Dict,
@@ -49,7 +51,6 @@ import {
   py_strip,
   rstrip,
   truthy,
-  unported,
   utf8_decode,
   which
 } from "./runtime/pycompat.ts"
@@ -1332,7 +1333,7 @@ export const save_key = (
 ): Effect.Effect<readonly [Array<string>, boolean], never, FileSystem.FileSystem> =>
   Effect.gen(function*() {
     const store = yield* auth.Store.make()
-    let others = (yield* orDieAll(store.has_login())) || (yield* connections.copilot_ready)
+    let others = (yield* orDieAll(store.has_login())) || (yield* copilot.ready)
     if (!others) {
       for (const [, , env] of Object.values(KEY_SERVICES)) {
         if (yield* providers.api_key(env)) {
@@ -1473,10 +1474,53 @@ export const remote_sign_in = (
     return null
   })
 
+export const login_copilot = (output: Output, args: Namespace): Cmd =>
+  Effect.gen(function*() {
+    if (!truthy(args.allow_plaintext)) {
+      output.out((yield* copilot.storage_notice) + "\n")
+      const stdio = yield* Stdio.Stdio
+      if (!(yield* stdio.stdinIsTerminal)) {
+        output.err("Copilot sign-in needs your agreement to that: pass --allow-plaintext, or use a supported " +
+          "environment token; see docs/copilot.md.\n")
+        return 1
+      }
+      output.out("Keep the sign-in in that file? [y/N] ")
+      const line = yield* stdin_line
+      if (line === null || !["y", "yes"].includes(py_strip(line).toLowerCase())) {
+        output.out("Nothing was saved.\n")
+        return 1
+      }
+    }
+    const context = yield* Effect.context<session.Services>()
+    const notify = (message: Dict): Effect.Effect<void> => {
+      const data = field(message, "login")
+      if (!truthy(data) || !isDict(data)) return Effect.void
+      output.out(`Open ${py_str(data.url)} and enter code ${py_str(data.code)}.\n`)
+      return truthy(args.no_browser) ? Effect.void : Effect.provide(open_browser(py_str(data.url)), context)
+    }
+    output.out("Starting the official Copilot runtime (first use may download it).\n")
+    const signing = copilot.invoke("login", { notify, timeout: 600, data: { allow_plaintext: true } })
+    const signed = yield* Effect.result(signing)
+    if (signed._tag === "Failure") {
+      output.err(`Copilot sign-in failed: ${signed.failure.message}\n`)
+      return 1
+    }
+    const result = isDict(signed.success) ? signed.success : {}
+    if (!truthy(result.authenticated)) {
+      output.err("GitHub Copilot sign-in was not completed.\n")
+      return 1
+    }
+    output.out(`Signed in with GitHub Copilot as ${py_str(py_or(result.login, "your GitHub account"))}.\n`)
+    output.out("Requests use your Copilot subscription and are subject to its usage limits and billing.\n")
+    if (truthy(args.default)) yield* orDieAll(session.set_default_provider(providers.COPILOT))
+    else output.out("Use `freehand --provider copilot`, or sign in with --default for new sessions.\n")
+    return 0
+  })
+
 const cmd_login = (output: Output, args: Namespace): Cmd =>
   Effect.gen(function*() {
     const service = py_str(args.service)
-    if (service === "copilot" && !truthy(args.key_env)) return unported(31, "the Copilot sign-in")
+    if (service === "copilot" && !truthy(args.key_env)) return yield* login_copilot(output, args)
     if (Object.hasOwn(GOOGLE_SERVICES, service) && !truthy(args.key_env)) return yield* login_google(output, args)
     const target = key_target(args)
     if (target) return yield* login_key(output, args, ...target)
@@ -1515,7 +1559,19 @@ const cmd_login = (output: Output, args: Namespace): Cmd =>
 
 const cmd_logout = (output: Output, args: Namespace): Cmd =>
   Effect.gen(function*() {
-    if (py_str(args.service) === "copilot" && !truthy(args.key_env)) return unported(31, "the Copilot sign-out")
+    if (py_str(args.service) === "copilot" && !truthy(args.key_env)) {
+      const done = yield* Effect.result(copilot.invoke("logout"))
+      if (done._tag === "Failure") {
+        output.err(`Copilot sign-out failed: ${done.failure.message}\n`)
+        return 1
+      }
+      output.out("Removed the active Copilot-managed sign-in. Credentials are managed by the official SDK runtime.\n")
+      if (truthy(field(isDict(done.success) ? done.success : {}, "authenticated"))) {
+        output.out("Another credential source remains active; check COPILOT_GITHUB_TOKEN, GH_TOKEN and gh auth.\n")
+      }
+      output.out("To revoke authorization, use GitHub Settings > Applications > Authorized OAuth Apps.\n")
+      return 0
+    }
     const store = yield* auth.Store.make()
     const target = key_target(args)
     if (target) {
@@ -1561,7 +1617,7 @@ const cmd_status = (output: Output): Cmd =>
     if (!found.length) {
       output.out("No API keys (`freehand login openai`, `freehand login anthropic`, or the environment).\n")
     }
-    const copilot_ready = yield* connections.copilot_ready
+    const copilot_ready = yield* copilot.ready
     if (copilot_ready) output.out("GitHub Copilot: configured (official runtime verifies credentials when used).\n")
     const settings = yield* session.load_settings
     output.out(`Provider of new sessions: ${py_str(py_or(field(settings, "provider"), providers.RESPONSES))}` +
@@ -1587,7 +1643,15 @@ const cmd_models = (output: Output, args: Namespace): Cmd =>
     const settings = yield* session.load_settings
     const gw = truthy(args.provider) ? null : yield* session.gateway
     const name = py_str(py_or(args.provider, py_or(field(settings, "provider"), providers.RESPONSES)))
-    if (name === providers.COPILOT) return unported(31, "the Copilot model list")
+    if (name === providers.COPILOT) {
+      const listed = yield* Effect.result(ui.copilot_models)
+      if (listed._tag === "Failure") {
+        output.err(`Could not list Copilot models: ${listed.failure.message}\n`)
+        return 1
+      }
+      for (const model of listed.success) output.out(py_str(model.slug) + "\n")
+      return 0
+    }
     const prov = providers.get(name)
     const mine = py_or(field(settings, "provider"), providers.RESPONSES) === name
     const base = py_str(py_or(py_or(gw ? field(gw, "api_base") : null, mine ? field(settings, "api_base") : false),
@@ -1763,8 +1827,10 @@ const cmd_check = (output: Output, args: Namespace): Cmd =>
       const key = yield* providers.api_key(env)
       output.out(`Freehand ${agent.VERSION} check: ${prov_name} at ${base}\n`)
       let slugs: Array<string> = []
-      if (prov_name === providers.COPILOT) return unported(31, "the Copilot model list")
-      const listed = yield* Effect.result(session.refresh_models(key ?? "", base, prov_name))
+      const listing: Effect.Effect<Array<Dict>, unknown, Services> = prov_name === providers.COPILOT
+        ? ui.copilot_models
+        : session.refresh_models(key ?? "", base, prov_name)
+      const listed = yield* Effect.result(listing)
       if (listed._tag === "Success") {
         slugs = listed.success.filter((m) => truthy(field(m, "slug"))).map((m) => py_str(m.slug))
         report(slugs.length > 0, `${slugs.length} models listed (sample: ${slugs.slice(0, 6).join(", ") || "none"})`)
@@ -2557,10 +2623,16 @@ const sigint: Effect.Effect<void> = Effect.callback<void>((resume) => {
   })
 })
 
+export const COPILOT_ADAPTER = "_copilot-adapter"
+
+const adapter = Effect.as(copilot_bridge.main, 0)
+
 if (import.meta.main) {
   const keep_alive = setInterval(() => {}, 2_147_483_647)
+  const argv = process.argv.slice(2)
   const fiber = Effect.runFork(
-    program(process.argv.slice(2)).pipe(
+    (argv[0] === COPILOT_ADAPTER ? adapter : program(argv)).pipe(
+      Effect.provideService(copilot.Adapter, [...session.own_argv(), COPILOT_ADAPTER]),
       Effect.provideService(ui.Sigint, sigint),
       Effect.provideService(auth.GoogleCredentials, google.make()),
       Effect.provideService(HttpClient.TracerPropagationEnabled, false),

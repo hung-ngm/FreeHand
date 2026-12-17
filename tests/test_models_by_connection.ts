@@ -1,10 +1,12 @@
 import { expect, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as connections from "../src/freehand/connections.ts"
+import * as copilot from "../src/freehand/runtime/copilot.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import * as ui from "../src/freehand/ui.ts"
 import { add, type Answer, by_host, fake, in_web, item, post, state } from "./connections.ts"
+import { answering } from "./copilot_fakes.ts"
 import { signed_in_store } from "./fakes.ts"
 import { freehand_home, in_tmp } from "./headless.ts"
 import { call, create, type Served } from "./web.ts"
@@ -132,13 +134,18 @@ it.live("test_activating_the_active_connection_with_a_model_keeps_the_model", ()
       expect((yield* session.new_config(s.hub.cwd, { interactive: true })).model).toBe("d-three")
     })))
 
+const no_copilot_models = answering(
+  `send({ result: { status: { authenticated: true, login: "octocat" }, models: [] } })`
+)
+
 it.live("test_current_is_the_providers_default_model_when_the_profile_has_none", () =>
-  served(() => Response.json({ data: [] }), (s, _asked, tmp_path) =>
+  Effect.provideService(served(() => Response.json({ data: [] }), (s, _asked, tmp_path) =>
     Effect.gen(function*() {
       yield* signed_in_store(freehand_home(tmp_path))
       const [a] = yield* two_connections(s)
       for (
         const [config, extra] of [
+          [{ provider: "copilot" }, {}],
           [{ provider: "openai-responses", auth: "chatgpt" }, {}],
           [{ provider: "anthropic", api_base: "https://api.anthropic.com" }, { key: "fixture-p" }]
         ] as const
@@ -151,7 +158,8 @@ it.live("test_current_is_the_providers_default_model_when_the_profile_has_none",
         expect(got.data.current).toBe(live)
         expect((yield* post(s, { operation: "activate", id: a })).status).toBe(200)
       }
-    })))
+      expect(no_copilot_models.received().map((r) => r.operation)).toContain("models")
+    })), copilot.Adapter, no_copilot_models.argv))
 
 it.live("test_a_keyless_openai_chat_connection_lists_but_is_not_ready", () =>
   served(by_host({ "localhost:8000": ["qwen-local", "qwen-big"] }), (s) =>
