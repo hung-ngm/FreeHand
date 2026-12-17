@@ -101,8 +101,8 @@ it.effect("test_a_gateway_or_a_local_server_needs_no_credentials", () =>
     at_home(
       tmp_path,
       Effect.gen(function*() {
-        expect(yield* session.credentials_problem({ provider: "openai-responses", api_base: "http://127.0.0.1:4000/v1" }))
-          .toBe(null)
+        const gateway = { provider: "openai-responses", api_base: "http://127.0.0.1:4000/v1" }
+        expect(yield* session.credentials_problem(gateway)).toBe(null)
         expect(yield* session.credentials_problem({ provider: "openai-chat", api_base: "http://127.0.0.1:11434/v1" }))
           .toBe(null)
         expect(yield* session.credentials_problem({ provider: "openai-responses", auth: "none" })).toBe(null)
@@ -305,7 +305,9 @@ describe("test_print_mode_resume_gets_a_full_max_turns_budget", () => {
     it.effect(String(previous_calls), () =>
       in_tmp((tmp_path) =>
         Effect.gen(function*() {
-          const script = Array.from({ length: previous_calls - 1 }, (_, i) => [call("bash", i + 1, { command: "true" })])
+          const script = Array.from({ length: previous_calls - 1 }, (_, i) => [
+            call("bash", i + 1, { command: "true" })
+          ])
           script.push([say("first done")], [call("bash", previous_calls, { command: "true" })], [say("second done")])
           const srv = new FakeResponses(script)
           yield* at_home(tmp_path, session.save_setting("api_base", srv.url))
