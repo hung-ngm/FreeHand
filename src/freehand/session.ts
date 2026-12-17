@@ -4,7 +4,8 @@ import * as Data from "effect/Data"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
-import type * as HttpClient from "effect/http/HttpClient"
+import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Option from "effect/Option"
 import * as ChildProcess from "effect/process/ChildProcess"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
@@ -15,6 +16,8 @@ import * as mcp from "./mcp.ts"
 import * as modelmetadata from "./modelmetadata.ts"
 import PROMPT_TEXT from "./prompt.md" with { type: "text" }
 import * as connections from "./connections.ts"
+import * as ui from "./ui.ts"
+import type * as workbench from "./workbench.ts"
 import * as exporter from "./export.ts"
 import { Agent, type AgentServices, base_model, DEFAULT_CONFIG } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
@@ -26,17 +29,22 @@ import {
   exception_str,
   field,
   float_,
+  format_fixed,
   getenv,
+  group_thousands,
   isDict,
   json_error,
   loads,
   path_join,
   pure_path,
   py_eq,
+  py_equal,
   py_float,
   py_head,
+  py_int,
   py_len,
   py_or,
+  py_repr,
   py_split,
   py_str,
   py_strip,
@@ -491,7 +499,7 @@ export const credentials_problem = (cfg: Dict): Effect.Effect<string | null, nev
     if (name === providers.COPILOT) return unported(31, "the GitHub Copilot sign-in check")
     const mode = py_str(py_or(field(cfg, "auth"), "auto"))
     const env = py_str(py_or(providers.key_env(cfg, prov), ""))
-    if (mode === "google") return unported(27, "the Google sign-in check")
+    if (mode === "google") return yield* auth.google_problem
     if (mode === "none" || name === providers.CHAT) return null
     if (rstrip(py_str(py_or(field(cfg, "api_base"), prov.api_base)), "/") !== rstrip(prov.api_base, "/")) return null
     if (name === providers.RESPONSES && (mode === "auto" || mode === "chatgpt")) {
@@ -517,10 +525,13 @@ export const refresh_models = (
   timeout = 60
 ): Effect.Effect<Array<Dict>, auth.HTTPError | auth.RequestFailed, FileSystem.FileSystem | HttpClient.HttpClient> =>
   Effect.gen(function*() {
-    if (provider === providers.ANTHROPIC) return unported(27, "the Anthropic model list")
+    let models: Array<Dict>
+    if (provider === providers.ANTHROPIC) {
+      models = yield* anthropic_models(token, api_base, timeout)
+    } else {
     const data = dict_or_empty(yield* auth.get_json(`${rstrip(api_base, "/")}/models`, token, timeout))
     const listed = field(data, "models")
-    const models: Array<Dict> = truthy(listed) && Array.isArray(listed)
+    models = truthy(listed) && Array.isArray(listed)
       ? listed.filter(isDict)
       : (Array.isArray(data.data) ? data.data : []).filter(isDict).map((m) => ({
         slug: field(m, "id"),
@@ -533,6 +544,7 @@ export const refresh_models = (
           field(dict_or_empty(py_or(field(m, "top_provider"), {})), "context_length")
         ].find(truthy) ?? field(dict_or_empty(py_or(field(m, "top_provider"), {})), "context_length")
       }))
+    }
     const home = yield* auth.home
     yield* Effect.scoped(Effect.gen(function*() {
       yield* _settings_lock
@@ -553,6 +565,325 @@ export const refresh_models = (
       yield* _atomic_write_json(path_join(home, "models.json"), cache)
     }))
     return models
+  })
+
+const anthropic_models = (
+  token: string,
+  api_base: string,
+  timeout: number
+): Effect.Effect<Array<Dict>, auth.HTTPError | auth.RequestFailed, HttpClient.HttpClient> =>
+  Effect.gen(function*() {
+    const client = yield* providers.anthropic_client(token, api_base, auth.USER_AGENT)
+    const base = api_base.endsWith("/") ? api_base : `${api_base}/`
+    const http = yield* HttpClient.HttpClient
+    const response = yield* http.execute(
+      HttpClientRequest.get(`${base}v1/models?limit=1000`).pipe(HttpClientRequest.setHeaders(client.headers))
+    ).pipe(Effect.mapError(() => new auth.RequestFailed({ exception: "APIConnectionError" })))
+    const raw = yield* response.text.pipe(Effect.orElseSucceed(() => ""))
+    if (response.status < 200 || response.status >= 300) {
+      return yield* new auth.HTTPError({ code: response.status, body: raw })
+    }
+    let data: unknown
+    try {
+      data = loads(raw)
+    } catch {
+      return yield* new auth.RequestFailed({ exception: "APIResponseValidationError" })
+    }
+    const listed = isDict(data) && Array.isArray(data.data) ? data.data : []
+    return listed.filter(isDict).map((m) => ({
+      slug: field(m, "id"),
+      display_name: field(m, "display_name"),
+      context_window: field(m, "max_input_tokens"),
+      visibility: "list"
+    }))
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: Duration.seconds(timeout),
+      orElse: () => Effect.fail(new auth.RequestFailed({ exception: "APITimeoutError" }))
+    })
+  )
+
+export const service_places = (service: string): Effect.Effect<Record<string, string>> =>
+  Effect.gen(function*() {
+    const preset = Object.hasOwn(SERVICES, service) ? SERVICES[service]! : {}
+    const places: Record<string, string> = {}
+    const vendor: Record<string, ReadonlyArray<string>> = {
+      region: ["AWS_REGION", "AWS_DEFAULT_REGION"],
+      project: ["GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT"]
+    }
+    for (const [, place] of py_str(py_or(field(preset, "api_base"), "")).matchAll(/\{(\w+)\}/g)) {
+      let value = ""
+      for (const name of vendor[place!] ?? []) {
+        const set = py_strip((yield* getenv(name)) ?? "")
+        if (fullmatch(PLACES[place!]![0], set)) {
+          value = set
+          break
+        }
+      }
+      places[place!] = value || py_str(py_or(field(preset, place!), ""))
+    }
+    return places
+  })
+
+const fullmatch = (pattern: RegExp, text: string): boolean => new RegExp(`^(?:${pattern.source})$`).test(text)
+
+export const place_problem = (place: string, value: string): string | null => {
+  const [pattern, what] = PLACES[place]!
+  if (!value) return `Enter ${what}.`
+  return fullmatch(pattern, value) ? null : `${py_repr(value)} is not ${what}.`
+}
+
+export class PlaceError extends Data.TaggedError("PlaceError")<{ readonly message: string }> {}
+
+export const service_settings = (
+  service: string,
+  places: Record<string, string> | null = null,
+  model: string | null = null
+): Effect.Effect<Dict, PlaceError> =>
+  Effect.gen(function*() {
+    const preset = Object.hasOwn(SERVICES, service) ? SERVICES[service]! : {}
+    if (!truthy(field(preset, "api_base"))) return {}
+    let base = py_str(preset.api_base)
+    for (const [place, offered] of Object.entries(yield* service_places(service))) {
+      const value = py_strip(py_str(py_or(places?.[place], offered)))
+      const problem = place_problem(place, value)
+      if (problem) return yield* new PlaceError({ message: problem })
+      base = base.replaceAll("{" + place + "}", value)
+    }
+    const out: Dict = { api_base: base }
+    for (const k of ["api_key_env", "model", "auth"]) if (Object.hasOwn(preset, k)) out[k] = preset[k]
+    if (model) out.model = model
+    return out
+  })
+
+export const set_default_provider = (
+  name: string,
+  extra: Dict | null = null
+): Effect.Effect<Array<string>, SettingsError | workbench.WorkbenchError, FileSystem.FileSystem> =>
+  Effect.scoped(Effect.gen(function*() {
+    yield* _settings_lock
+    const data = yield* read_settings
+    const [updated, dropped] = yield* connections.switch_provider(data, name, extra ?? {})
+    yield* write_settings(updated)
+    return dropped
+  }))
+
+const is_num = (value: unknown): value is number => typeof value === "number"
+
+export const sync_catalog = (
+  url: string | null = null,
+  timeout = 15.0
+): Effect.Effect<number, auth.HTTPError | auth.RequestFailed, FileSystem.FileSystem | HttpClient.HttpClient> =>
+  Effect.gen(function*() {
+    const settings = yield* load_settings
+    const target = url !== null
+      ? url
+      : Object.hasOwn(settings, "model_catalog_url") ? settings.model_catalog_url : DEFAULT_CATALOG_URL
+    if (!truthy(target)) return 0
+    const raw = yield* auth.get_json(py_str(target), null, timeout)
+    if (!isDict(raw)) return 0
+    const updates: Record<string, Dict> = modelmetadata.build(raw)
+    const efforts = modelmetadata.build_efforts(raw)
+    for (const prov of Object.values(raw)) {
+      const models = isDict(prov) ? prov.models : undefined
+      if (!isDict(models)) continue
+      for (const [slug, info] of Object.entries(models)) {
+        if (!isDict(info)) continue
+        const entry: Dict = {}
+        if (truthy(field(info, "name"))) entry.display_name = py_str(info.name)
+        const cost = isDict(info.cost) ? info.cost : null
+        if (cost && is_num(cost.input) && is_num(cost.output)) {
+          const inp = float_(cost.input / 1e6)
+          const out = float_(cost.output / 1e6)
+          const cr = float_((is_num(cost.cache_read) ? cost.cache_read : 0.0) / 1e6)
+          const cw = is_num(cost.cache_write) ? float_(cost.cache_write / 1e6) : inp
+          entry.pricing = { input: inp, cached_input: cr, cache_write: cw, output: out }
+        }
+        if (Object.keys(entry).length) {
+          for (const key of new Set([slug, slug.slice(slug.lastIndexOf("/") + 1)])) {
+            updates[key] = { ...updates[key], ...entry }
+          }
+        }
+      }
+    }
+    if (!Object.keys(updates).length) return 0
+    const home = yield* auth.home
+    yield* Effect.scoped(Effect.gen(function*() {
+      yield* _settings_lock
+      const cache = yield* models_cache
+      const known = isDict(cache.models) ? cache.models : {}
+      for (const [slug, entry] of Object.entries(updates)) {
+        const prev = isDict(known[slug]) ? known[slug] as Dict : {}
+        known[slug] = { ...prev, ...entry }
+      }
+      const now = float_((yield* Clock.currentTimeMillis) / 1000)
+      yield* _atomic_write_json(path_join(home, "models.json"), {
+        fetched: now,
+        catalog_synced: now,
+        models: known,
+        efforts: Object.keys(efforts).length ? efforts : py_or(field(cache, "efforts"), {})
+      })
+    }))
+    return Object.keys(updates).length
+  })
+
+export const models_stale: Effect.Effect<boolean, never, FileSystem.FileSystem> = Effect.gen(function*() {
+  const fetched = py_float(py_or(field(yield* models_cache, "fetched"), 0))
+  return (yield* Clock.currentTimeMillis) / 1000 - fetched > MODELS_TTL_S
+})
+
+export const model_metadata = (
+  model: string,
+  cache: Dict | null = null
+): Effect.Effect<Dict, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const known = cache ?? dict_or_empty(py_or(field(yield* models_cache, "models"), {}))
+    const own = modelmetadata.lookup(model)
+    const metadata = Object.keys(own).length ? own : modelmetadata.lookup(base_model(model))
+    Object.assign(metadata, modelmetadata.clean(Object.hasOwn(known, model) ? known[model] : undefined))
+    const window = yield* context_window(model, known)
+    if (window) metadata.context_window = window
+    return modelmetadata.clean(metadata)
+  })
+
+export class TrashRefused extends Data.TaggedError("TrashRefused")<{ readonly message: string }> {}
+
+export const trash = (d: string): Effect.Effect<string, TrashRefused, FileSystem.FileSystem> =>
+  Effect.scoped(Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    yield* fs.makeDirectory(path_join(d, ".state"), { recursive: true }).pipe(Effect.orDie)
+    yield* auth._take_lock(fs, path_join(d, ".state/session.pid"), Effect.fail(new TrashRefused({
+      message: "the model is working in that session in another Freehand; stop it there first"
+    })), false)
+    return yield* _move_to_trash(d)
+  }))
+
+export const _move_to_trash = (d: string): Effect.Effect<string, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const name = d.slice(d.lastIndexOf("/") + 1)
+    const parent = path_join(yield* auth.home, "trash")
+    let target = path_join(parent, name)
+    yield* fs.makeDirectory(parent, { recursive: true }).pipe(Effect.orDie)
+    if (yield* fs.exists(target).pipe(Effect.orElseSucceed(() => false))) {
+      target = path_join(parent, `${name}-${Math.floor((yield* Clock.currentTimeMillis) / 1000)}`)
+    }
+    const marker = path_join(d, TRASHED_AT)
+    yield* fs.writeFile(marker, new Uint8Array(), { flag: "a" }).pipe(Effect.orDie)
+    const now = new Date(yield* Clock.currentTimeMillis)
+    yield* fs.utimes(marker, now, now).pipe(Effect.ignore)
+    yield* fs.rename(d, target).pipe(Effect.orDie)
+    return target
+  })
+
+export const export_markdown = (
+  d: string,
+  max_output_lines = 60
+): Effect.Effect<string, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const s = yield* info(d)
+    const meta = isDict(s.meta) && truthy(s.meta) ? s.meta : {}
+    let cfg: Dict = {}
+    const config_text = yield* fs.readFileString(path_join(d, "config.json")).pipe(Effect.orElseSucceed(() => null))
+    try {
+      const parsed = config_text === null ? {} : loads(config_text)
+      if (isDict(parsed)) cfg = parsed
+    } catch {
+      cfg = {}
+    }
+    const name = d.slice(d.lastIndexOf("/") + 1)
+    const out = [
+      `# ${py_str(py_or(field(s, "title"), name))}`,
+      "",
+      `Freehand session \`${name}\` · ${py_str(field(s, "cwd"))} · ` +
+        `${py_str(Object.hasOwn(cfg, "provider") ? cfg.provider : "openai-responses")} ` +
+        `${py_str(field(cfg, "model"))} · ` +
+        `started ${py_str(field(s, "created"))}`,
+      ""
+    ]
+    const fence = "````"
+    let open_console = false
+    const known = yield* exporter._known_calls(d)
+    const calls = new Map<string, Dict>()
+    for (const [key, value] of known) if (isDict(value)) calls.set(key, value)
+    const text = yield* fs.readFileString(path_join(d, "log/journal.jsonl")).pipe(Effect.orElseSucceed(() => ""))
+    for (const raw of splitlines(text)) {
+      let ev: unknown
+      try {
+        ev = loads(raw)
+      } catch {
+        continue
+      }
+      if (!isDict(ev)) continue
+      const kind = field(ev, "kind")
+      if (open_console && ["user", "assistant", "tool_call", "transcript_edit", "interrupt"].includes(kind as string)) {
+        out.push(fence, "")
+        open_console = false
+      }
+      if (kind === "user" && !truthy(field(ev, "context_only"))) {
+        const said = exporter.user_text(py_str(field(ev, "text", "")))
+        out.push("## You" + (truthy(field(ev, "queued")) ? " (queued while the model worked)" : ""), "", said, "")
+      } else if (kind === "user") {
+        out.push("## You (shared)", "", `${fence}text`, py_str(field(ev, "text", "")), fence, "")
+      } else if (kind === "assistant" && truthy(field(ev, "text"))) {
+        out.push("## Model", "", py_str(ev.text), "")
+      } else if (kind === "tool_call") {
+        const args = exporter._args(py_str(py_or(field(ev, "args"), "")), calls)
+        if (field(ev, "tool") === "bash") {
+          out.push(`${fence}console`, `$ ${py_str(field(args, "command", ""))}`)
+          open_console = true
+        } else if (field(ev, "tool") === "apply_patch") {
+          out.push(`${fence}diff`, py_strip(py_str(field(args, "patch", ""))), fence, "")
+        } else if (field(ev, "tool") === "finish") {
+          out.push(`**Finished:** ${py_str(field(args, "summary", ""))}`, "")
+        } else {
+          out.push(`\`${py_str(field(ev, "tool"))}\` ${dumps(args)}`, "")
+        }
+      } else if (kind === "tool_result" && field(ev, "tool") === "bash") {
+        if (!open_console) out.push(`${fence}console`)
+        let output = ""
+        const read = yield* fs.readFile(py_str(field(ev, "output"))).pipe(Effect.orElseSucceed(() => null))
+        if (read !== null) {
+          const whole = utf8_decode(read, "replace")
+          const cut = whole.indexOf("\n")
+          output = cut >= 0 ? whole.slice(cut + 1) : whole
+        }
+        let body = splitlines(output.replace(/\n+$/, ""))
+        if (body.length > max_output_lines) {
+          const half = Math.floor(max_output_lines / 2)
+          body = [...body.slice(0, half), `… ${body.length - max_output_lines} lines …`,
+            ...body.slice(body.length - (Math.floor(-max_output_lines / 2) * -1))]
+        }
+        const status = truthy(field(ev, "killed")) ? "killed (timeout)" : `exit ${py_str(field(ev, "exit_code"))}`
+        out.push(...body, `[${status}, ${py_str(field(ev, "duration_s"))}s]`, fence, "")
+        open_console = false
+      } else if (kind === "transcript_edit" && truthy(field(ev, "viewed"))) {
+        out.push(`> ◉ The model viewed ${ui.viewed_note(ev.viewed as Array<Dict>)}`, "")
+      } else if (kind === "transcript_edit") {
+        const who = field(ev, "when") === "between turns" ? "You edited" : "The model edited"
+        const note = ui.edit_note({ ...ev, before: field(ev, "items_before"), after: field(ev, "items_after") })
+        out.push(`> ↺ ${who} the context: ${note}`, "")
+      } else if (kind === "interrupt") {
+        out.push("> ⏹ interrupted", "")
+      }
+    }
+    if (open_console) out.push(fence, "")
+    if (truthy(meta)) {
+      const m = meta
+      const get = (k: string) => Object.hasOwn(m, k) ? m[k] : 0
+      const cached = truthy(field(m, "input_tokens"))
+        ? 100 * py_float(get("cached_tokens")) / py_float(m.input_tokens)
+        : 0
+      const cost = (Object.hasOwn(m, "cost_known") ? truthy(m.cost_known) : true)
+        ? `$${format_fixed(py_float(get("cost_usd")), 2)} at API prices`
+        : "cost unknown"
+      out.push("---", "", `${py_str(get("model_calls"))} model calls · ` +
+        `${py_str(get("tool_calls"))} tool calls · input ` +
+        `${group_thousands(py_int(get("input_tokens")))} tokens (${format_fixed(cached, 0)}% cached) · output ` +
+        `${group_thousands(py_int(get("output_tokens")))} · ` + cost, "")
+    }
+    return out.join("\n")
   })
 
 export const new_config = (
@@ -841,18 +1172,6 @@ export const auto_title = (d: string): Effect.Effect<string | null, never, Agent
     return title
   })
 
-const same = (a: unknown, b: unknown): boolean => {
-  if (Array.isArray(a) || Array.isArray(b)) {
-    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => same(x, b[i]))
-  }
-  if (isDict(a) || isDict(b)) {
-    if (!isDict(a) || !isDict(b)) return false
-    const keys = Object.keys(a)
-    return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && same(a[k], b[k]))
-  }
-  return py_eq(a ?? null, b ?? null)
-}
-
 export const save_session_setting = (
   config: Dict,
   key: string,
@@ -864,8 +1183,8 @@ export const save_session_setting = (
     if (truthy(field(data, "active_connection")) && !py_eq(field(config, "connection_id"), data.active_connection)) {
       return
     }
-    if (!same(field(config, "gateway"), field(data, "gateway"))) return
-    if (!truthy(field(config, "gateway")) && !same(connections.identity(config), connections.identity(data))) return
+    if (!py_equal(field(config, "gateway"), field(data, "gateway"))) return
+    if (!truthy(field(config, "gateway")) && !py_equal(connections.identity(config), connections.identity(data))) return
     data[key] = value
     sync_connection(data)
     yield* write_settings(data)

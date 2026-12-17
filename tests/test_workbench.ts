@@ -231,3 +231,73 @@ it.live("test_editor_argv_and_busy_folder_writes", client((s) =>
     c.busy = false
     expect(got.status).toBe(409)
   })))
+
+const record = (d: string, text: string, when = 1) =>
+  Effect.gen(function*() {
+    writeFileSync(join(d, "messages.json"), JSON.stringify([{ text, time: when }]))
+    yield* session.set_title(d, text)
+  })
+
+it.live("test_health_invalid_config_backup_and_no_model_calls", client((s) =>
+  Effect.gen(function*() {
+    writeFileSync(yield* session.settings_path, "{broken")
+    const data = (yield* get(s, "health")).data
+    expect([data.config_ok, Boolean(data.git)]).toEqual([false, true])
+    expect((yield* post(s, "/api/sessions", { project: null })).status).toBe(409)
+    const done = yield* bench_post(s, "repair-config", null, { confirm: true })
+    expect(done.status).toBe(200)
+    expect(read(String(done.data.backup))).toBe("{broken")
+    expect(yield* session.read_settings).toEqual({})
+    expect((yield* get(s, "health")).data.config_ok).toBe(true)
+    expect((yield* get(s, "usage")).data.items).toEqual([])
+    expect((yield* get(s, "tasks")).data.items).toEqual([])
+    expect((yield* get(s, "not-a-route")).status).toBe(409)
+  })))
+
+it.live("test_app_inbox_keeps_outcomes_and_usage_is_local", client((s) =>
+  Effect.gen(function*() {
+    const sid = yield* create(s, true)
+    const c = yield* s.hub.controller(sid)
+    yield* record(c.dir, "Failed task", 1)
+    c.emit({ type: "turn_end", status: "error" })
+    s.hub.controllers.delete(sid)
+    const rows = (yield* get(s, "tasks")).data.items as Array<Dict>
+    expect([rows[0]!.id, rows[0]!.status]).toEqual([sid, "error"])
+    expect(((yield* get(s, "usage")).data.items as Array<Dict>)[0]!.id).toBe(sid)
+  })))
+
+it.live("test_compaction_settings_defaults_validation_and_current_session", client((s) =>
+  Effect.gen(function*() {
+    const sid = yield* create(s)
+    const config = {
+      enabled: true,
+      threshold_tokens: 100000,
+      reserve_tokens: 16384,
+      keep_recent_tokens: 20000,
+      model_overrides: { "anthropic/claude-opus-5-5": { threshold_tokens: 150000 } }
+    }
+    const compaction = () => Effect.map(s.hub.controller(sid), (c) => c.agent.cfg.compaction as Dict)
+    expect((yield* compaction()).enabled).toBe(false)
+    expect((yield* bench_post(s, "advanced", null, { values: { compaction: config } })).status).toBe(200)
+    expect(((yield* get(s, "advanced")).data.values as Dict).compaction).toEqual(config)
+    expect((yield* session.new_config(s.hub.cwd, { interactive: true })).compaction).toEqual(config)
+    expect((yield* compaction()).enabled).toBe(false)
+    for (const value of [true, { enabled: "true" }, { threshold_tokens: -1 }, { model_overrides: { x: {} } }]) {
+      expect((yield* bench_post(s, "advanced", null, { values: { compaction: value } })).status).toBe(400)
+      expect((yield* post(s, `/api/sessions/${sid}/config`, { key: "compaction", value })).status).toBe(409)
+    }
+    const set = yield* post(s, `/api/sessions/${sid}/config`, { key: "compaction", value: config })
+    expect(set.status).toBe(200)
+    expect((set.data.state as Dict).compaction).toEqual(config)
+    const controller = yield* s.hub.controller(sid)
+    expect(JSON.parse(read(join(controller.dir, "config.json"))).compaction).toEqual(config)
+    controller.busy = true
+    yield* controller.configure("compaction", { enabled: false }).pipe(
+      Effect.ensuring(Effect.sync(() => {
+        controller.busy = false
+      }))
+    )
+    expect((controller.agent.cfg.compaction as Dict).enabled).toBe(true)
+    expect(controller.pending.compaction).toEqual({ enabled: false })
+    expect(controller.agent.meta.model_calls).toBe(0)
+  })))

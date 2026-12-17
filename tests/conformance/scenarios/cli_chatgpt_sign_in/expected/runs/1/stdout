@@ -1,0 +1,6 @@
+Signed in with ChatGPT as dev@example.com
+Using ChatGPT plan · Manage usage: https://chatgpt.com/settings/usage
+Access token: valid for <minutes> min (refreshed automatically)
+No API keys (`freehand login openai`, `freehand login anthropic`, or the environment).
+Provider of new sessions: openai-responses
+Credentials: <tmp>/home/.freehand/auth.json

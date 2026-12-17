@@ -1,0 +1,2 @@
+usage: freehand trace [-h] [--request REQUEST] [--verify] [-o OUTPUT] [id]
+freehand trace: error: argument --request: expected one argument

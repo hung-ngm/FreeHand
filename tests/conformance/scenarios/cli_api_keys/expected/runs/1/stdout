@@ -1,0 +1,4 @@
+Not signed in with ChatGPT (`freehand login`).
+No API keys (`freehand login openai`, `freehand login anthropic`, or the environment).
+Provider of new sessions: openai-responses
+Credentials: <tmp>/home/.freehand/auth.json

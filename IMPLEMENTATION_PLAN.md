@@ -731,7 +731,7 @@ workbench and its Git operations work.
 
 ### 27: Command line: sign-in, models and maintenance commands
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** `login`, `logout`, `status`, `models`, `sessions`, `trace`, `skills`, `stats`, `doctor`, `gc`, `update`
 and `check` work as today, including Google sign-in.
@@ -755,9 +755,9 @@ and `check` work as today, including Google sign-in.
 
 **Verify**
 
-- [ ] Translated tests for each of these modules pass.
-- [ ] Passes conformance (command line): each subcommand's output and exit code match Python's against fakes.
-- [ ] `bun run check:deps` still passes.
+- [x] Translated tests for each of these modules pass.
+- [x] Passes conformance (command line): each subcommand's output and exit code match Python's against fakes.
+- [x] `bun run check:deps` still passes.
 
 ### 28: Server: files, attachments, terminals and previews
 
@@ -863,6 +863,7 @@ through the daemon. Servers are still reached from bash and never become model t
 5. Port `ui.compaction_note` with the terminal's notes, then add the last check of the Python
    `test_with_summaries_off_a_fallback_waits_for_the_window_edge` to its twin in `tests/test_compaction.ts`; ticket 18
    left it out because it calls the terminal's note.
+6. Port `meter` and `brand` with `tests/test_meter.py`; ticket 27 left them because only the terminal draws them.
 
 **Verify**
 

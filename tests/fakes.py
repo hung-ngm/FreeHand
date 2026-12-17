@@ -71,7 +71,7 @@ class FakeResponses:
     returning one of those, for one request. Streams server-sent events when the request asks for it, otherwise
     returns one JSON response."""
 
-    def __init__(self, script, host="127.0.0.1"):
+    def __init__(self, script, host="127.0.0.1", models=None):
         self.script = list(script)
         self.requests: list[dict] = []
         self.raw_bodies: list[bytes] = []
@@ -82,6 +82,12 @@ class FakeResponses:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
+
+            def do_GET(self):
+                if models is None or self.path != "/models":
+                    self.send_error(501, f"Unsupported method ({self.command!r})")
+                    return
+                send_json(self, 200, {"object": "list", "data": [{"id": m, "object": "model"} for m in models]})
 
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))

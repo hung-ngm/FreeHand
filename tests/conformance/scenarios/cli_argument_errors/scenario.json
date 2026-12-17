@@ -1,0 +1,65 @@
+{
+ "provider": "responses",
+ "settings": {},
+ "script": [],
+ "invocations": [
+  {
+   "argv": [
+    "sessions",
+    "nope"
+   ]
+  },
+  {
+   "argv": [
+    "sessions",
+    "--limit",
+    "x"
+   ]
+  },
+  {
+   "argv": [
+    "trace",
+    "--request"
+   ]
+  },
+  {
+   "argv": [
+    "gc",
+    "--days",
+    "x"
+   ]
+  },
+  {
+   "argv": [
+    "login",
+    "--d"
+   ]
+  },
+  {
+   "argv": [
+    "check",
+    "--effort",
+    "max"
+   ]
+  },
+  {
+   "argv": [
+    "status",
+    "extra"
+   ]
+  },
+  {
+   "argv": [
+    "logout",
+    "-h"
+   ]
+  },
+  {
+   "argv": [
+    "models",
+    "--provider",
+    "nope"
+   ]
+  }
+ ]
+}

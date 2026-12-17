@@ -1,0 +1,4 @@
+usage: freehand sessions [-h] [--all] [--limit LIMIT] [-o OUTPUT] [--html]
+                         [-y]
+                         [{list,export,rm}] [id]
+freehand sessions: error: argument --limit: invalid int value: 'x'

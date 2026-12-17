@@ -5,10 +5,13 @@ import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import type * as HttpClient from "effect/http/HttpClient"
+import * as control from "../src/freehand/control.ts"
+import * as exporting from "../src/freehand/export.ts"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as c from "../src/freehand/runtime/compaction.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
+import * as ui from "../src/freehand/ui.ts"
 import { JsonEvents } from "../src/freehand/ui.ts"
 import { FakeAnthropic, FakeChat, text as anthropic_text } from "./fake_providers.ts"
 import { agent_layer, call, FakeResponses, make_session, say, transcript } from "./fakes.ts"
@@ -583,6 +586,25 @@ it.effect("test_fallback_summarizes_once_on_overflow_then_retries", () =>
       })
     )
   ))
+
+it.effect("test_compaction_notifications_survive_history_and_html_export", () =>
+  temporary((tmp_path) => {
+    const server = new FakeResponses([[say("checkpoint")], [say("finished")]])
+    return within(
+      tmp_path,
+      server.client,
+      Effect.gen(function*() {
+        const a = yield* agent(tmp_path, server.url)
+        expect((yield* a.run_turn(true))[0]).toBe("replied")
+        const messages = yield* control.history(a.h)
+        const event = messages.find((e) => e.type === "compaction")!
+        expect(event.note).toContain("Context compacted:")
+        expect(event.note).toContain("archived")
+        expect(yield* exporting.export_html(a.h)).toContain("Context compacted:")
+        expect(ui.compaction_note({ error: "summary failed" })).toBe("Context compaction skipped: summary failed")
+      })
+    )
+  }))
 
 it.effect("test_headless_events_and_main_request_baseline_follow_compaction", () =>
   temporary((tmp_path) => {

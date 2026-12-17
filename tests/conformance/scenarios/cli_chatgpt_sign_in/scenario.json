@@ -1,0 +1,28 @@
+{
+ "provider": "responses",
+ "settings": {},
+ "script": [],
+ "sign_in": {},
+ "invocations": [
+  {
+   "argv": [
+    "status"
+   ]
+  },
+  {
+   "argv": [
+    "logout"
+   ]
+  },
+  {
+   "argv": [
+    "status"
+   ]
+  },
+  {
+   "argv": [
+    "logout"
+   ]
+  }
+ ]
+}

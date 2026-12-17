@@ -1,0 +1,43 @@
+{
+ "provider": "responses",
+ "settings": {
+  "api_base": "{api_base}",
+  "api_key_env": "OPENAI_API_KEY",
+  "model_catalog_url": null
+ },
+ "env": {
+  "OPENAI_API_KEY": "sk-conformance"
+ },
+ "script": [],
+ "invocations": [
+  {
+   "argv": [
+    "models"
+   ]
+  },
+  {
+   "argv": [
+    "models",
+    "--provider",
+    "anthropic"
+   ]
+  },
+  {
+   "argv": [
+    "models",
+    "--provider",
+    "openai-chat"
+   ]
+  },
+  {
+   "argv": [
+    "models",
+    "--sync"
+   ]
+  }
+ ],
+ "models": [
+  "gpt-6.1-sol",
+  "gpt-6-astra"
+ ]
+}

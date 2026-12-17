@@ -1,0 +1,7 @@
+Freehand <version> doctor (<platform>, <runtime>)
+  ✓ git              <host>
+  ✓ shell            <host>
+  ✓ credentials      configured
+  ✓ proxy            none
+  ✓ tools            editor=unset, clipboard=<host>, node=<host>
+  ✓ disk             0 B (empty)

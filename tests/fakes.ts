@@ -8,6 +8,7 @@ import * as BunPath from "@effect/platform-bun/BunPath"
 import * as Clock from "effect/Clock"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Digest from "effect/crypto/Digest"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import type * as Exit from "effect/Exit"
 import * as HttpClient from "effect/http/HttpClient"
@@ -96,9 +97,17 @@ export class FakeResponses {
   }
 }
 
+export const fake_jwt = (claims: Record<string, unknown>): string => {
+  const enc = (d: unknown) =>
+    btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(d)))).replaceAll("+", "-")
+      .replaceAll("/", "_").replace(/=+$/, "")
+  return `${enc({ alg: "none" })}.${enc(claims)}.sig`
+}
+
 interface FakeAuthOptions {
   readonly scope?: string
   readonly rotate_refresh_tokens?: boolean
+  readonly refresh_delay?: number
 }
 
 export class FakeAuth {
@@ -110,14 +119,20 @@ export class FakeAuth {
   readonly rotate_refresh_tokens: boolean
   readonly client: HttpClient.HttpClient
   refresh_error: string | null = null
+  nonce: string | null = null
   issued = 0
   valid_refresh = "refresh-0"
 
   constructor(options: FakeAuthOptions = {}) {
     this.scope = options.scope ?? "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
     this.rotate_refresh_tokens = options.rotate_refresh_tokens ?? false
+    const delay = Duration.seconds(options.refresh_delay ?? 0)
     this.client = HttpClient.make((request, url) =>
-      Effect.sync(() => HttpClientResponse.fromWeb(request, this.respond(request, url)))
+      Effect.sync(() => HttpClientResponse.fromWeb(request, this.respond(request, url))).pipe(
+        Effect.tap(() =>
+          Effect.sleep(request.method === "POST" && url.pathname.endsWith("/token") ? delay : Duration.zero)
+        )
+      )
     )
   }
 
@@ -155,6 +170,14 @@ export class FakeAuth {
     return send_json(200, {
       access_token: `access-${this.issued}`,
       refresh_token: `refresh-${this.issued}`,
+      id_token: fake_jwt({
+        iss: this.url,
+        aud: this.client_id,
+        sub: "user-1",
+        email: "dev@example.com",
+        nonce: this.nonce,
+        exp: Date.now() / 1000 + 3600
+      }),
       token_type: "Bearer",
       expires_in: 3600,
       scope: this.scope

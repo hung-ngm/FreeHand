@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest"
 import { execFileSync } from "node:child_process"
 import { mkdirSync } from "node:fs"
+import { connect } from "node:net"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import type * as Scope from "effect/Scope"
@@ -104,3 +105,15 @@ export const live_project = (
         yield* body(yield* start(cwd))
       })).pipe(Effect.provide(cli_layer(tmp_path)))
     ))
+
+export const raw_status = (port: number, request: string): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const socket = connect(port, "127.0.0.1", () => socket.write(request))
+    let got = ""
+    socket.on("data", (chunk) => {
+      got += chunk.toString("utf8")
+      socket.destroy()
+    })
+    socket.on("close", () => resolve(got.split("\r\n", 1)[0]!))
+    socket.on("error", reject)
+  })

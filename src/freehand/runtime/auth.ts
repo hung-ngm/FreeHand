@@ -1,12 +1,18 @@
+import { BunHttpServer } from "@effect/platform-bun"
+import * as Cause from "effect/Cause"
 import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
 import * as Data from "effect/Data"
+import * as Deferred from "effect/Deferred"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
 import type * as HttpClientError from "effect/http/HttpClientError"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
+import * as HttpServerRequest from "effect/http/HttpServerRequest"
+import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Option from "effect/Option"
 import type * as PlatformError from "effect/PlatformError"
 import * as Predicate from "effect/Predicate"
@@ -17,6 +23,7 @@ import {
   type Dict,
   dict_of,
   dumps,
+  expanduser,
   field,
   float_,
   getenv,
@@ -50,6 +57,7 @@ export const TERMINAL_REFRESH_ERRORS: ReadonlySet<unknown> = new Set([
   "refresh_token_reused"
 ])
 export const LOCK_STALE_S = 120
+const UNOWNED_LOCK_MS = 1000
 const LOCK_POLL = Duration.millis(50)
 const NOT_SIGNED_IN = "not signed in with ChatGPT; run `freehand login`"
 
@@ -194,7 +202,7 @@ export const _lock_state = (
     if (pid > 0 && !live_owner_expires) return "held"
     const mtime = Option.getOrUndefined(info.value.mtime)
     const age = (yield* Clock.currentTimeMillis) - (mtime?.getTime() ?? Number.POSITIVE_INFINITY)
-    return age > LOCK_STALE_S * 1000 ? "stale" : "held"
+    return age > (pid > 0 ? LOCK_STALE_S * 1000 : UNOWNED_LOCK_MS) ? "stale" : "held"
   })
 
 export const _take_lock = <E>(
@@ -286,6 +294,31 @@ export class Store {
       for (const [name, value] of Object.entries(keys)) if (typeof value === "string" && value) out[name] = value
       return out
     })
+  }
+
+  host_id(): Effect.Effect<string, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const fs = yield* FileSystem.FileSystem
+      const path = path_join(this.root, "host_id")
+      const text = yield* fs.readFileString(path).pipe(Effect.orElseSucceed(() => null))
+      if (text !== null && text.trim().startsWith("urn:uuid:")) return text.trim()
+      const value = `urn:uuid:${crypto.randomUUID()}`
+      yield* this._write_private(path, value + "\n")
+      return value
+    })
+  }
+
+  set_api_key(name: string, value: string | null): Effect.Effect<boolean, LoadError, FileSystem.FileSystem> {
+    return this._locked(Effect.gen({ self: this }, function*() {
+      const data = yield* this.load()
+      const keys = isDict(data.api_keys) ? data.api_keys : {}
+      if (value === null && !Object.hasOwn(keys, name)) return false
+      if (value === null) delete keys[name]
+      else keys[name] = value
+      data.api_keys = keys
+      yield* this.save(data)
+      return true
+    }))
   }
 
   _locked<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R | FileSystem.FileSystem> {
@@ -393,14 +426,307 @@ const _apply_token_response = (acct: Dict, response: unknown): Effect.Effect<voi
   })
 
 export const GOOGLE_INSTALL = "Vertex AI needs Google's sign-in library: pip install 'freehand-ai[vertex]'"
+export const GOOGLE_LOGIN = "Not signed in to Google Cloud. Run `gcloud auth application-default login`."
+export const GOOGLE_SCOPES = ["https://www.googleapis.com/auth/cloud-platform"] as const
 
 export interface GoogleSignIn {
+  readonly installed: boolean
   readonly token: (force_refresh: boolean) => Effect.Effect<string, NeedLogin | AuthError>
 }
 
 export const GoogleCredentials = Context.Reference<GoogleSignIn>("freehand/auth/GoogleCredentials", {
-  defaultValue: () => ({ token: () => Effect.fail(new NeedLogin({ message: GOOGLE_INSTALL })) })
+  defaultValue: () => ({ installed: false, token: () => Effect.fail(new NeedLogin({ message: GOOGLE_INSTALL })) })
+})
+
+const _is_file = (fs: FileSystem.FileSystem, path: string): Effect.Effect<boolean> =>
+  fs.stat(path).pipe(Effect.map((info) => info.type === "File"), Effect.orElseSucceed(() => false))
+
+export const google_credentials_file: Effect.Effect<string | null, never, FileSystem.FileSystem> = Effect.gen(
+  function*() {
+    const named = yield* getenv("GOOGLE_APPLICATION_CREDENTIALS")
+    if (named) return pure_path(yield* expanduser(named))
+    const configured = yield* getenv("CLOUDSDK_CONFIG")
+    const root = configured || path_join(path_join(pure_path(yield* user_home), ".config"), "gcloud")
+    const found = path_join(root, "application_default_credentials.json")
+    return (yield* _is_file(yield* FileSystem.FileSystem, found)) ? found : null
+  }
+)
+
+export const google_installed: Effect.Effect<boolean> = Effect.map(
+  Effect.service(GoogleCredentials),
+  (google) => google.installed
+)
+
+export const google_problem: Effect.Effect<string | null, never, FileSystem.FileSystem> = Effect.gen(function*() {
+  if (!(yield* google_installed)) return GOOGLE_INSTALL
+  const file = yield* google_credentials_file
+  if ((yield* getenv("GOOGLE_APPLICATION_CREDENTIALS")) && !(yield* _is_file(yield* FileSystem.FileSystem, file!))) {
+    return `GOOGLE_APPLICATION_CREDENTIALS names ${file}, which does not exist.`
+  }
+  return file ? null : GOOGLE_LOGIN
 })
 
 export const google_token = (force_refresh = false): Effect.Effect<string, NeedLogin | AuthError> =>
   Effect.flatMap(Effect.service(GoogleCredentials), (google) => google.token(force_refresh))
+
+export const AGENT_NAME = "Freehand"
+export const DYNAMIC_CLIENT_ID = "dynamic_agent_client"
+export const SCOPE = `openid profile email offline_access resource.invoke ${PLAN_SCOPE}`
+export const CALLBACK_PATH = "/auth/callback"
+export const DEFAULT_PORT = 1455
+
+export const b64url = (data: Uint8Array): string => btoa(String.fromCharCode(...data)).replaceAll("+", "-")
+  .replaceAll("/", "_").replace(/=+$/, "")
+
+const token_urlsafe = (n: number): string => b64url(crypto.getRandomValues(new Uint8Array(n)))
+
+export const jwt_claims = (token: string): Effect.Effect<Dict, AuthError> =>
+  Effect.try({
+    try: () => {
+      const payload = token.split(".")[1]
+      if (payload === undefined) throw new Error("list index out of range")
+      const raw = atob(payload.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - payload.length % 4) % 4))
+      const claims = loads(new TextDecoder().decode(Uint8Array.from(raw, (c) => c.charCodeAt(0))))
+      if (!isDict(claims)) throw new Error("claims are not an object")
+      return claims
+    },
+    catch: (error) =>
+      new AuthError({ message: `malformed ID token (${error instanceof Error ? error.message : error})` })
+  })
+
+export const check_id_token = (id_token: string, client_id: string, nonce: string): Effect.Effect<Dict, AuthError> =>
+  Effect.gen(function*() {
+    const claims = yield* jwt_claims(id_token)
+    const aud = field(claims, "aud")
+    if (field(claims, "iss") !== (yield* auth_base)) {
+      return yield* new AuthError({ message: "ID token issuer does not match" })
+    }
+    if (!(Array.isArray(aud) ? aud : [aud]).includes(client_id)) {
+      return yield* new AuthError({ message: "ID token audience does not match the issued client ID" })
+    }
+    if (py_float(py_or(field(claims, "exp"), 0)) < (yield* _now) - 60) {
+      return yield* new AuthError({ message: "ID token has expired" })
+    }
+    if (field(claims, "nonce") !== nonce) {
+      return yield* new AuthError({ message: "ID token nonce does not match this sign-in" })
+    }
+    if (!truthy(field(claims, "sub"))) return yield* new AuthError({ message: "ID token has no subject" })
+    return claims
+  })
+
+const _page = (status: number, text: string): HttpServerResponse.HttpServerResponse =>
+  HttpServerResponse.text(
+    "<!doctype html><meta charset=utf-8><title>Freehand</title>" +
+      `<body style='font-family:system-ui;padding:3em'><p>${text}</p></body>`,
+    { status, contentType: "text/html; charset=utf-8" }
+  )
+
+const _callback = (
+  state: string,
+  port: number
+): Effect.Effect<{ readonly port: number; readonly result: Deferred.Deferred<Record<string, string>> }, never,
+  Scope.Scope> =>
+  Effect.gen(function*() {
+    const result = yield* Deferred.make<Record<string, string>>()
+    const listen = (at: number) =>
+      Effect.exit(BunHttpServer.make({ hostname: "127.0.0.1", port: at, disablePreemptiveShutdown: true }))
+    let started = yield* listen(port)
+    if (Exit.isFailure(started) && port !== 0) started = yield* listen(0)
+    if (Exit.isFailure(started)) return yield* Effect.die(Cause.squash(started.cause))
+    const server = started.value
+    const handler = Effect.gen(function*() {
+      const request = yield* HttpServerRequest.HttpServerRequest
+      const url = new URL(request.url, "http://127.0.0.1")
+      if (url.pathname !== CALLBACK_PATH) return _page(404, "Not found.")
+      let q: Record<string, string> = {}
+      for (const [k, v] of url.searchParams) if (v && !Object.hasOwn(q, k)) q[k] = v
+      if (q.state !== state) return _page(400, "This sign-in link does not match the pending Freehand sign-in.")
+      let page: HttpServerResponse.HttpServerResponse
+      if (q.error) page = _page(400, "ChatGPT was not connected. You can close this window.")
+      else if (!q.code) {
+        page = _page(400, "The callback did not contain an authorization code.")
+        q = { error: "missing_code" }
+      } else page = _page(200, "Signed in. You can close this window and return to the terminal.")
+      yield* Deferred.succeed(result, q)
+      return page
+    })
+    yield* Effect.forkScoped(server.serve(handler))
+    const address = server.address
+    return { port: address._tag === "UnixPathAddress" ? port : address.port, result }
+  })
+
+export interface LoginOptions {
+  readonly new_account?: boolean
+  readonly port?: number
+  readonly open_browser: (url: string) => Effect.Effect<void>
+  readonly notify?: (text: string) => void
+  readonly timeout?: number
+}
+
+const _urlencode = (params: Record<string, string>): string =>
+  Object.entries(params).map(([k, v]) => `${_quote_plus(k)}=${_quote_plus(v)}`).join("&")
+
+const _quote_plus = (text: string): string =>
+  Array.from(utf8_encode(text), (b) => {
+    const c = String.fromCharCode(b)
+    if (/[A-Za-z0-9_.~-]/.test(c)) return c
+    return c === " " ? "+" : "%" + b.toString(16).toUpperCase().padStart(2, "0")
+  }).join("")
+
+export const login = (
+  store: Store,
+  options: LoginOptions
+): Effect.Effect<readonly [Dict, boolean], AuthError, FileSystem.FileSystem | HttpClient.HttpClient> =>
+  Effect.gen(function*() {
+    const notify = options.notify ?? ((text: string) => console.log(text))
+    const host_id = yield* store.host_id()
+    const existing = options.new_account ? null : yield* Effect.orDie(store.active())
+    const reauth = existing !== null && truthy(field(existing, "client_id"))
+    const client_id = reauth ? py_str(existing!.client_id) : DYNAMIC_CLIENT_ID
+    const verifier = token_urlsafe(32)
+    const state = token_urlsafe(32)
+    const nonce = token_urlsafe(32)
+    const challenge = b64url(new Uint8Array(yield* Effect.promise(() =>
+      crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))
+    )))
+    const [result, redirect_uri] = yield* Effect.scoped(Effect.gen(function*() {
+      const cb = yield* _callback(state, options.port ?? DEFAULT_PORT)
+      const redirect_uri = `http://127.0.0.1:${cb.port}${CALLBACK_PATH}`
+      const params: Record<string, string> = {
+        client_id,
+        response_type: "code",
+        redirect_uri,
+        scope: SCOPE,
+        resource: RESOURCE,
+        state,
+        nonce,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        ext_agent_host_id: host_id
+      }
+      if (reauth) {
+        if (truthy(field(existing!, "email"))) params.login_hint = py_str(existing!.email)
+      } else params.agent_name_hint = AGENT_NAME
+      const url = `${yield* auth_base}/api/accounts/authorize?${_urlencode(params)}`
+      notify(`Continue with ChatGPT in your browser. If it does not open, visit:\n${url}`)
+      yield* Effect.forkScoped(options.open_browser(url))
+      const result = yield* Deferred.await(cb.result).pipe(
+        Effect.timeoutOrElse({
+          duration: Duration.seconds(options.timeout ?? 600),
+          orElse: () => Effect.fail(new AuthError({ message: "timed out waiting for the browser sign-in" }))
+        })
+      )
+      return [result, redirect_uri] as const
+    }))
+    if (result.error) {
+      return yield* new AuthError({ message: `ChatGPT sign-in was not completed (${result.error})` })
+    }
+    let issued = result.client_id
+    if (reauth) {
+      if (issued && issued !== client_id) {
+        return yield* new AuthError({
+          message: "the callback returned a different client ID than this registration; not saved"
+        })
+      }
+      issued = client_id
+    } else if (!issued || issued === DYNAMIC_CLIENT_ID) {
+      return yield* new AuthError({
+        message: "registration incomplete: the callback did not contain an issued client ID"
+      })
+    }
+    const token = dict_of(yield* post_form(`${yield* auth_base}/api/accounts/oauth/token`, {
+      grant_type: "authorization_code",
+      client_id: issued,
+      code: result.code!,
+      code_verifier: verifier,
+      redirect_uri,
+      resource: RESOURCE
+    }).pipe(Effect.catchTags({
+      HTTPError: (exc) => {
+        const code = error_code(exc.body)
+        return Effect.fail(new AuthError({
+          message: `code exchange failed (HTTP ${exc.code}, ${truthy(code) ? py_str(code) : "no error code"}); ` +
+            "run `freehand login` again"
+        }))
+      },
+      RequestFailed: (exc) => Effect.die(new Error(exc.exception))
+    })))
+    if (!truthy(field(token, "id_token"))) {
+      return yield* new AuthError({ message: "token response did not contain an ID token" })
+    }
+    const claims = yield* check_id_token(py_str(token.id_token), issued, nonce)
+    if (reauth && truthy(field(existing!, "subject")) && claims.sub !== existing!.subject) {
+      return yield* new AuthError({
+        message: "signed in as a different account; use `freehand login --new-account` to add it"
+      })
+    }
+    const data = yield* Effect.orDie(store.load())
+    const accounts = dict_of(data.accounts)
+    const sub = py_str(claims.sub)
+    const acct = isDict(accounts[sub]) ? accounts[sub] as Dict : {}
+    const first = !truthy(field(acct, "client_id"))
+    Object.assign(acct, {
+      subject: claims.sub,
+      email: field(claims, "email"),
+      issuer: field(claims, "iss"),
+      client_id: issued,
+      ext_agent_host_id: host_id
+    })
+    yield* _apply_token_response(acct, token)
+    accounts[sub] = acct
+    data.accounts = accounts
+    data.active = claims.sub
+    yield* store.save(data)
+    return [acct, first] as const
+  })
+
+export const logout = (store: Store): Effect.Effect<boolean, never, FileSystem.FileSystem | HttpClient.HttpClient> =>
+  Effect.gen(function*() {
+    const data = yield* Effect.orDie(store.load())
+    const acct = _active(data)
+    if (acct === null || !truthy(field(acct, "refresh_token"))) return true
+    let revoked = false
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const outcome = yield* Effect.gen(function*() {
+        const config = dict_of(yield* get_json(`${yield* auth_base}/.well-known/openid-configuration`))
+        if (!Object.hasOwn(config, "revocation_endpoint")) return "retry"
+        yield* post_form(py_str(config.revocation_endpoint), {
+          token: py_str(acct.refresh_token),
+          token_type_hint: "refresh_token",
+          client_id: py_str(_key(acct, "client_id"))
+        })
+        return "revoked"
+      }).pipe(
+        Effect.catchTags({
+          HTTPError: (exc) => Effect.succeed(exc.code < 500 ? "stop" : "retry"),
+          RequestFailed: () => Effect.succeed("retry")
+        })
+      )
+      if (outcome === "revoked") {
+        revoked = true
+        break
+      }
+      if (outcome === "stop") break
+      yield* Effect.sleep(Duration.seconds(attempt + 1))
+    }
+    _clear_tokens(acct)
+    yield* store.save(data)
+    return revoked
+  })
+
+export const list_models = (
+  token: string,
+  api_base: string = RESOURCE,
+  timeout = 5
+): Effect.Effect<Array<Dict>, HTTPError | RequestFailed, HttpClient.HttpClient> =>
+  Effect.map(get_json(`${rstrip(api_base, "/")}/models`, token, timeout), (raw) => {
+    const data = dict_of(raw)
+    if (Array.isArray(data.models)) {
+      return data.models.filter((m): m is Dict =>
+        isDict(m) && py_or(field(m, "visibility"), "list") === "list" && truthy(field(m, "slug"))
+      ).map((m) => ({ slug: field(m, "slug"), name: py_or(field(m, "display_name"), field(m, "slug")) }))
+    }
+    const listed = py_or(field(data, "data"), [])
+    return (Array.isArray(listed) ? listed : []).filter((m): m is Dict => isDict(m) && truthy(field(m, "id")))
+      .map((m) => ({ slug: m.id, name: m.id }))
+  })

@@ -1,0 +1,134 @@
+{
+ "provider": "responses",
+ "settings": {
+  "api_base": "{api_base}",
+  "api_key_env": "OPENAI_API_KEY"
+ },
+ "env": {
+  "OPENAI_API_KEY": "sk-conformance"
+ },
+ "script": [
+  [
+   {
+    "type": "message",
+    "id": "msg1",
+    "role": "assistant",
+    "status": "completed",
+    "content": [
+     {
+      "type": "output_text",
+      "text": "done here",
+      "annotations": []
+     }
+    ]
+   }
+  ]
+ ],
+ "invocations": [
+  {
+   "argv": [
+    "sessions"
+   ]
+  },
+  {
+   "argv": [
+    "trace"
+   ]
+  },
+  {
+   "argv": [
+    "-p",
+    "say done"
+   ]
+  },
+  {
+   "argv": [
+    "sessions"
+   ]
+  },
+  {
+   "argv": [
+    "sessions",
+    "--all"
+   ]
+  },
+  {
+   "argv": [
+    "sessions",
+    "export",
+    "{session}"
+   ]
+  },
+  {
+   "argv": [
+    "sessions",
+    "export",
+    "{session}",
+    "-o",
+    "out.md"
+   ]
+  },
+  {
+   "argv": [
+    "trace"
+   ]
+  },
+  {
+   "argv": [
+    "trace",
+    "{session}",
+    "--verify"
+   ]
+  },
+  {
+   "argv": [
+    "trace",
+    "{session}",
+    "--request",
+    "1"
+   ]
+  },
+  {
+   "argv": [
+    "trace",
+    "{session}",
+    "--request",
+    "7"
+   ]
+  },
+  {
+   "argv": [
+    "stats"
+   ]
+  },
+  {
+   "argv": [
+    "stats",
+    "--by-model",
+    "--days",
+    "2"
+   ]
+  },
+  {
+   "argv": [
+    "sessions",
+    "rm",
+    "{session}",
+    "-y"
+   ]
+  },
+  {
+   "argv": [
+    "sessions"
+   ]
+  },
+  {
+   "argv": [
+    "sessions",
+    "rm",
+    "nope",
+    "-y"
+   ]
+  }
+ ]
+}

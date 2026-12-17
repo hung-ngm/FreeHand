@@ -892,7 +892,7 @@ const read_output = (outfile: string): Effect.Effect<Uint8Array, PlatformError.P
     return out
   }))
 
-const descriptor = (file: FileSystem.File): Effect.Effect<number> =>
+export const descriptor = (file: FileSystem.File): Effect.Effect<number> =>
   Predicate.hasProperty(file, "fd") && typeof file.fd === "number"
     ? Effect.succeed(file.fd)
     : Effect.die(new Error("the file system gives no descriptor for the command's output file"))
@@ -938,6 +938,10 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   request_ends: Array<number> = []
   observer: Listener | null = null
   tools_gate: Deferred.Deferred<void> | null = null
+  pre_bash_hook: ((command: string) => Effect.Effect<string | null, never, ToolServices>) | null = null
+  post_bash_hook:
+    | ((command: string, exit_code: number, duration_s: number) => Effect.Effect<void, never, ToolServices>)
+    | null = null
   log_to_stderr = true
   interruption = "Cancelled"
   readonly user: string
@@ -1024,6 +1028,10 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       const outfile = this.out_path(k)
       const env = _shellenv.filter_env(yield* environ, field(this.cfg, "shell_environment_policy"))
       env.FREEHAND_SESSION = this.h
+      if (this.pre_bash_hook) {
+        const blocked = yield* this.pre_bash_hook(cmd)
+        if (blocked) return `bash: blocked by hook: ${blocked}`
+      }
       const t1 = yield* now
       const shell = (yield* which("bash")) ?? (yield* which("sh")) ?? "bash"
       const prefix = `$ ${cmd}\n`
@@ -1044,6 +1052,9 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         return [exit_code(yield* handle.exitStatus), true] as const
       }))
       const dur = (yield* now) - t1
+      if (this.post_bash_hook) {
+        yield* Effect.ignore(Effect.catchDefect(this.post_bash_hook(cmd, rc, dur), () => Effect.void))
+      }
       let text = utf8_decode(yield* read_output(outfile), "replace")
       if (text.startsWith(prefix)) text = text.slice(prefix.length)
       this.meta.bash_calls = (this.meta.bash_calls as number) + 1

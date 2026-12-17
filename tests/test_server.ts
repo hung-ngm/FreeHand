@@ -15,7 +15,7 @@ import * as session from "../src/freehand/session.ts"
 import { FakeAnthropic, FakeChat, text as anthropic_text } from "./fake_providers.ts"
 import { call as tool_call, FakeResponses, group_alive, say } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
-import { call, created, post, raw, type Served, start, wait_until, watch } from "./web.ts"
+import { call, created, post, raw, raw_status, type Served, start, wait_until, watch } from "./web.ts"
 
 const PNG = (rest: string): Uint8Array =>
   new Uint8Array([...Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), ...Buffer.from(rest)])
@@ -826,4 +826,88 @@ it.live("test_what_a_turn_changed_is_shown_undone_and_rewound", () =>
       expect([back.status, back.data.files, back.data.text]).toEqual([200, 1, ""])
       expect(existsSync(join(cwd, "a.txt"))).toBe(false)
     })).pipe(Effect.provide(cli_layer(tmp_path, fake.client, env)))
+  }))
+
+it.live("test_model_icons_are_public_but_static_files_still_check_the_host", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const s = yield* start(tmp_path)
+      const icon = yield* Effect.promise(() => fetch(`${s.base}/api/model-icons/anthropic.svg`))
+      expect(icon.status).toBe(200)
+      expect((yield* Effect.promise(() => icon.arrayBuffer())).byteLength).toBeGreaterThan(0)
+      expect((yield* Effect.promise(() => fetch(`${s.base}/app.js`))).status).toBe(200)
+      for (const path of ["/api/model-icons/anthropic.svg", "/app.js"]) {
+        const refused = yield* Effect.promise(() =>
+          raw_status(s.port, `GET ${path} HTTP/1.1\r\nHost: evil.example:80\r\nConnection: close\r\n\r\n`)
+        )
+        expect(refused).toBe("HTTP/1.1 403 Forbidden")
+      }
+    })).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
+it.live("test_a_model_that_another_api_serves_is_picked_through_the_gateway", () =>
+  in_tmp((tmp_path) => {
+    const gpt = new FakeResponses([[say("GPT here.")]])
+    const claude = new FakeAnthropic([[anthropic_text("Claude here.")]])
+    const claude2 = new FakeAnthropic([[anthropic_text("Opus in a fresh session.")]])
+    let anthropic = claude
+    const client = HttpClient.make((request, url) =>
+      url.pathname.endsWith("/messages") ? anthropic.client.execute(request) : gpt.client.execute(request)
+    )
+    return Effect.scoped(Effect.gen(function*() {
+      yield* session.save_setting("session_titles", "off")
+      yield* session.save_setting("gateway", {
+        api_base: gpt.url + "/v1",
+        api_key_env: "GW_KEY",
+        anthropic_api_base: claude.url
+      })
+      yield* session.save_setting("model", "gpt-6-astra")
+      yield* session.set_trust(tmp_path, true)
+      const s = yield* start(tmp_path)
+      const [sid, c] = yield* created(s)
+      const seen = watch(c)
+      yield* post(s, `/api/sessions/${sid}/message`, { text: "hello" })
+      yield* wait_until(() => count(seen, "idle") > 0)
+      const changed = yield* post(s, `/api/sessions/${sid}/config`, { key: "model", value: "claude-opus-5-5" })
+      expect(changed.status).toBe(200)
+      expect((changed.data.state as Dict).model).toBe("claude-opus-5-5")
+      expect((changed.data.state as Dict).provider).toBe("anthropic")
+      yield* post(s, `/api/sessions/${sid}/message`, { text: "your turn" })
+      yield* wait_until(() => count(seen, "idle") === 2)
+      const sent = JSON.stringify(claude.requests[0]!.messages)
+      expect(claude.requests[0]!.model).toBe("claude-opus-5-5")
+      expect(sent).toContain("GPT here.")
+      expect(sent).toContain("was converted to the Anthropic Messages API format")
+      const dir = join(yield* session.sessions_dir, sid)
+      const saved = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as Dict
+      expect([saved.provider, saved.api_base]).toEqual(["anthropic", claude.url])
+
+      anthropic = claude2
+      yield* session.save_setting("gateway", {
+        api_base: "http://127.0.0.1:18765/v1",
+        api_key_env: "GW_KEY",
+        anthropic_api_base: claude2.url,
+        accounts: { "gw-": "acct" }
+      })
+      yield* session.save_setting("model", "gw-gemini-4-carbon")
+      const [fresh_id, fresh] = yield* created(s)
+      const fresh_dir = join(yield* session.sessions_dir, fresh_id)
+      expect((JSON.parse(readFileSync(join(fresh_dir, "config.json"), "utf8")) as Dict).provider).toBe("openai-chat")
+      const switched = yield* post(s, `/api/sessions/${fresh_id}/config`, {
+        key: "model",
+        value: "my-gateway-claude-opus-5-5"
+      })
+      expect(switched.status).toBe(200)
+      expect((switched.data.state as Dict).provider).toBe("anthropic")
+      expect(existsSync(join(fresh_dir, "transcript.json"))).toBe(false)
+      const listed = ((yield* call(s, "/api/state")).data.sessions as Array<Dict>).map((x) => x.id)
+      expect(listed).not.toContain(fresh_id)
+      const fresh_seen = watch(fresh)
+      yield* post(s, `/api/sessions/${fresh_id}/message`, { text: "first question" })
+      yield* wait_until(() => count(fresh_seen, "idle") > 0)
+      const first = claude2.requests[0]!
+      expect(first.model).toBe("my-gateway-claude-opus-5-5")
+      expect(String(first.system)).toContain("add it as an image block to")
+      expect(JSON.stringify(first.messages)).not.toContain("was converted to")
+    })).pipe(Effect.provide(cli_layer(tmp_path, client, { GW_KEY: "k" })))
   }))
