@@ -849,7 +849,7 @@ const interrupts_first = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effec
     (cause) => Effect.failCause(Cause.fromReasons(cause.reasons.filter(Cause.isInterruptReason)))
   )
 
-const exit_code = (status: ChildProcessSpawner.ExitStatus): number =>
+export const exit_code = (status: ChildProcessSpawner.ExitStatus): number =>
   status._tag === "Exited" ? status.code : -signal_number(status.signal)
 
 const read_range = (
@@ -928,6 +928,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   stream_listener: Listener | null = null
   _pending_summaries: Array<string> = []
   _inbox: Array<readonly [string, Array<Dict>]> = []
+  _cancel = false
   readonly trace: _trace.Trace
   _req: number | null = null
   _summary = ""
@@ -1094,6 +1095,14 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         return
       }
     }
+  }
+
+  reset_cancel(): void {
+    this._cancel = false
+  }
+
+  cancel(): void {
+    this._cancel = true
   }
 
   queue_message(text: string, images: ReadonlyArray<Dict> = []): Effect.Effect<void> {
@@ -2081,12 +2090,15 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
   submit(
     text: string,
     images: ReadonlyArray<Dict> = [],
-    on_cancel: Effect.Effect<void, never, AgentServices> | null = null
+    on_cancel: Effect.Effect<void, never, AgentServices> | null = null,
+    clear_cancel = true
   ): Effect.Effect<readonly [string, string], SessionBusy, AgentServices> {
     return Effect.scoped(Effect.gen({ self: this }, function*() {
       yield* this._session_lock()
       return yield* Effect.gen({ self: this }, function*() {
         yield* this.sync()
+        if (clear_cancel) this.reset_cancel()
+        if (this._cancel) return yield* Effect.interrupt
         yield* this.load_transcript_if_edited("between turns")
         this.flush_notes()
         this.items.push(this.provider.user([{ type: "input_text", text }, ...images]))
@@ -2112,6 +2124,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       this.notes.push("[harness] the user interrupted your previous turn.")
       yield* this.journal("interrupt")
       this.meta.status = "idle"
+      this._cancel = false
       yield* this.save_transcript()
       yield* this.save_meta()
     })
