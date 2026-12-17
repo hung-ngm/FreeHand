@@ -563,7 +563,7 @@ approved by the maintainer.
 
 **Delivers:** proof that the runtime port is complete, so work above the runtime may begin.
 
-**Blocked by:** 07, 09, 11, 13, 15, 16, 17, 18, 19, 21.
+**Blocked by:** 07, 09, 11, 13, 15, 16, 17, 18, 19, 21, 22a.
 
 **Instructions**
 
@@ -572,11 +572,50 @@ approved by the maintainer.
 **Verify**
 
 - [ ] `bun run check:tests` reports every runtime test file as ported with no missing names.
-- [ ] `uv run pytest -q tests/conformance --impl=binary` passes in full, and in comparison mode.
-- [ ] For each provider, the first request is byte-identical between implementations.
-- [ ] `bun run check:deps` passes.
-- [ ] The glibc and musl binaries each complete a Harbor task in an interpreter-free container.
-- [ ] The Python core suite still passes unchanged.
+- [x] `uv run pytest -q tests/conformance --impl=binary` passes in full, and in comparison mode.
+- [x] For each provider, the first request is byte-identical between implementations.
+- [x] `bun run check:deps` passes.
+- [x] The glibc and musl binaries each complete a Harbor task in an interpreter-free container.
+- [x] The Python core suite still passes unchanged.
+
+### 22a: Runtime tests left in test files that also test later modules
+
+- [ ] Done
+
+**Delivers:** every Python test of runtime behaviour has its TypeScript twin, so `bun run check:tests` reports every
+runtime test file as ported. Found by the ticket 22 gate: these files were never ported because most of their tests
+drive the session, server or command line, but the tests below exercise only the runtime.
+
+**Blocked by:** 21.
+
+**Instructions**
+
+1. Create the TypeScript twin of each file below and port the listed tests:
+   - `tests/test_provider_http.py`: `test_provider_http_user_agent_passes_gateway_check`,
+     `test_post_user_agent_preserves_explicit_headers_and_uses_running_version`,
+     `test_post_user_agent_does_not_hide_unrelated_forbidden_errors`,
+     `test_mistral_hosted_deepseek_passes_strict_schema_and_tool_round_trip`,
+     `test_model_list_and_sign_in_requests_pass_the_gateway_check`,
+     `test_standalone_auth_requests_pass_the_gateway_check`.
+   - `tests/test_service_tier.py`: `test_responses_tier_is_explicit_and_independent`,
+     `test_other_providers_do_not_take_the_responses_tier`, `test_tier_reaches_the_wire_with_either_credential`,
+     `test_rejected_tier_does_not_retry_downgrade_or_switch_credentials`.
+   - `tests/test_tool_descriptions.py`: `test_tool_protocol_always_requires_description_and_returns_fresh_specs`,
+     `test_descriptions_survive_all_providers_and_progress_toggle_without_extra_requests`.
+   - `tests/test_key_stays_with_its_service.py`: `test_a_chat_address_set_by_hand_is_not_sent_the_openai_key`,
+     `test_chat_completions_has_no_address_of_its_own_so_no_key_of_its_own`.
+   - `tests/test_model_efforts.py`: `test_claude_turns_thinking_off_for_none_instead_of_sending_an_effort_it_rejects`.
+   - `tests/test_trust.py`: `test_the_tool_is_bash_with_a_command_description_and_timeout`,
+     `test_commands_run_with_the_persons_permissions`.
+   - `tests/test_stop_under_lock.py`: `test_submit_tidies_a_stopped_turn_before_it_lets_the_lock_go` (create the
+     session directory without the session module, as the runtime tests do).
+2. Add every other test of those files to `scripts/check-tests-exemptions.json`, each reason naming its ticket.
+3. A ported test that fails is a difference from Python: fix the runtime, not the test.
+
+**Verify**
+
+- [ ] The tests listed above pass in TypeScript.
+- [ ] `bun run check:tests` no longer lists any of these seven files as not yet ported, and reports no missing names.
 
 ---
 
@@ -654,6 +693,8 @@ watch its output, and see session titles and suggestions appear.
 - [ ] Translated controller tests pass.
 - [ ] Closing a session leaves no running fiber or child process (asserted in a test).
 - [ ] The real-browser tests for interrupt, queueing and notices pass.
+- [ ] With steering on, the first WebSocket `response.create` frame is byte-identical between implementations
+  for the same session (the standalone runtime never steers, so the ticket 22 gate could not compare it).
 
 ### 26: Snapshots, undo, rewind, branch and the workbench
 
@@ -892,7 +933,8 @@ Python harness.
 | 19 | Call trace, usage accounting and progress | 06 |
 | 20 | Container delivery and the Harbor adapter | 06 |
 | 21 | Maintainer review of model-visible sentences about the runtime source | 20. Needs the maintainer |
-| 22 | Milestone 1 gate | 07, 09, 11, 13, 15, 16, 17, 18, 19, 21 |
+| 22a | Runtime tests left in test files that also test later modules | 21 |
+| 22 | Milestone 1 gate | 07, 09, 11, 13, 15, 16, 17, 18, 19, 21, 22a |
 | 23 | Tracer bullet: headless mode | 22 |
 | 24 | Tracer bullet: one turn in the browser interface | 23 |
 | 25 | Controller: interrupt, queued messages, shell commands and background work | 24 |
