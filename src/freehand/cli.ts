@@ -578,6 +578,7 @@ const sigint: Effect.Effect<void> = Effect.callback<void>((resume) => {
 })
 
 if (import.meta.main) {
+  const keep_alive = setInterval(() => {}, 2_147_483_647)
   const fiber = Effect.runFork(
     program(process.argv.slice(2)).pipe(
       Effect.provideService(ui.Sigint, sigint),
@@ -586,6 +587,7 @@ if (import.meta.main) {
     )
   )
   fiber.addObserver((exit) => {
+    clearInterval(keep_alive)
     process.exit(Exit.isSuccess(exit) ? exit.value : Exit.hasInterrupts(exit) ? 130 : 1)
   })
 }
