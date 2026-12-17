@@ -29,6 +29,12 @@ CLIENT_HEADERS = frozenset({"accept-encoding", "user-agent", "x-stainless-arch",
                             "x-stainless-package-version", "x-stainless-read-timeout", "x-stainless-retry-count",
                             "x-stainless-runtime", "x-stainless-runtime-version", "x-stainless-stream-helper",
                             "x-stainless-timeout"})
+PYTHON_SENTENCES = {"src/run.sh": ("# Freehand runner for a session directory holding src/ (container mode): "
+                                    "start once; source edits never restart it.",)}
+APPROVED_SENTENCES = {
+    PYTHON_SENTENCES["src/run.sh"][0]: ("# Freehand runner for a session directory holding src/ (container mode): "
+                                        "start once; it is never restarted.", "maintainer, 2026-12-17"),
+}
 
 TIMES = re.compile(r'("(?:ts|t0)":\s*)-?\d[\d.eE+-]*')
 DURATIONS = re.compile(r'("(?:elapsed_s|latency_s|duration_s|model_latency_s)":\s*)-?\d[\d.eE+-]*')
@@ -247,6 +253,20 @@ def record(name: str, observed: dict[str, str]) -> None:
     for entry, text in observed.items():
         (root / entry).parent.mkdir(parents=True, exist_ok=True)
         (root / entry).write_bytes(text.encode("utf-8"))
+
+
+def container_text() -> dict[str, str]:
+    return {"src/run.sh": (RUNTIME / "run.sh").read_text(encoding="utf-8")}
+
+
+def sentences(text: str) -> str:
+    return "".join(f"{line}\n" for line in text.splitlines() if line.startswith("#") and not line.startswith("#!"))
+
+
+def unapproved_sentences(delivered: dict[str, str]) -> str:
+    want = {path: "".join(f"{APPROVED_SENTENCES.get(line, (line,))[0]}\n" for line in lines)
+            for path, lines in PYTHON_SENTENCES.items()}
+    return diff(want, {path: sentences(text) for path, text in delivered.items()}, ("approved", "delivered"))
 
 
 def diff(want: dict[str, str], got: dict[str, str], labels: tuple[str, str] = ("expected", "actual")) -> str:

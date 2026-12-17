@@ -1,8 +1,8 @@
 # Model-visible sentences about the runtime source
 
 Ticket 20 of `IMPLEMENTATION_PLAN.md` lists every sentence the model can see that describes the runtime source being
-present in a container session, with proposed wording. Nothing here is applied. Ticket 21 presents each one to the
-maintainer and changes only what the maintainer approves.
+present in a container session, with proposed wording. Ticket 21 presented each one to the maintainer and applied
+only what the maintainer approved; the decisions are at the end.
 
 ## What was searched
 
@@ -32,3 +32,14 @@ Two texts the model can read describe source or an interpreter:
 Before ticket 20, `src/agent.py` was also in the session, and its module docstring says "`src/` this code when the
 runtime is copied into a container; edits are not reloaded". The binary session no longer holds that file, so the
 sentence can no longer reach the model and needs no replacement.
+
+## Decisions (ticket 21)
+
+| Sentence | Decision | Approval |
+|---|---|---|
+| Line 2 of `src/run.sh` | Changed to the proposed sentence. | Maintainer, 2026-12-17 |
+| The `{command} tools <server>` MCP note | Unchanged; `{command}` changes in tickets 27, 34. | Maintainer, 2026-12-17 |
+
+No other sentence was presented or approved. `APPROVED_SENTENCES` in `tests/conformance/harness.py` records the
+`src/run.sh` change as the only permitted difference, and `tests/conformance/test_model_visible.py` fails if any
+other sentence in a container session's text differs or if a request sent to the model differs.
