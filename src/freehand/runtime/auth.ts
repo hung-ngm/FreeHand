@@ -133,6 +133,29 @@ export const post_form = (
     })
   )
 
+export const get_json = (
+  url: string,
+  token: string | null = null,
+  timeout = 60
+): Effect.Effect<unknown, HTTPError | RequestFailed, HttpClient.HttpClient> =>
+  Effect.gen(function*() {
+    const client = yield* HttpClient.HttpClient
+    const headers: Record<string, string> = { Accept: "application/json", "User-Agent": USER_AGENT }
+    if (token) headers.Authorization = `Bearer ${token}`
+    const response = yield* client.execute(HttpClientRequest.get(url).pipe(HttpClientRequest.setHeaders(headers)))
+    const raw = yield* response.text
+    if (response.status < 200 || response.status >= 300) {
+      return yield* new HTTPError({ code: response.status, body: raw })
+    }
+    return yield* json_loads(raw).pipe(Effect.mapError(() => new RequestFailed({ exception: "JSONDecodeError" })))
+  }).pipe(
+    Effect.catchTag("HttpClientError", (error) => new RequestFailed({ exception: _exception_name(error) })),
+    Effect.timeoutOrElse({
+      duration: Duration.seconds(timeout),
+      orElse: () => Effect.fail(new RequestFailed({ exception: "TimeoutError" }))
+    })
+  )
+
 const _now = Effect.map(Clock.currentTimeMillis, (millis) => millis / 1000)
 
 const _alive = (pid: number): boolean => {

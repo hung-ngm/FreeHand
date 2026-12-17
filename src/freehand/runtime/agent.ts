@@ -2064,6 +2064,17 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     }))
   }
 
+  add_user_context(text: string): Effect.Effect<void, SessionBusy, FileSystem.FileSystem | Digest.Digest> {
+    return Effect.scoped(Effect.gen({ self: this }, function*() {
+      yield* this._session_lock()
+      yield* this.sync()
+      yield* this.load_transcript_if_edited("between turns")
+      this.items.push(this.provider.user([{ type: "input_text", text }]))
+      yield* this.journal("user", { text, context_only: true })
+      yield* this.save_transcript()
+    }))
+  }
+
   submit(
     text: string,
     images: ReadonlyArray<Dict> = []
