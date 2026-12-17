@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -100,31 +100,34 @@ const journal = (a: runtime.Agent) =>
     JSON.parse(line) as Dict
   )
 
-it.effect("test_opt_in_prompt_and_reminder_reach_all_providers_without_extra_calls", () =>
-  Effect.forEach([providers.RESPONSES, providers.CHAT, providers.ANTHROPIC], (provider) =>
-    Effect.forEach([false, true], (enabled) =>
-      temporary((tmp_path) => {
-        const srv = fake(provider, [...Array(6).fill(null), "Done."])
-        return within(
-          tmp_path,
-          srv,
-          Effect.gen(function*() {
-            const a = yield* agent(tmp_path, srv, provider, { progress_updates: enabled })
-            const original = expected_prompt(a.h, a.provider.image_part)
-            expect(a.prompt).toBe(original + (enabled ? progress.PROMPT : ""))
-            expect(yield* a.submit("check it")).toEqual(["replied", "Done."])
-            expect(srv.requests.length).toBe(7)
-            expect(dumps(srv.requests[0]).includes("## Progress updates")).toBe(enabled)
-            srv.requests.forEach((request, i) => {
-              expect(dumps(request).includes(progress.REMINDER)).toBe(enabled && i >= 5)
+describe("test_opt_in_prompt_and_reminder_reach_all_providers_without_extra_calls", () => {
+  for (const provider of [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC]) {
+    for (const enabled of [false, true]) {
+      it.effect(`${provider} enabled=${enabled}`, () =>
+        temporary((tmp_path) => {
+          const srv = fake(provider, [...Array(6).fill(null), "Done."])
+          return within(
+            tmp_path,
+            srv,
+            Effect.gen(function*() {
+              const a = yield* agent(tmp_path, srv, provider, { progress_updates: enabled })
+              const original = expected_prompt(a.h, a.provider.image_part)
+              expect(a.prompt).toBe(original + (enabled ? progress.PROMPT : ""))
+              expect(yield* a.submit("check it")).toEqual(["replied", "Done."])
+              expect(srv.requests.length).toBe(7)
+              expect(dumps(srv.requests[0]).includes("## Progress updates")).toBe(enabled)
+              srv.requests.forEach((request, i) => {
+                expect(dumps(request).includes(progress.REMINDER)).toBe(enabled && i >= 5)
+              })
+              const notes = dumps(transcript(a.h))
+              expect(notes.split(progress.REMINDER).length - 1).toBe(Number(enabled))
+              expect(journal(a).filter((r) => r.kind === "progress_reminder").length).toBe(Number(enabled))
             })
-            const notes = dumps(transcript(a.h))
-            expect(notes.split(progress.REMINDER).length - 1).toBe(Number(enabled))
-            expect(journal(a).filter((r) => r.kind === "progress_reminder").length).toBe(Number(enabled))
-          })
-        )
-      })
-    )))
+          )
+        }))
+    }
+  }
+})
 
 it.effect("test_unset_preserves_prompt_and_a_final_reply_does_not_trigger_continuation", () =>
   temporary((tmp_path) => {
