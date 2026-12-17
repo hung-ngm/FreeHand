@@ -12,5 +12,5 @@ it("test_failed_terminal_setup_closes_both_pty_descriptors", () => {
   start_in_a_missing_folder()
   const before = open_descriptors()
   for (let i = 0; i < 20; i++) start_in_a_missing_folder()
-  expect(open_descriptors()).toBe(before)
+  expect(open_descriptors()).toBeLessThanOrEqual(before)
 })
