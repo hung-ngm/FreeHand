@@ -1,9 +1,9 @@
 import { describe, expect, it } from "@effect/vitest"
 import { createJimp } from "@jimp/core"
 import jpeg from "@jimp/js-jpeg"
-import png from "@jimp/js-png"
-import { openSync, closeSync, ftruncateSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs"
+import { openSync, closeSync, ftruncateSync, readFileSync, writeFileSync, writeSync } from "node:fs"
 import { join } from "node:path"
+import { crc32, deflateSync } from "node:zlib"
 import * as Effect from "effect/Effect"
 import * as attachments from "../src/freehand/attachments.ts"
 import * as inputs from "../src/freehand/inputs.ts"
@@ -19,7 +19,7 @@ interface Bitmap {
   getBuffer(mime: string, options?: object): Promise<Uint8Array>
 }
 
-const Jimp = createJimp({ formats: [jpeg, png] } as never) as unknown as {
+const Jimp = createJimp({ formats: [jpeg] } as never) as unknown as {
   new(bitmap: { readonly width: number; readonly height: number; readonly data: Buffer }): Bitmap
   fromBuffer(data: Buffer): Promise<Bitmap>
 }
@@ -92,33 +92,57 @@ const incompressible = (n: number, seed: number): Buffer => {
   return out
 }
 
-const screenshot = (tmp_path: string) =>
-  Effect.gen(function*() {
-    const rgba = incompressible(1800 * 900 * 4, 42)
-    for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255
-    const image = new Jimp({ width: 1800, height: 900, data: rgba })
-    const path = join(tmp_path, "shot.png")
-    writeFileSync(path, yield* Effect.promise(() => image.getBuffer("image/png", { deflateLevel: 0 })))
-    const size = statSync(path).size
-    expect(size).toBeGreaterThan(4_000_000)
-    expect(size).toBeLessThan(20_000_000)
-    return path
-  })
+const chunk = (type: string, data: Buffer): Buffer => {
+  const head = Buffer.alloc(4)
+  head.writeUInt32BE(data.length)
+  const body = Buffer.concat([Buffer.from(type, "latin1"), data])
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(body))
+  return Buffer.concat([head, body, crc])
+}
 
-const sent_image = (srv: FakeResponses) =>
-  Effect.gen(function*() {
-    const part = ((srv.requests[0]!.input as Array<Dict>).at(-1)!.content as Array<Dict>).at(-1)!
-    expect(part.type).toBe("input_image")
-    const url = String(part.image_url)
-    expect(url.startsWith("data:image/png;base64,")).toBe(true)
-    const data = Buffer.from(url.split(",")[1]!, "base64")
-    expect(data.length).toBeGreaterThan(0)
-    expect(data.length).toBeLessThanOrEqual(4_000_000)
-    const image = yield* Effect.promise(() => Jimp.fromBuffer(data))
-    expect(image.width).toBeGreaterThan(0)
-    expect(image.width).toBeLessThan(1800)
-    expect(Math.abs(image.width - 2 * image.height)).toBeLessThanOrEqual(1)
-  })
+const uncompressed_png = (width: number, height: number, rgb: Buffer): Buffer => {
+  const row = width * 3 + 1
+  const raw = Buffer.alloc(row * height)
+  for (let y = 0; y < height; y++) rgb.copy(raw, y * row + 1, y * width * 3, (y + 1) * width * 3)
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0)
+  header.writeUInt32BE(height, 4)
+  header[8] = 8
+  header[9] = 2
+  return Buffer.concat([
+    Buffer.from("\x89PNG\r\n\x1a\n", "latin1"),
+    chunk("IHDR", header),
+    chunk("IDAT", deflateSync(raw, { level: 0 })),
+    chunk("IEND", Buffer.alloc(0))
+  ])
+}
+
+let SCREENSHOT: Buffer | null = null
+
+const screenshot = (tmp_path: string): string => {
+  SCREENSHOT ??= uncompressed_png(1800, 900, incompressible(1800 * 900 * 3, 42))
+  expect(SCREENSHOT.length).toBeGreaterThan(4_000_000)
+  expect(SCREENSHOT.length).toBeLessThan(20_000_000)
+  const path = join(tmp_path, "shot.png")
+  writeFileSync(path, SCREENSHOT)
+  return path
+}
+
+const sent_image = (srv: FakeResponses) => {
+  const part = ((srv.requests[0]!.input as Array<Dict>).at(-1)!.content as Array<Dict>).at(-1)!
+  expect(part.type).toBe("input_image")
+  const url = String(part.image_url)
+  expect(url.startsWith("data:image/png;base64,")).toBe(true)
+  const data = Buffer.from(url.split(",")[1]!, "base64")
+  expect(data.length).toBeGreaterThan(0)
+  expect(data.length).toBeLessThanOrEqual(4_000_000)
+  expect(data.subarray(12, 16).toString("latin1")).toBe("IHDR")
+  const [width, height] = [data.readUInt32BE(16), data.readUInt32BE(20)]
+  expect(width).toBeGreaterThan(0)
+  expect(width).toBeLessThan(1800)
+  expect(Math.abs(width - 2 * height)).toBeLessThanOrEqual(1)
+}
 
 const clipboard = (data: Uint8Array) =>
   Effect.provideService(inputs.Native, {
@@ -138,7 +162,7 @@ describe("test_terminal_large_image", () => {
       in_tmp((tmp_path) => {
         const srv = new FakeResponses([[say("A screenshot.")]])
         return Effect.scoped(Effect.gen(function*() {
-          const path = yield* screenshot(tmp_path)
+          const path = screenshot(tmp_path)
           const original = readFileSync(path)
           const drv = yield* started(tmp_path, srv.url)
           let token = "shot.png"
@@ -151,7 +175,7 @@ describe("test_terminal_large_image", () => {
           }
           yield* drv.turn("Review " + token)
           expect(yield* drv.quit()).toBe(0)
-          yield* sent_image(srv)
+          sent_image(srv)
           expect(readFileSync(path).equals(original)).toBe(true)
         })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
       }))
