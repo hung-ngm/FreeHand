@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect"
 import * as Stream from "effect/Stream"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
+import { anthropic_params } from "./fake_providers.ts"
 
 const _dummy_agent = (
   model: string,
@@ -191,7 +192,7 @@ it("test_anthropic_sendable_drops_unsigned_thinking_and_fixes_system_placement",
     { role: "user", content: [{ type: "text", text: "next" }] }
   ]
   const agent = _dummy_agent("claude-opus-5-5", "https://api.anthropic.com", items)
-  const params = new providers.Anthropic().params(agent)
+  const params = anthropic_params(agent)
   expect((params.messages as Array<Dict>).map((m) => m.role)).toEqual(["user", "user", "user"])
 })
 
@@ -207,7 +208,7 @@ it("test_responses_preserves_the_selected_effort", () => {
 it("test_anthropic_preserves_the_selected_effort", () => {
   for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
     for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "gw-claude-opus-5-5"]) {
-      const params = new providers.Anthropic().params(_dummy_agent(model, undefined, null, effort))
+      const params = anthropic_params(_dummy_agent(model, undefined, null, effort))
       expect((params.output_config as Dict).effort).toBe(effort)
     }
   }

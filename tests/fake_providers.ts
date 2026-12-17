@@ -1,7 +1,9 @@
 import * as Effect from "effect/Effect"
+import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
 import type * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
+import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
 
 type ToolCall = readonly [name: string, args: Dict, extra?: Dict]
@@ -110,6 +112,9 @@ export class FakeChat {
     return _sse([...chunks, "[DONE]"])
   }
 }
+
+export const anthropic_params = (agent: providers.BodyAgent): Dict =>
+  Effect.runSync(Effect.provide(new providers.Anthropic().params(agent), FileSystem.layerNoop({})))
 
 export const thinking = (text: string, signature: string): Dict => ({ type: "thinking", thinking: text, signature })
 

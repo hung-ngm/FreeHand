@@ -1,0 +1,9 @@
+$ python3 - <<'PY'
+import json, os
+from pathlib import Path
+p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'
+t = json.loads(p.read_text())
+t['items'].append({'role': 'user', 'content': [
+    {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII='}}]})
+p.write_text(json.dumps(t))
+PY

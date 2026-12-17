@@ -11,6 +11,7 @@ import * as Digest from "effect/crypto/Digest"
 import * as Data from "effect/Data"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import { Base64 } from "effect/encoding"
 import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
@@ -91,6 +92,7 @@ import * as _wsclient from "./wsclient.ts"
 export const StreamFailure = _providers.StreamFailure
 export const StreamInterrupted = _providers.StreamInterrupted
 export const iter_sse = _providers.iter_sse
+export const image_mime = _providers.image_mime
 
 export const VERSION: string = version
 export const RETRY_DELAY_S = 0.2
@@ -453,6 +455,12 @@ export const plan_signs = (cfg: Dict): Effect.Effect<boolean, never, FileSystem.
     if (truthy(env) && !py_eq(env, fallback.api_key_env) && (yield* _providers.api_key(py_str(env)))) return false
     return yield* Effect.orDie((yield* _auth.Store.make()).has_login())
   })
+
+export const image_part = (data: Uint8Array): Dict | null => {
+  const mime = image_mime(data)
+  if (!mime) return null
+  return { type: "input_image", image_url: `data:${mime};base64,${Base64.encode(data)}`, detail: "auto" }
+}
 
 export const REQUIRED_ARGS: Record<string, ReadonlyArray<string>> = { bash: ["command"] }
 const CONTEXT_FULL = new RegExp(
@@ -1942,7 +1950,17 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         (/\b(?:image|vision|multimodal)\b/i.test(exc.body) || image_input_error(exc.body))
       ) || (exc.status === 200 && image_input_error(exc.body))
       if (image_rejected && this.provider.strip_images(this.items)) {
-        return unported(17, "removing images the API rejected")
+        if (exc.status === 400 || exc.status === 422) {
+          this.append_note(
+            `[harness] the API rejected an attached image (HTTP ${exc.status}), ` +
+              "so every image attached so far was removed from your transcript. " +
+              "Inspect such files with bash before viewing them. Error: " + py_head(exc.body, 1000)
+          )
+        }
+        yield* this.journal("image_strip", { error: py_head(exc.body, 1000) })
+        yield* this.save_transcript()
+        yield* this.save_meta()
+        return null
       }
       if (
         exc.status === 400 && /reasoning|encrypted|thinking|signature|thought/i.test(exc.body) &&

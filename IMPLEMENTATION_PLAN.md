@@ -456,7 +456,7 @@ recorded with the error status. A session written by either implementation resum
 
 ### 17: Images in the runtime
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** image parts are sent, viewed, counted and stripped as today, and an image the service rejects is
 recovered from.
@@ -470,8 +470,8 @@ recovered from.
 
 **Verify**
 
-- [ ] Translated image, image-recovery and image-storage tests pass.
-- [ ] Passes conformance: a turn that views an image; a service that rejects the image.
+- [x] Translated image, image-recovery and image-storage tests pass.
+- [x] Passes conformance: a turn that views an image; a service that rejects the image.
 
 ### 18: Compaction on context overflow
 

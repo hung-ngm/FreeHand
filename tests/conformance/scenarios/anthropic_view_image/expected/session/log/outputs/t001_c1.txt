@@ -1,0 +1,10 @@
+$ python3 - <<'PY'
+import base64, json, os
+from pathlib import Path
+Path('shot.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII='))
+p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'
+t = json.loads(p.read_text())
+t['items'].append({'role': 'user', 'content': [{'type': 'text', 'text': '[screenshot of shot.png]'},
+                                               {'type': 'image', 'path': 'shot.png'}]})
+p.write_text(json.dumps(t))
+PY

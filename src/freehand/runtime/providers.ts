@@ -3,10 +3,12 @@ import type * as Digest from "effect/crypto/Digest"
 import * as Data from "effect/Data"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
-import type * as FileSystem from "effect/FileSystem"
+import { Base64 } from "effect/encoding"
+import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientError from "effect/http/HttpClientError"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
+import * as Option from "effect/Option"
 import * as Predicate from "effect/Predicate"
 import * as Semaphore from "effect/Semaphore"
 import type * as Stdio from "effect/Stdio"
@@ -20,6 +22,8 @@ import {
   dict_update,
   dumps,
   errno_text,
+  exception_str,
+  expanduser,
   field,
   format_g,
   getenv,
@@ -28,6 +32,8 @@ import {
   json_loads,
   type JSONDecodeError,
   loads,
+  path_join,
+  pure_path,
   py_eq,
   py_error,
   py_float,
@@ -312,6 +318,23 @@ export const response_timeout = (agent: { readonly cfg: Dict }): number => {
 export const KEEPALIVE_GRACE = 4
 
 export const stall_timeout = (agent: { readonly cfg: Dict }): number => response_timeout(agent) * KEEPALIVE_GRACE
+
+const starts_with_bytes = (data: Uint8Array, prefix: ReadonlyArray<number>, at = 0): boolean =>
+  prefix.every((byte, i) => data[at + i] === byte)
+
+const ascii_bytes = (text: string): Array<number> => [...text].map((char) => char.charCodeAt(0))
+
+export const image_mime = (data: Uint8Array): string => {
+  if (starts_with_bytes(data, [0x89, ...ascii_bytes("PNG\r\n\x1a\n")])) return "image/png"
+  if (starts_with_bytes(data, [0xff, 0xd8, 0xff])) return "image/jpeg"
+  if (starts_with_bytes(data, ascii_bytes("GIF87a")) || starts_with_bytes(data, ascii_bytes("GIF89a"))) {
+    return "image/gif"
+  }
+  if (starts_with_bytes(data, ascii_bytes("RIFF")) && starts_with_bytes(data, ascii_bytes("WEBP"), 8)) {
+    return "image/webp"
+  }
+  return ""
+}
 
 export const _data_url = (url: string): readonly [string, string] | null => {
   if (!url.startsWith("data:") || !url.includes(";base64,")) return null
@@ -2231,73 +2254,110 @@ export class Anthropic implements Provider {
       typeof field(source, "data") === "string" && Boolean(source.data)
   }
 
-  materialize_images(items: ReadonlyArray<Dict>, _workdir: string): Array<Dict> {
-    const image = (block: Dict): Dict => {
-      if (Anthropic.valid_image_source(field(block, "source"))) return block
-      const cache: Dict = Object.hasOwn(block, "cache_control") ? { cache_control: block.cache_control } : {}
-      const unavailable = (reason: string): Dict => ({
-        type: "text",
-        text: "[harness] image not sent: " + reason,
-        ...cache
+  materialize_images(
+    items: ReadonlyArray<Dict>,
+    workdir: string
+  ): Effect.Effect<Array<Dict>, never, FileSystem.FileSystem> {
+    const image = (block: Dict): Effect.Effect<Dict, never, FileSystem.FileSystem> =>
+      Effect.gen(function*() {
+        if (Anthropic.valid_image_source(field(block, "source"))) return block
+        const cache: Dict = Object.hasOwn(block, "cache_control") ? { cache_control: block.cache_control } : {}
+        const unavailable = (reason: string): Dict => ({
+          type: "text",
+          text: "[harness] image not sent: " + reason,
+          ...cache
+        })
+        const raw = field(block, "path")
+        if (typeof raw !== "string" || !raw) return unavailable("missing or invalid source and no local image path.")
+        if (raw.includes("\x00")) return unavailable("local image path contains a NUL byte.")
+        const expanded = yield* expanduser(pure_path(raw))
+        if (expanded.startsWith("~")) {
+          return unavailable(`could not read ${py_repr(raw)}: Could not determine home directory.`)
+        }
+        const path = pure_path(expanded.startsWith("/") ? expanded : path_join(workdir, expanded))
+        const fs = yield* FileSystem.FileSystem
+        const info = yield* Effect.option(fs.stat(path))
+        if (Option.getOrUndefined(info)?.type !== "File") {
+          return unavailable(`${py_repr(raw)} does not exist or is not a regular file.`)
+        }
+        return yield* Effect.scoped(Effect.gen(function*() {
+          const file = yield* fs.open(path)
+          const head = Option.getOrElse(yield* file.readAlloc(12), () => new Uint8Array())
+          const mime = image_mime(head)
+          if (!mime) return unavailable(`${py_repr(raw)} is not a supported PNG, JPEG, GIF or WEBP image.`)
+          const chunks = [head]
+          while (true) {
+            const chunk = yield* file.readAlloc(65536)
+            if (Option.isNone(chunk)) break
+            chunks.push(chunk.value)
+          }
+          const data = Base64.encode(concat(chunks))
+          return { type: "image", source: { type: "base64", media_type: mime, data }, ...cache }
+        })).pipe(
+          Effect.catch((exc) => Effect.succeed(unavailable(`could not read ${py_repr(raw)}: ${exception_str(exc)}`)))
+        )
       })
-      const raw = field(block, "path")
-      if (typeof raw !== "string" || !raw) return unavailable("missing or invalid source and no local image path.")
-      if (raw.includes("\x00")) return unavailable("local image path contains a NUL byte.")
-      return unported(17, "an image block read from a local path")
-    }
-    const content = (blocks: ReadonlyArray<unknown>): Array<unknown> =>
-      blocks.map((b) => {
-        if (!isDict(b)) return b
+    const content = (blocks: ReadonlyArray<unknown>): Effect.Effect<Array<unknown>, never, FileSystem.FileSystem> =>
+      Effect.forEach(blocks, (b) => {
+        if (!isDict(b)) return Effect.succeed(b)
         if (field(b, "type") === "image") return image(b)
         const inner = field(b, "content")
-        return field(b, "type") === "tool_result" && Array.isArray(inner) ? { ...b, content: content(inner) } : b
+        return field(b, "type") === "tool_result" && Array.isArray(inner)
+          ? Effect.map(content(inner), (sent) => ({ ...b, content: sent }))
+          : Effect.succeed(b)
       })
-    return items.map((m) => {
+    return Effect.forEach(items, (m) => {
       const c = field(m, "content")
-      return Array.isArray(c) ? { ...m, content: content(c) } : m
+      return Array.isArray(c) ? Effect.map(content(c), (sent) => ({ ...m, content: sent })) : Effect.succeed(m)
     })
   }
 
-  params(agent: BodyAgent): Dict {
-    const cfg = agent.cfg
-    const model = field(cfg, "model")
-    const old = starts(claude_name(model), NO_ADAPTIVE_THINKING)
-    const max_tokens = py_int(py_or(field(cfg, "max_output_tokens"), old ? 64000 : MAX_TOKENS))
-    const sent = this.materialize_images(
-      Anthropic.joined_results(Anthropic.sendable(agent.items)),
-      py_str(py_or(field(cfg, "workdir"), "/app"))
-    )
-    const system = takes_system(py_str(py_or(model, "")))
-    const messages = sent.map((m, i) =>
-      field(m, "role") === "system" &&
-        !(system && (i + 1 === sent.length || field(sent[i + 1]!, "role") === "assistant"))
-        ? { ...m, role: "user" }
-        : m
-    )
-    const params: Dict = {
-      model: deployment(model, field(cfg, "accounts")),
-      max_tokens,
-      system: agent.prompt,
-      messages,
-      tools: this.tools(agent.tools),
-      cache_control: { type: "ephemeral" }
-    }
-    const effort = py_str(py_or(field(cfg, "reasoning_effort"), "medium"))
-    if (!old && (effort === "none" || effort === "off")) {
-      params.thinking = { type: "disabled" }
-    } else if (!old) {
-      const thinking: Dict = { type: "adaptive" }
-      if (truthy(field(cfg, "reasoning_summary"))) thinking.display = "summarized"
-      params.thinking = thinking
-      params.output_config = { effort }
-    }
-    if (!truthy(field(cfg, "parallel_tool_calls", true))) {
-      params.tool_choice = { type: "auto", disable_parallel_tool_use: true }
-    }
-    return params
+  params(agent: BodyAgent): Effect.Effect<Dict, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const cfg = agent.cfg
+      const model = field(cfg, "model")
+      const old = starts(claude_name(model), NO_ADAPTIVE_THINKING)
+      const max_tokens = py_int(py_or(field(cfg, "max_output_tokens"), old ? 64000 : MAX_TOKENS))
+      const sent = yield* this.materialize_images(
+        Anthropic.joined_results(Anthropic.sendable(agent.items)),
+        py_str(py_or(field(cfg, "workdir"), "/app"))
+      )
+      const system = takes_system(py_str(py_or(model, "")))
+      const messages = sent.map((m, i) =>
+        field(m, "role") === "system" &&
+          !(system && (i + 1 === sent.length || field(sent[i + 1]!, "role") === "assistant"))
+          ? { ...m, role: "user" }
+          : m
+      )
+      const params: Dict = {
+        model: deployment(model, field(cfg, "accounts")),
+        max_tokens,
+        system: agent.prompt,
+        messages,
+        tools: this.tools(agent.tools),
+        cache_control: { type: "ephemeral" }
+      }
+      const effort = py_str(py_or(field(cfg, "reasoning_effort"), "medium"))
+      if (!old && (effort === "none" || effort === "off")) {
+        params.thinking = { type: "disabled" }
+      } else if (!old) {
+        const thinking: Dict = { type: "adaptive" }
+        if (truthy(field(cfg, "reasoning_summary"))) thinking.display = "summarized"
+        params.thinking = thinking
+        params.output_config = { effort }
+      }
+      if (!truthy(field(cfg, "parallel_tool_calls", true))) {
+        params.tool_choice = { type: "auto", disable_parallel_tool_use: true }
+      }
+      return params
+    })
   }
 
-  send(agent: SendAgent, token: string | null, _kind: string): Effect.Effect<Dict, SendError, HttpClient.HttpClient> {
+  send(
+    agent: SendAgent,
+    token: string | null,
+    _kind: string
+  ): Effect.Effect<Dict, SendError, HttpClient.HttpClient | FileSystem.FileSystem> {
     return Effect.gen({ self: this }, function*() {
       if (!token) {
         const env = key_env(agent.cfg, this)
@@ -2307,7 +2367,7 @@ export class Anthropic implements Provider {
       }
       const api_base = py_str(py_or(field(agent.cfg, "api_base"), this.api_base))
       const client = yield* anthropic_client(token, api_base, agent.user_agent, field(agent.cfg, "auth") === "google")
-      const params = this.params(agent)
+      const params = yield* this.params(agent)
       const messages = params.messages as Array<Dict>
       const points = Anthropic.cache_points(agent.request_ends, messages)
       agent.sending(params, "messages", points)

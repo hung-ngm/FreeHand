@@ -7,13 +7,22 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
+import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Stream from "effect/Stream"
 import { Agent, SwitchRefused } from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps, isDict } from "../src/freehand/runtime/pycompat.ts"
-import { type AnthropicEntry, FakeAnthropic, FakeChat, text, thinking, tool_use } from "./fake_providers.ts"
+import {
+  anthropic_params,
+  type AnthropicEntry,
+  FakeAnthropic,
+  FakeChat,
+  text,
+  thinking,
+  tool_use
+} from "./fake_providers.ts"
 import {
   agent_layer,
   call,
@@ -269,7 +278,7 @@ it("test_anthropic_transcript_helpers", () => {
     items: [...items],
     tools: [] as Array<Dict>
   })
-  const haiku = new providers.Anthropic().params(agent("claude-haiku-4-5"))
+  const haiku = anthropic_params(agent("claude-haiku-4-5"))
   expect(["thinking", "output_config", "betas"].some((key) => Object.hasOwn(haiku, key))).toBe(false)
   expect(haiku.max_tokens).toBe(64000)
   const a = agent("claude-opus-5-5", [{ role: "user", content: "hi" }])
@@ -279,18 +288,18 @@ it("test_anthropic_transcript_helpers", () => {
   const s5 = agent("claude-sonnet-5", [{ role: "user", content: "hi" }, { role: "system", content: "old" }])
   p.add_note(s5, "three")
   expect(s5.items.at(-1)).toEqual({ role: "user", content: [{ type: "text", text: "three" }] })
-  expect((new providers.Anthropic().params(s5).messages as Array<Dict>)[1]).toEqual({ role: "user", content: "old" })
+  expect((anthropic_params(s5).messages as Array<Dict>)[1]).toEqual({ role: "user", content: "old" })
   const o = agent("claude-opus-5-5", [
     { role: "user", content: "hi" },
     { role: "system", content: "status" },
     { role: "user", content: "next" },
     { role: "system", content: "last" }
   ])
-  const sent = new providers.Anthropic().params(o).messages as Array<Dict>
+  const sent = anthropic_params(o).messages as Array<Dict>
   expect(sent.map((m) => m.role)).toEqual(["user", "user", "user", "system"])
   expect(o.items[1]!.role).toBe("system")
   o.items.push({ role: "assistant", content: [{ type: "text", text: "ok" }] })
-  expect((new providers.Anthropic().params(o).messages as Array<Dict>)[3]!.role).toBe("system")
+  expect((anthropic_params(o).messages as Array<Dict>)[3]!.role).toBe("system")
   const calls: Array<Dict> = [
     { role: "user", content: "go" },
     { role: "assistant", content: [tool_use("bash", 1, { command: "a" })] },
@@ -426,7 +435,7 @@ it("test_anthropic_joins_only_messages_made_of_tool_results", () => {
   ]
   const before = dumps(items)
   const agent = { items, cfg: { model: "claude-opus-5-5", workdir: "/tmp" }, prompt: "p", tools: [] }
-  const sent = new providers.Anthropic().params(agent).messages as Array<Dict>
+  const sent = anthropic_params(agent).messages as Array<Dict>
   expect(sent.map((m) => (m.content as Array<Dict>).length)).toEqual([1, 1, 3, 2, 2, 1])
   expect(sent[3]!.content).toEqual([result(1), result(2)])
   expect(sent[4]).toEqual(items[5])
@@ -458,7 +467,8 @@ const replying = (status: number, body: string, headers: Record<string, string> 
 
 const send_failure = (client: HttpClient.HttpClient, token: string | null = "sk-ant-test", cfg: Dict = {}) =>
   Effect.flip(new providers.Anthropic().send(send_agent(cfg), token, "")).pipe(
-    Effect.provideService(HttpClient.HttpClient, client)
+    Effect.provideService(HttpClient.HttpClient, client),
+    Effect.provide(FileSystem.layerNoop({}))
   )
 
 it.effect("an Anthropic request without a key is refused before it is sent, naming the variable to set", () =>
@@ -516,7 +526,7 @@ it.effect("Claude on Vertex AI is reached with a bearer token, the model in the 
     const srv = new FakeAnthropic([[text("vertex ok")]])
     const base = "https://aiplatform.googleapis.com/v1/projects/p-1/locations/global"
     const resp = yield* new providers.Anthropic().send(send_agent({ auth: "google", api_base: base }), "ya29.x", "")
-      .pipe(Effect.provideService(HttpClient.HttpClient, srv.client))
+      .pipe(Effect.provideService(HttpClient.HttpClient, srv.client), Effect.provide(FileSystem.layerNoop({})))
     expect(resp.output).toEqual([{ text: "vertex ok", type: "text" }])
     expect(srv.paths).toEqual([
       "/v1/projects/p-1/locations/global/publishers/anthropic/models/claude-opus-5-5:streamRawPredict"
@@ -529,7 +539,7 @@ it.effect("Claude on Vertex AI is reached with a bearer token, the model in the 
     expect(raw.endsWith(",\"stream\":true,\"anthropic_version\":\"vertex-2023-10-16\"}")).toBe(true)
     const elsewhere = yield* Effect.exit(
       new providers.Anthropic().send(send_agent({ auth: "google", api_base: "https://example.com/v1" }), "t", "")
-        .pipe(Effect.provideService(HttpClient.HttpClient, srv.client))
+        .pipe(Effect.provideService(HttpClient.HttpClient, srv.client), Effect.provide(FileSystem.layerNoop({})))
     )
     expect(Exit.isFailure(elsewhere) && Cause.pretty(elsewhere.cause)).toContain(
       "https://example.com/v1 is not a Vertex AI address like"
