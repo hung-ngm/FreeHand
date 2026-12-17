@@ -16,6 +16,7 @@ import { join } from "node:path"
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Effect from "effect/Effect"
+import * as FileSystem from "effect/FileSystem"
 import * as Fiber from "effect/Fiber"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
@@ -165,6 +166,18 @@ it.effect("test_a_refresh_waits_for_the_lock_another_process_holds", () =>
       expect(existsSync(lock)).toBe(false)
     }).pipe(Effect.provide(signed_in(home, fake)))
   }))
+
+it.live("test_an_empty_lock_file_left_by_the_python_harness_is_taken_over", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const lock = join(tmp_path, "config.lock")
+      writeFileSync(lock, "")
+      const states = [yield* auth._lock_state(yield* FileSystem.FileSystem, lock, true)]
+      utimesSync(lock, new Date(Date.now() - 2000), new Date(Date.now() - 2000))
+      states.push(yield* auth._lock_state(yield* FileSystem.FileSystem, lock, true))
+      expect(states).toEqual(["held", "stale"])
+    }).pipe(Effect.provide(BunFileSystem.layer))
+  ))
 
 it.effect("test_a_lock_left_by_a_process_that_is_gone_or_stuck_is_taken_over", () =>
   temporary((tmp_path) => {

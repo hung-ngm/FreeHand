@@ -57,6 +57,7 @@ export const TERMINAL_REFRESH_ERRORS: ReadonlySet<unknown> = new Set([
   "refresh_token_reused"
 ])
 export const LOCK_STALE_S = 120
+const UNOWNED_LOCK_MS = 1000
 const LOCK_POLL = Duration.millis(50)
 const NOT_SIGNED_IN = "not signed in with ChatGPT; run `freehand login`"
 
@@ -201,7 +202,7 @@ export const _lock_state = (
     if (pid > 0 && !live_owner_expires) return "held"
     const mtime = Option.getOrUndefined(info.value.mtime)
     const age = (yield* Clock.currentTimeMillis) - (mtime?.getTime() ?? Number.POSITIVE_INFINITY)
-    return age > LOCK_STALE_S * 1000 ? "stale" : "held"
+    return age > (pid > 0 ? LOCK_STALE_S * 1000 : UNOWNED_LOCK_MS) ? "stale" : "held"
   })
 
 export const _take_lock = <E>(

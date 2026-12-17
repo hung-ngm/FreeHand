@@ -215,7 +215,7 @@ def test_context_settings_are_opt_in_and_save_current_or_new_defaults(client, ch
                      "[...document.querySelectorAll('.workbench button')].find(b => "
                      "b.textContent === 'Save').click()")
     chrome_page.wait_for("view.state.compaction?.enabled === true")
-    assert client.hub.controller(sid).agent.cfg["compaction"]["threshold_tokens"] == 100000
+    assert client.request(f"/api/sessions/{sid}")[1]["state"]["compaction"]["threshold_tokens"] == 100000
     chrome_page.eval("const target = document.querySelector('.workbench[data-section=compaction] select'); "
                      "target.value = 'defaults'; target.dispatchEvent(new Event('change'))")
     # the new conversations' defaults are still off: saved as they are
@@ -224,7 +224,7 @@ def test_context_settings_are_opt_in_and_save_current_or_new_defaults(client, ch
                      "b.textContent === 'Save').click()")
     wait_until(lambda: session.read_settings().get("compaction", {}).get("enabled") is False,
                what="compaction defaults saved")
-    assert client.hub.controller(sid).agent.cfg["compaction"]["enabled"]
+    assert client.request(f"/api/sessions/{sid}")[1]["state"]["compaction"]["enabled"]
     assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
