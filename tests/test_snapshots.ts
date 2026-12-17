@@ -324,21 +324,37 @@ live("test_rewind_keeps_edits_to_other_files_when_the_turn_touched_a_name_git_re
     expect(read(join(work, "sub", "b.txt"))).toBe("b-human\n")
   }).pipe(Effect.provide(layer(tmp_path))))
 
-live("test_the_same_lines_changed_between_turns_stop_the_rewind_until_forced_and_can_be_put_back", (tmp_path) =>
+const human_edited_between_turns = (tmp_path: string) =>
   Effect.gen(function*() {
     const { work, snaps, turn } = yield* turns(tmp_path, { "a.txt": "a0\n", "b.txt": "b0\n", "notes.txt": "n0\n" })
     const c1 = yield* turn("turn 1", { "a.txt": "a1-agent\n" })
     writeFileSync(join(work, "a.txt"), "a1-human\n")
     writeFileSync(join(work, "notes.txt"), "n1-human\n")
     yield* turn("turn 2", { "b.txt": "b1-agent\n" })
+    return { work, snaps, c1 }
+  })
+
+live("test_the_same_lines_changed_between_turns_stop_the_rewind_until_forced_and_can_be_put_back", (tmp_path) =>
+  Effect.gen(function*() {
+    const { snaps, c1 } = yield* human_edited_between_turns(tmp_path)
     const preview = Object.fromEntries((yield* snaps.preview_restore_to(c1)).map((f) => [f.path, f.conflict]))
     expect(preview).toEqual({ "a.txt": true, "b.txt": false })
+  }).pipe(Effect.provide(layer(tmp_path))))
+
+live("test_the_same_lines_changed_between_turns_stop_the_rewind (unforced)", (tmp_path) =>
+  Effect.gen(function*() {
+    const { work, snaps, c1 } = yield* human_edited_between_turns(tmp_path)
     const stopped = yield* Effect.flip(snaps.restore_to(c1, true))
     expect(stopped).toBeInstanceOf(SnapshotConflict)
     expect(stopped.message).toMatch(/a\.txt changed after the agent edited it/)
     expect((stopped as SnapshotConflict).paths).toEqual(["a.txt"])
     expect([read(join(work, "a.txt")), read(join(work, "b.txt"))]).toEqual(["a1-human\n", "b1-agent\n"])
     expect(yield* snaps.entries()).toHaveLength(2)
+  }).pipe(Effect.provide(layer(tmp_path))))
+
+live("test_the_same_lines_changed_between_turns_rewind_when_forced_and_can_be_put_back (forced)", (tmp_path) =>
+  Effect.gen(function*() {
+    const { work, snaps, c1 } = yield* human_edited_between_turns(tmp_path)
     yield* snaps.restore_to(c1, true, true)
     expect(["a.txt", "b.txt", "notes.txt"].map((p) => read(join(work, p)))).toEqual(["a0\n", "b0\n", "n1-human\n"])
     const [before, paths] = snaps.overwritten!
