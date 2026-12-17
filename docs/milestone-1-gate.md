@@ -4,11 +4,11 @@ The record of running every Verify item of ticket 22 in `IMPLEMENTATION_PLAN.md`
 `effect-ts-port/22-milestone-1-gate` (base `94733d5`), Linux x86_64, Bun 1.4.4. The Python runtime reports version
 0.1.5 and the binary 0.2.0.
 
-Result: five items pass. One fails, and ticket 22a now covers it. The gate stays open until 22a is done.
+Result: all six items pass. The first run failed `check:tests`; ticket 22a fixed it, and the rerun below passes.
 
 | Verify item | Result |
 |---|---|
-| `bun run check:tests` reports every runtime test file as ported | fails: ticket 22a |
+| `bun run check:tests` reports every runtime test file as ported | passes after ticket 22a |
 | Conformance passes with `--impl=binary` and `--impl=compare` | passes |
 | The first request is byte-identical for each provider | passes, with the header differences below |
 | `bun run check:deps` | passes |
@@ -37,6 +37,27 @@ To find them, every unported file that imports `freehand.runtime` was parsed. A 
 names a runtime module and none of `cli`, `session`, `server`, `ui`, `control`, the web API client or the workbench.
 Each hit was then read by hand. Copilot tests (ticket 31) and tests that go through the server or interface were left
 out. Ticket 22a lists the tests by name.
+
+### Rerun after ticket 22a
+
+Rerun on branch `effect-ts-port/22a-runtime-tests`. `bun run check:tests` exits 0 and prints `Files in scope: 33,
+not yet ported: 125, tests matched: 231, exempt: 121, missing: 0`. The same search was run on the 122 unported files
+outside `tests/conformance`. Every test it still flags is one the first run had already read and left out:
+
+| File | Tests flagged | Why it is not a runtime test |
+|---|---|---|
+| `tests/test_copilot.py`, `tests/test_copilot_sdk_contract.py` | 18, 1 | Copilot, ticket 31 |
+| `tests/test_packaging.py` | 1 | release version checks across `package.json` and `desktop/` |
+| `tests/test_progress_settings.py` | 1 | the browser settings API |
+| `tests/test_signin_refresh_during_discovery.py` | 1 | the browser's model picker |
+| `tests/test_web_polish.py` | 1 | a real-browser page |
+
+Reading the files by hand found what the search had missed. `tests/test_upstream_faults.py` is runtime-only: the
+search flagged 4 of its 6 tests, and the first run left the file out. Five tests in
+`tests/test_key_stays_with_its_service.py` and two in `tests/test_stop_under_lock.py` use the session module only to
+create the session directory. Ticket 22a ported all of them. A wider search then found no other candidate: it looked
+for tests that use a fake provider, `make_session` or `Agent` and name no interface module. Its only hits were ACP
+tests (ticket 30) and real-browser tests.
 
 ## Conformance
 

@@ -3,41 +3,7 @@ import * as Effect from "effect/Effect"
 import * as Stream from "effect/Stream"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
-import { anthropic_params } from "./fake_providers.ts"
-
-const _dummy_agent = (
-  model: string,
-  api_base = "https://api.openai.com/v1",
-  items: Array<Dict> | null = null,
-  effort: string | null = "high"
-) => {
-  const events: Array<readonly [string, Dict]> = []
-  return {
-    cfg: {
-      model,
-      api_base,
-      reasoning_effort: effort,
-      stream: true,
-      parallel_tool_calls: true,
-      send_reasoning: "auto"
-    } as Dict,
-    prompt: "You are a test agent.",
-    items: items ?? [],
-    tools: [{
-      type: "function",
-      name: "bash",
-      description: "run",
-      parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] }
-    }],
-    meta: { session_id: "00000000000040008000000000000001" },
-    steerable: true,
-    _ws_off: false,
-    _on_stream: (k: string, d: Dict) => {
-      events.push([k, d])
-    },
-    _events: events
-  }
-}
+import { _dummy_agent, anthropic_params } from "./fake_providers.ts"
 
 const bytes = (text: string) => new TextEncoder().encode(text)
 const data = (value: unknown) => `data: ${dumps(value)}\n\n`
