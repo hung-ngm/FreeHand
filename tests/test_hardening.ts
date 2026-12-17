@@ -25,6 +25,7 @@ import { Snapshots } from "../src/freehand/snapshots.ts"
 import { FakeChat } from "./fake_providers.ts"
 import { agent_layer, call, FakeResponses, make_session, run_agent, say, transcript } from "./fakes.ts"
 import { cli_layer, freehand_home, in_tmp, run_cli } from "./headless.ts"
+import { in_process, stop_daemon } from "./mcp_fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -263,7 +264,7 @@ const MD_JS = readFileSync(new URL("../src/freehand/web/md.js", import.meta.url)
 
 it.live("test_mcp_sanitizes_mime_extension_and_persistent_daemon_keeps_state", () =>
   in_tmp((tmp_path) =>
-    Effect.gen(function*() {
+    in_process(Effect.gen(function*() {
       const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
       const text = yield* mcp.result_text({
         content: [{ type: "image", data: png, mimeType: "image/../../evil;x=1" }]
@@ -296,8 +297,8 @@ it.live("test_mcp_sanitizes_mime_extension_and_persistent_daemon_keeps_state", (
         const second = yield* run_cli(["mcp", "call", "counter", "inc"], tmp_path)
         expect([second.rc, second.out.trim()]).toEqual([0, "n=2"])
         expect(statSync(sock).mode & 0o777).toBe(0o600)
-      }).pipe(Effect.ensuring(Effect.ignore(mcp._sock_call(sock, { op: "stop" }, 2.0))))
-    }).pipe(Effect.provide(cli_layer(tmp_path)))
+      }).pipe(Effect.ensuring(stop_daemon(sock)))
+    })).pipe(Effect.provide(cli_layer(tmp_path)))
   ))
 
 it.live("test_snapshots_batch_restore_and_md_js_nested_links", () =>
