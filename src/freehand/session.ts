@@ -38,6 +38,7 @@ import {
   path_join,
   pure_path,
   py_eq,
+  py_equal,
   py_float,
   py_head,
   py_int,
@@ -1171,18 +1172,6 @@ export const auto_title = (d: string): Effect.Effect<string | null, never, Agent
     return title
   })
 
-const same = (a: unknown, b: unknown): boolean => {
-  if (Array.isArray(a) || Array.isArray(b)) {
-    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => same(x, b[i]))
-  }
-  if (isDict(a) || isDict(b)) {
-    if (!isDict(a) || !isDict(b)) return false
-    const keys = Object.keys(a)
-    return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && same(a[k], b[k]))
-  }
-  return py_eq(a ?? null, b ?? null)
-}
-
 export const save_session_setting = (
   config: Dict,
   key: string,
@@ -1194,8 +1183,8 @@ export const save_session_setting = (
     if (truthy(field(data, "active_connection")) && !py_eq(field(config, "connection_id"), data.active_connection)) {
       return
     }
-    if (!same(field(config, "gateway"), field(data, "gateway"))) return
-    if (!truthy(field(config, "gateway")) && !same(connections.identity(config), connections.identity(data))) return
+    if (!py_equal(field(config, "gateway"), field(data, "gateway"))) return
+    if (!truthy(field(config, "gateway")) && !py_equal(connections.identity(config), connections.identity(data))) return
     data[key] = value
     sync_connection(data)
     yield* write_settings(data)

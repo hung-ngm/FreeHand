@@ -1,6 +1,7 @@
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import type * as FileSystem from "effect/FileSystem"
+import * as PlatformError from "effect/PlatformError"
 import { plan_signs } from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
 import * as providers from "./runtime/providers.ts"
@@ -11,6 +12,7 @@ import {
   getenv,
   isDict,
   py_eq,
+  py_equal,
   py_len,
   py_or,
   py_str,
@@ -40,7 +42,7 @@ export const identity = (config: Dict): ReadonlyArray<unknown> => {
   return [name, base, py_or(providers.key_env(config, prov), ""), mode, field(config, "gateway")]
 }
 
-const same = (a: Dict, b: Dict): boolean => py_eq(identity(a), identity(b))
+const same = (a: Dict, b: Dict): boolean => py_equal(identity(a), identity(b))
 
 export const label = (config: Dict): string => {
   if (field(config, "provider") === providers.COPILOT) return "GitHub Copilot"
@@ -284,7 +286,7 @@ export const saved_models = (cfg: Dict): Effect.Effect<Array<string> | null, nev
     if (!Array.isArray(models) || !models.length || !models.every((m) => typeof m === "string" && m)) return null
     const config = isDict(profile) ? field(profile, "config") : null
     if (!isDict(config)) return null
-    if (!py_eq(field(cfg, "gateway"), field(config, "gateway"))) return null
+    if (!py_equal(field(cfg, "gateway"), field(config, "gateway"))) return null
     if (!truthy(field(cfg, "gateway")) && !same(cfg, config)) return null
     return [...models] as Array<string>
   })
@@ -403,7 +405,15 @@ export const mutate = (
         yield* require(request.confirm === true, "Confirm connection removal.")
         delete profiles[cid!]
       }
-      yield* session.write_settings(data)
+      yield* session.write_settings(data).pipe(Effect.catchDefect((defect) =>
+        PlatformError.isPlatformError(defect)
+          ? fail(
+            "Could not save the connection. A submitted credential change may already be saved; " +
+              "check disk permissions and try again.",
+            500
+          )
+          : Effect.die(defect)
+      ))
     }))
     return { id: cid, ok: true, check_required }
   })
