@@ -4,7 +4,10 @@ import { mkdirSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
 import * as Effect from "effect/Effect"
 import * as inputs from "../src/freehand/inputs.ts"
+import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import { FakeResponses, say } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
+import { started, wait_until } from "./repl_driver.ts"
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Array.from({ length: 32 }, () => 0)])
 
@@ -242,6 +245,68 @@ describe("test_converted_windows_images_still_get_attachment_validation", () => 
           const found = yield* inputs.find_images(String.raw`C:\Pictures\shot.png`, tmp_path, limit)
           expect(found).toEqual([[], [`${path} was not attached (${reason})`]])
         }).pipe(linux)
+      }))
+  }
+})
+
+const user_texts = (request: Dict): Array<string> =>
+  (request.input as Array<Dict>).filter((i) => i.role === "user")
+    .flatMap((i) => (i.content as Array<Dict>).map((c) => String(c.text ?? "")))
+
+it.live("test_bang_shares_output_and_double_bang_does_not", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[say("Seen.")]])
+    return Effect.scoped(Effect.gen(function*() {
+      const drv = yield* started(tmp_path, srv.url)
+      drv.send("!echo visible-output\r")
+      yield* wait_until(() => drv.out.includes("The model will see this output"), "the shared command")
+      drv.send("!!echo private-output\r")
+      yield* wait_until(() => drv.out.includes("private-output"), "the private command")
+      yield* drv.turn("what did my command print?")
+      expect(yield* drv.quit()).toBe(0)
+      const texts = user_texts(srv.requests[0]!)
+      expect(texts.some((t) => t.includes("$ echo visible-output\nvisible-output\n[exit 0]"))).toBe(true)
+      expect(texts.some((t) => t.includes("private-output"))).toBe(false)
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+it.live("test_an_image_path_in_a_message_is_attached", () =>
+  in_tmp((tmp_path) => {
+    writeFileSync(join(tmp_path, "shot.png"), PNG)
+    const srv = new FakeResponses([[say("A screenshot.")]])
+    return Effect.scoped(Effect.gen(function*() {
+      const drv = yield* started(tmp_path, srv.url)
+      yield* drv.turn("what is in shot.png?")
+      expect(yield* drv.quit()).toBe(0)
+      const parts = ((srv.requests[0]!.input as Array<Dict>).at(-1)!.content) as Array<Dict>
+      expect(String(parts[0]!.text).endsWith("what is in shot.png?")).toBe(true)
+      expect(parts[1]!.type).toBe("input_image")
+      expect(drv.out.replace(/\s/g, "")).toContain("shot.png·40bytes")
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+describe("test_a_windows_image_path_reaches_the_model_as_an_image", () => {
+  for (const pasted of [false, true]) {
+    it.live(`pasted=${pasted}`, () =>
+      in_tmp((tmp_path) => {
+        const { linux, path } = wsl_image(tmp_path)
+        const srv = new FakeResponses([[say("A screenshot.")]])
+        const raw = String.raw`C:\Users\me\Pictures\shot.png`
+        const text = `what is in ${raw}?`
+        return Effect.scoped(Effect.gen(function*() {
+          const drv = yield* started(tmp_path, srv.url)
+          yield* drv.turn(pasted ? `what is in \x1b[200~${raw}\x1b[201~?` : text)
+          expect(yield* drv.quit()).toBe(0)
+          const parts = ((srv.requests[0]!.input as Array<Dict>).at(-1)!.content) as Array<Dict>
+          expect(parts[1]!.type).toBe("input_image")
+          if (pasted) {
+            expect(String(parts[0]!.text)).toContain("[Image #1]")
+            expect(drv.app.image_paths.get(1)).toBe(path)
+          } else {
+            expect(String(parts[0]!.text).endsWith(text)).toBe(true)
+          }
+          expect(drv.out.replace(/\s/g, "")).toContain("shot.png·40bytes")
+        })).pipe(linux, Effect.provide(cli_layer(tmp_path, srv.client)))
       }))
   }
 })

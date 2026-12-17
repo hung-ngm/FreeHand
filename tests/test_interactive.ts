@@ -20,6 +20,7 @@ import {
   agent_layer,
   alive,
   call,
+  developer_texts,
   FakeResponses,
   fetch_client,
   group_alive,
@@ -34,7 +35,7 @@ import {
   until
 } from "./fakes.ts"
 import { cli_layer, in_tmp, run_cli } from "./headless.ts"
-import { Driver, wait_until } from "./repl_driver.ts"
+import { Driver, started as started_terminal, wait_until } from "./repl_driver.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -465,3 +466,81 @@ it.live("test_the_terminal_names_a_session_after_its_first_exchange", () =>
       expect(srv.requests.length).toBe(2)
     })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
   }))
+
+it.live("test_typing_while_the_model_works_is_delivered_at_its_next_step", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[call("bash", 1, { command: "sleep 1.5; echo slept" })], [say("Checked both.")]])
+    return Effect.scoped(Effect.gen(function*() {
+      const drv = yield* started_terminal(tmp_path, srv.url)
+      drv.send("check a\r")
+      yield* wait_until(() => drv.app.busy && srv.requests.length > 0, "the first model call")
+      drv.send("also check b\r")
+      yield* wait_until(() => drv.app.queued.length === 1 && drv.app.queued[0] === "also check b", "the queued message")
+      yield* drv.wait_idle()
+      expect(yield* drv.quit()).toBe(0)
+      expect(srv.requests.length).toBe(2)
+      const second = srv.requests[1]!.input as Array<Dict>
+      const texts = second.filter((i) => i.role === "user")
+        .flatMap((i) => (i.content as Array<Dict>).map((c) => String(c.text ?? "")))
+      expect(texts.at(-1)).toBe("also check b")
+      const out_at = Math.max(...second.flatMap((i, n) => (i.type === "function_call_output" ? [n] : [])))
+      const user_at = Math.max(...second.flatMap((i, n) => (i.role === "user" ? [n] : [])))
+      expect(user_at).toBeGreaterThan(out_at)
+      expect(drv.out).toContain("Checked both.")
+      expect(drv.out.indexOf("also check b")).toBeLessThan(drv.out.indexOf("Checked both."))
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+it.live("test_esc_stops_a_running_command_and_the_session_goes_on", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([
+      [call("bash", 1, { command: "echo $$ > pid; sleep 30" })],
+      [say("Stopped, as you asked.")]
+    ])
+    const pid_file = join(tmp_path, "pid")
+    return Effect.scoped(Effect.gen(function*() {
+      const drv = yield* started_terminal(tmp_path, srv.url)
+      drv.send("run the long job\r")
+      yield* wait_until(() => existsSync(pid_file) && readFileSync(pid_file, "utf8").trim() !== "", "the command")
+      const t0 = Date.now()
+      drv.send("\x1b")
+      yield* drv.wait_idle()
+      expect(Date.now() - t0).toBeLessThan(5000)
+      expect(drv.out).toContain("Interrupted")
+      const pid = Number(readFileSync(pid_file, "utf8"))
+      yield* wait_until(() => !alive(pid), "the command's process to exit")
+      yield* drv.turn("ok, what happened?")
+      expect(yield* drv.quit()).toBe(0)
+      const sent = srv.requests[1]!.input as Array<Dict>
+      expect(sent.filter((i) => i.type === "function_call_output").map((i) => i.output))
+        .toEqual(["[interrupted by the user before this finished]"])
+      expect(developer_texts(sent).some((t) => t.includes("interrupted your previous turn"))).toBe(true)
+    })).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+it.live("test_ctrl_c_cuts_a_model_response_that_is_still_streaming", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      let asked = 0
+      const server = yield* serve(async (request) => {
+        await request.json()
+        asked += 1
+        const created = 'event: response.created\ndata: {"type": "response.created", "response": {}}\n\n'
+        return new Response(new ReadableStream({ start: (body) => body.enqueue(new TextEncoder().encode(created)) }), {
+          headers: { "Content-Type": "text/event-stream" }
+        })
+      })
+      const client = yield* fetch_client
+      yield* Effect.gen(function*() {
+        const drv = yield* started_terminal(tmp_path, `http://127.0.0.1:${server.port}`)
+        drv.send("think hard\r")
+        yield* wait_until(() => drv.app.busy && asked > 0, "the open response")
+        const t0 = Date.now()
+        drv.send("\x03")
+        yield* drv.wait_idle()
+        expect(Date.now() - t0).toBeLessThan(5000)
+        expect(drv.out).toContain("Interrupted")
+        expect(yield* drv.quit()).toBe(0)
+      }).pipe(Effect.provide(cli_layer(tmp_path, client)))
+    }))
+  ))

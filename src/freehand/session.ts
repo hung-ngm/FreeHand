@@ -287,6 +287,62 @@ export const strftime = (format: string, millis: number): string => {
   return format.replace(/%([YmdHMSz])/g, (_, key: string) => parts[key]!)
 }
 
+const SHLEX_SPACE = " \t\r\n"
+
+export const shlex_split = (text: string): Array<string> => {
+  const chars = Array.from(text)
+  const out: Array<string> = []
+  let token = ""
+  let started = false
+  let i = 0
+  while (i < chars.length) {
+    const c = chars[i]!
+    if (SHLEX_SPACE.includes(c)) {
+      if (started) out.push(token)
+      token = ""
+      started = false
+      i += 1
+    } else if (c === "\\") {
+      if (i + 1 >= chars.length) throw new Error("No escaped character")
+      token += chars[i + 1]
+      started = true
+      i += 2
+    } else if (c === "'") {
+      const close = chars.indexOf("'", i + 1)
+      if (close < 0) throw new Error("No closing quotation")
+      token += chars.slice(i + 1, close).join("")
+      started = true
+      i = close + 1
+    } else if (c === "\"") {
+      started = true
+      i += 1
+      while (true) {
+        if (i >= chars.length) throw new Error("No closing quotation")
+        const d = chars[i]!
+        if (d === "\"") {
+          i += 1
+          break
+        }
+        if (d === "\\") {
+          if (i + 1 >= chars.length) throw new Error("No escaped character")
+          const next = chars[i + 1]!
+          token += next === "\"" || next === "\\" ? next : d + next
+          i += 2
+          continue
+        }
+        token += d
+        i += 1
+      }
+    } else {
+      token += c
+      started = true
+      i += 1
+    }
+  }
+  if (started) out.push(token)
+  return out
+}
+
 export const shlex_quote = (text: string): string => {
   if (!text) return "''"
   if (/^[\w@%+=:,./-]+$/.test(text)) return text

@@ -301,3 +301,28 @@ it("test_a_link_in_a_reply_reads_as_its_words_and_address_not_as_escape_codes", 
   expect(shown).toEqual(["See the docs (https://example.com/docs) now.", "linked words"])
   expect(log.text().join("\n")).not.toContain("\x1b")
 })
+
+it("test_the_command_menu_and_the_shortcuts_fit_a_narrow_terminal", () => {
+  let area = new tui.InputArea({ busy: false, palette: DARK, footer_parts: () => ["m", null, ""] }, 80)
+  for (const columns of [60, 80, 120]) {
+    area = new tui.InputArea({ busy: false, palette: DARK, footer_parts: () => ["m", null, ""] }, columns, {
+      commands: ui.COMMANDS,
+      rows: 40
+    })
+    area.buffer.set_document("/", 1)
+    area.text_changed()
+    const menu = area.menu_lines().map(tui.plain)
+    expect(menu[0]!.startsWith(" ❯ /diff")).toBe(true)
+    expect(menu[1]!.startsWith("   /undo")).toBe(true)
+    expect(menu.length).toBe(tui.MENU_ROWS + 1)
+    expect(menu.at(-1)!.startsWith(`   1 of ${Object.keys(ui.COMMANDS).length}`)).toBe(true)
+    for (const line of menu) expect(tui.cell_len(line)).toBeLessThanOrEqual(columns)
+    const keys = area.help_lines().map(tui.plain)
+    for (const line of keys) expect(tui.cell_len(line)).toBeLessThanOrEqual(columns)
+    expect(keys.length).toBe(({ 60: 9, 80: 9, 120: 6 } as Record<number, number>)[columns])
+    const named = tui.SHORTCUTS.slice(0, 3).map(([key]) => key)
+    expect(keys.reduce((n, line) => n + named.filter((key) => line.includes(key)).length, 0)).toBeGreaterThanOrEqual(3)
+  }
+  const selected = area.menu_lines().flat().filter(([, text]) => text.startsWith("/diff")).map(([s]) => s)
+  expect(selected).toEqual(["suggest.selected"])
+})

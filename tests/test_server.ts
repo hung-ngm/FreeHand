@@ -676,6 +676,7 @@ it.live("test_a_session_is_created_run_and_read_back_through_the_api", () =>
     ])
     return Effect.scoped(Effect.gen(function*() {
       yield* session.save_setting("api_base", fake.url)
+      yield* session.save_setting("session_titles", "off")
       yield* session.set_trust(tmp_path, true)
       const s = yield* start(tmp_path)
       const first_state = (yield* call(s, "/api/state"))

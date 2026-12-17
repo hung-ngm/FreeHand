@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import * as Cause from "effect/Cause"
@@ -10,6 +10,7 @@ import * as Fiber from "effect/Fiber"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
+import * as tui from "../src/freehand/tui.ts"
 import * as ui from "../src/freehand/ui.ts"
 import { agent_layer, call, FakeResponses, make_session, say, transcript } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
@@ -201,3 +202,39 @@ it.effect("test_a_turn_stopped_before_it_began_keeps_what_another_window_did", (
       expect(srv.requests).toHaveLength(1)
     }).pipe(Effect.provide(agent_layer(h, srv.client)))
   }))
+
+const saved = (d: string) => {
+  const path = join(d, "transcript.json")
+  return existsSync(path) ? readFileSync(path, "latin1") : null
+}
+
+it.live("test_output_is_not_shared_into_a_turn_another_window_is_running", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      yield* session.set_trust(tmp_path, true)
+      const s = yield* start(tmp_path)
+      const c = yield* s.hub.controller(basename(yield* session.create(tmp_path, { interactive: true })))
+      let output = ""
+      const app = yield* ui.Interactive.make(yield* session.create(tmp_path, { interactive: true }), tmp_path, {
+        console: new tui.TextConsole((t) => {
+          output += t
+        }, 160)
+      })
+      const [event, before, after] = yield* Effect.scoped(Effect.gen(function*() {
+        for (const d of [c.dir, app.dir]) yield* (yield* runtime.Agent.make(d))._session_lock()
+        const before = [saved(c.dir), saved(app.dir)]
+        const event = yield* c.shell("echo from-the-browser")
+        yield* app.shell("!echo from-the-terminal")
+        return [event, before, [saved(c.dir), saved(app.dir)]] as const
+      }))
+      expect(after).toEqual(before)
+      expect(event.shared).toBe(false)
+      expect(String(event.output)).toContain("from-the-browser")
+      expect(c.elsewhere).toBe(true)
+      const shown = output.split(/\s+/).filter(Boolean).join(" ")
+      expect(shown).toContain("from-the-terminal")
+      expect(shown).toContain("this output was not shared")
+      expect(shown).not.toContain("The model will see this output")
+      expect((yield* c.shell("echo from-the-browser")).shared).toBe(true)
+      expect(said_by_the_person(c.dir)).toEqual(["[exit 0]"])
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))

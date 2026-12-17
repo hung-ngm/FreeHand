@@ -1,6 +1,10 @@
-"""One turn on the full screen, as a person sees it: the first message, a reply in Markdown and a run of commands.
+"""The full screen as a person sees it: the first message, a reply in Markdown, a run of commands, stopping a turn,
+a message typed while the model works, and shell commands.
 With --terminal-binary these run the compiled executable instead of `python -m freehand`."""
 from __future__ import annotations
+
+import json
+import time
 
 import pytest
 
@@ -84,3 +88,63 @@ def test_a_run_of_commands_folds_into_one_line(terminal):
     assert "Looked around." in shown and shown.index("Read 1 file") < shown.index("Looked around.")
     quit_cleanly(term)
     assert len(srv.requests) == 4
+
+
+def wait_gone(term, words, timeout=20.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if words not in term.shown:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"{words!r} is still on the screen:\n{term.shown}")
+
+
+@pytest.mark.parametrize("key", ["\x1b", "\x03"])
+def test_esc_or_ctrl_c_stops_a_running_command_and_the_session_goes_on(terminal, key):
+    term, srv = terminal([[call("bash", 1, command="sleep 30")], [say("Stopped, as asked.")]])
+    term.wait_shown("Ask anything")
+    term.send("run the long job\r")
+    term.wait_shown("esc to interrupt")
+    term.wait_shown("$ sleep 30")
+    term.send(key)
+    term.wait_shown("Interrupted")
+    term.wait_shown("? for shortcuts")
+    term.send("what happened?\r")
+    term.wait_shown("Stopped, as asked.")
+    quit_cleanly(term)
+    outputs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+    assert outputs == ["[interrupted by the user before this finished]"]
+
+
+def test_a_message_typed_while_the_model_works_waits_and_up_takes_it_back(terminal):
+    term, srv = terminal([[call("bash", 1, command="sleep 4")], [say("Done.")]])
+    term.wait_shown("Ask anything")
+    term.send("run the job\r")
+    term.wait_shown("$ sleep 4")
+    term.send("oops, not this\r")
+    term.wait_shown("↳ oops, not this · at the next step · ↑ takes it back")
+    term.send("\x1b[A")
+    wait_gone(term, "↳ oops")
+    term.wait_shown("› oops, not this")
+    term.send("\x15")
+    term.send("also check b\r")
+    term.wait_shown("↳ also check b · at the next step")
+    term.wait_shown("Worked for")
+    quit_cleanly(term)
+    second = json.dumps(srv.requests[1]["input"])
+    assert "also check b" in second and "oops" not in second
+
+
+def test_bang_runs_a_shell_command_shares_its_output_and_double_bang_keeps_it_private(terminal):
+    term, srv = terminal([[say("Seen.")]])
+    term.wait_shown("Ask anything")
+    term.send("!echo visible-output\r")
+    term.wait_shown("The model will see this output with your next message")
+    assert "! echo visible-output" in term.shown and "  visible-output" in term.shown
+    term.send("!!echo private-output\r")
+    term.wait_shown("! echo private-output")
+    term.send("what did my command print?\r")
+    term.wait_shown("Seen.")
+    quit_cleanly(term)
+    sent = json.dumps(srv.requests[0]["input"])
+    assert "$ echo visible-output\\nvisible-output\\n[exit 0]" in sent and "private-output" not in sent

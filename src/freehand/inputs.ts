@@ -10,7 +10,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Stream from "effect/Stream"
 import * as attachments from "./attachments.ts"
 import { exit_code, truncate_middle } from "./runtime/agent.ts"
-import { expanduser, path_join, pure_path, utf8_decode } from "./runtime/pycompat.ts"
+import { expanduser, getenv, path_join, pure_path, utf8_decode, utf8_encode, which } from "./runtime/pycompat.ts"
 import { GIT } from "./session.ts"
 
 export const SKIP_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache",
@@ -56,6 +56,7 @@ export const capture = (
 export interface Native {
   readonly platform: string
   readonly wslpath: (raw: string) => Effect.Effect<Captured | null, never, ChildProcessSpawner.ChildProcessSpawner>
+  readonly capture?: typeof capture
 }
 
 export const Native = Context.Reference<Native>("freehand/inputs/Native", {
@@ -173,32 +174,37 @@ export class FileIndex {
   }
 
   matches(query: string, limit = 30): Effect.Effect<Array<string>, never, Services> {
-    return Effect.gen({ self: this }, function*() {
-      const q = query.toLowerCase()
-      const rank = (path: string): number | null => {
-        const p = path.toLowerCase()
-        const base = p.slice(p.lastIndexOf("/") + 1)
-        if (p.startsWith(q)) return 0
-        if (base.startsWith(q)) return 1
-        if (base.includes(q)) return 2
-        if (p.includes(q)) return 3
-        let at = 0
-        for (const ch of q) {
-          at = p.indexOf(ch, at)
-          if (at < 0) return null
-          at += ch.length
-        }
-        return 4
+    return Effect.map(this.list(), () => this.matches_now(query, limit))
+  }
+
+  stale(): boolean {
+    return Date.now() / 1000 - this.loaded > 15
+  }
+
+  matches_now(query: string, limit = 30): Array<string> {
+    const q = query.toLowerCase()
+    const rank = (path: string): number | null => {
+      const p = path.toLowerCase()
+      const base = p.slice(p.lastIndexOf("/") + 1)
+      if (p.startsWith(q)) return 0
+      if (base.startsWith(q)) return 1
+      if (base.includes(q)) return 2
+      if (p.includes(q)) return 3
+      let at = 0
+      for (const ch of q) {
+        at = p.indexOf(ch, at)
+        if (at < 0) return null
+        at += ch.length
       }
-      const files = yield* this.list()
-      const scored: Array<readonly [number, number, string]> = []
-      for (const p of [...files, ...this.dirs]) {
-        const r = rank(p.replace(/\/+$/, ""))
-        if (r !== null) scored.push([r, Array.from(p).length, p])
-      }
-      scored.sort((a, b) => a[0] - b[0] || a[1] - b[1] || (a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0))
-      return scored.slice(0, limit).map(([, , p]) => p)
-    })
+      return 4
+    }
+    const scored: Array<readonly [number, number, string]> = []
+    for (const p of [...this.files, ...this.dirs]) {
+      const r = rank(p.replace(/\/+$/, ""))
+      if (r !== null) scored.push([r, Array.from(p).length, p])
+    }
+    scored.sort((a, b) => a[0] - b[0] || a[1] - b[1] || (a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0))
+    return scored.slice(0, limit).map(([, , p]) => p)
   }
 }
 
@@ -259,7 +265,8 @@ export const run_shell = (
   command: string,
   cwd: string,
   max_chars: number,
-  stop: Deferred.Deferred<void>
+  stop: Deferred.Deferred<void>,
+  chunks: Array<Uint8Array> = []
 ): Effect.Effect<ShellRun, never, ChildProcessSpawner.ChildProcessSpawner> =>
   Effect.scoped(Effect.gen(function*() {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
@@ -267,7 +274,6 @@ export const run_shell = (
       ChildProcess.make("bash", ["-lc", command], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", ...STOP })
     ).pipe(Effect.orDie)
     yield* Effect.forkScoped(Effect.andThen(Deferred.await(stop), Effect.ignore(handle.kill(STOP))))
-    const chunks: Array<Uint8Array> = []
     yield* Stream.runForEach(handle.all, (chunk) => Effect.sync(() => chunks.push(chunk))).pipe(Effect.ignore)
     const status = yield* handle.exitStatus.pipe(Effect.orDie)
     const joined = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0))
@@ -279,3 +285,96 @@ export const run_shell = (
     const rc = exit_code(status)
     return { rc, output: truncate_middle(utf8_decode(joined, "replace"), max_chars, null), stopped: rc < 0 }
   }))
+
+export const clipboard_image: Effect.Effect<Uint8Array | null, never, Services> = Effect.gen(function*() {
+  const native = yield* Native
+  const run = native.capture ?? capture
+  const fs = yield* FileSystem.FileSystem
+  if (native.platform === "darwin") {
+    return yield* Effect.scoped(Effect.gen(function*() {
+      const tmp = yield* fs.makeTempDirectoryScoped()
+      for (const [cls, name] of [["PNGf", "clip.png"], ["TIFF", "clip.tiff"]] as const) {
+        let path = path_join(tmp, name)
+        const script = `set f to (open for access POSIX file "${path}" with write permission)\n` +
+          `try\nwrite (the clipboard as «class ${cls}») to f\nend try\nclose access f`
+        yield* run(["osascript", "-e", script], undefined, 5)
+        const size = yield* fs.stat(path).pipe(Effect.map((info) => Number(info.size)), Effect.orElseSucceed(() => 0))
+        if (size) {
+          if (cls === "TIFF") {
+            const png = path_join(tmp, "clip.png")
+            yield* run(["sips", "-s", "format", "png", path, "--out", png], undefined, 10)
+            path = png
+          }
+          const data = yield* fs.readFile(path).pipe(Effect.orElseSucceed(() => new Uint8Array()))
+          return data.length ? data : null
+        }
+      }
+      return null
+    }))
+  }
+  const listed = (out: Captured | null) => (out ? utf8_decode(out.stdout, "replace").split(/\s+/) : [])
+  if ((yield* getenv("WAYLAND_DISPLAY")) && (yield* which("wl-paste"))) {
+    if (listed(yield* run(["wl-paste", "--list-types"], undefined, 5)).includes("image/png")) {
+      const out = yield* run(["wl-paste", "--type", "image/png"], undefined, 5)
+      return out?.stdout.length ? out.stdout : null
+    }
+  }
+  if (yield* which("xclip")) {
+    const targets = yield* run(["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"], undefined, 5)
+    if (listed(targets).includes("image/png")) {
+      const out = yield* run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], undefined, 5)
+      return out?.stdout.length ? out.stdout : null
+    }
+  }
+  return null
+}).pipe(Effect.scoped, Effect.catch(() => Effect.succeed(null)))
+
+export const load_history = (
+  filename: string,
+  cwd: string
+): Effect.Effect<Array<string>, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const raw = yield* fs.readFile(filename).pipe(Effect.orElseSucceed(() => new Uint8Array()))
+    const here: Array<string> = []
+    const elsewhere: Array<string> = []
+    let lines: Array<string> = []
+    let where = ""
+    const add = () => {
+      if (lines.length) (where === cwd ? here : elsewhere).push(lines.join("").slice(0, -1))
+    }
+    const text = utf8_decode(raw, "replace")
+    for (const line of text.split(/(?<=\n)/)) {
+      if (!line) continue
+      if (line.startsWith("+")) {
+        lines.push(line.slice(1))
+        continue
+      }
+      add()
+      lines = []
+      if (line.startsWith("# ")) {
+        where = line.includes(" · ") ? line.slice(2).split(" · ").slice(1).join(" · ").trim() : ""
+      }
+    }
+    add()
+    return [...elsewhere, ...here]
+  })
+
+const stamp = (d: Date): string => {
+  const two = (n: number) => String(n).padStart(2, "0")
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ` +
+    `${two(d.getHours())}:${two(d.getMinutes())}:` +
+    `${two(d.getSeconds())}.${String(d.getMilliseconds() * 1000).padStart(6, "0")}`
+}
+
+export const store_history = (
+  filename: string,
+  cwd: string,
+  text: string
+): Effect.Effect<void, never, FileSystem.FileSystem> =>
+  Effect.flatMap(FileSystem.FileSystem, (fs) =>
+    fs.writeFile(
+      filename,
+      utf8_encode(`\n# ${stamp(new Date())} · ${cwd}\n` + text.split("\n").map((line) => `+${line}\n`).join("")),
+      { flag: "a" }
+    ).pipe(Effect.ignore))

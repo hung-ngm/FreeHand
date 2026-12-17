@@ -40,6 +40,7 @@ export interface Look {
   readonly italic?: boolean
   readonly underline?: boolean
   readonly strike?: boolean
+  readonly reverse?: boolean
 }
 
 const theme = (p: Palette): Record<string, string> => ({
@@ -50,10 +51,12 @@ const theme = (p: Palette): Record<string, string> => ({
   "markdown.link": `underline ${p.accent}`, "markdown.link_url": p.dim!, "markdown.block_quote": `italic ${p.dim}`,
   "markdown.hr": p.rule!, "markdown.table.border": p.rule!, "markdown.em": "italic", "markdown.strong": "bold",
   "markdown.s": "strike", "table.header": "bold", placeholder: p.dim!, flash: p.warn!, key: p.accent!,
-  "rule.shell": p.shell!, prompt: p.dim!, "prompt.shell": `bold ${p.shell}`
+  "rule.shell": p.shell!, prompt: p.dim!, "prompt.shell": `bold ${p.shell}`, suggest: "",
+  "suggest.selected": `bold ${p.accent}`, "suggest.desc": p.dim!, "suggest.desc.selected": p.accent!,
+  "suggest.mark": p.accent!
 })
 
-const ATTRIBUTES = new Set(["bold", "dim", "italic", "underline", "strike"])
+const ATTRIBUTES = new Set(["bold", "dim", "italic", "underline", "strike", "reverse"])
 
 export const look = (style: string, p: Palette): Look => {
   const names = theme(p)
