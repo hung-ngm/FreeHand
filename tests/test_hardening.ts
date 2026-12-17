@@ -1,9 +1,10 @@
 import { expect, it } from "@effect/vitest"
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Effect from "effect/Effect"
+import * as HttpClient from "effect/http/HttpClient"
 import * as Layer from "effect/Layer"
 import * as Socket from "effect/socket/Socket"
 import * as runtime from "../src/freehand/runtime/agent.ts"
@@ -11,7 +12,7 @@ import { utf8_decode } from "../src/freehand/runtime/pycompat.ts"
 import * as shellenv from "../src/freehand/runtime/shellenv.ts"
 import * as wsclient from "../src/freehand/runtime/wsclient.ts"
 import { FakeChat } from "./fake_providers.ts"
-import { agent_layer, FakeResponses, make_session, say } from "./fakes.ts"
+import { agent_layer, FakeResponses, make_session, run_agent, say } from "./fakes.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -40,6 +41,68 @@ it("test_shell_environment_policy_filtering", () => {
   const only = shellenv.filter_env(base, { inherit: "all", include_only: ["NORMAL_*"] })
   expect(only).toEqual({ NORMAL_VAR: "ok" })
 })
+
+it.effect("test_session_lock_rejects_concurrent_writer", () =>
+  temporary((tmp_path) => {
+    const h = make_session(tmp_path, "http://127.0.0.1:1")
+    return Effect.gen(function*() {
+      const [a1, a2] = [yield* runtime.Agent.make(h), yield* runtime.Agent.make(h)]
+      const second = Effect.flip(Effect.scoped(a2._session_lock()))
+      expect(yield* Effect.scoped(Effect.andThen(a1._session_lock(), second))).toBeInstanceOf(runtime.SessionBusy)
+    }).pipe(Effect.provide(agent_layer(h, new FakeChat([]).client)))
+  }))
+
+const run_main = (h: string) =>
+  runtime.main.pipe(
+    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+    Effect.provide(agent_layer(h, new FakeChat([]).client, { FREEHAND_SESSION: h }))
+  )
+
+it.effect("test_main_leaves_a_busy_session_untouched", () =>
+  temporary((tmp_path) => {
+    const h = make_session(tmp_path, "http://127.0.0.1:1")
+    mkdirSync(join(h, ".state"), { recursive: true })
+    const transcript_before = JSON.stringify({ items: [{ role: "user", content: "keep me" }] })
+    const meta_before = JSON.stringify({ turn: 4, session_id: "keep-this" })
+    writeFileSync(join(h, "transcript.json"), transcript_before)
+    writeFileSync(join(h, ".state", "meta.json"), meta_before)
+    return Effect.gen(function*() {
+      const agent = yield* runtime.Agent.make(h)
+      expect(yield* Effect.scoped(Effect.andThen(agent._session_lock(), run_main(h)))).toBe(2)
+      expect(readFileSync(join(h, "transcript.json"), "utf8")).toBe(transcript_before)
+      expect(readFileSync(join(h, ".state", "meta.json"), "utf8")).toBe(meta_before)
+      expect(existsSync(join(h, ".state", "last_error.txt"))).toBe(false)
+    }).pipe(Effect.provide(agent_layer(h, new FakeChat([]).client)))
+  }))
+
+it.effect("test_main_does_not_truncate_when_metadata_is_malformed", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const h = make_session(tmp_path, "http://127.0.0.1:1")
+      mkdirSync(join(h, ".state"), { recursive: true })
+      const transcript_before = JSON.stringify({ items: [{ role: "user", content: "keep me" }] })
+      writeFileSync(join(h, "transcript.json"), transcript_before)
+      writeFileSync(join(h, ".state", "meta.json"), "{not json")
+      expect(yield* run_main(h)).toBe(1)
+      expect(readFileSync(join(h, "transcript.json"), "utf8")).toBe(transcript_before)
+      expect(readFileSync(join(h, ".state", "last_error.txt"), "utf8")).toContain("JSONDecodeError")
+    })
+  ))
+
+it.effect("a session lock left by a process that is gone is taken over and removed after the run", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeResponses([[say("ok")]])
+      const h = make_session(tmp_path, srv.url)
+      const owner = join(h, ".state", "session.pid")
+      mkdirSync(join(h, ".state"), { recursive: true })
+      writeFileSync(owner, `${2 ** 22 + 1}\n`)
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      expect(srv.requests.length).toBe(1)
+      expect(existsSync(owner)).toBe(false)
+      expect(readFileSync(join(h, ".state", "session.lock"), "utf8")).toBe("")
+    })
+  ))
 
 it.effect("test_tool_bash_validates_timeout_bounds", () =>
   temporary((tmp_path) =>

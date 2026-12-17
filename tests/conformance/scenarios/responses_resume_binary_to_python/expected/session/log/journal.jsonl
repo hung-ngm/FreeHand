@@ -1,0 +1,6 @@
+{"ts": <time>, "turn": 1, "kind": "model_call", "request": 1, "model": "fake", "request_model": "fake", "status": "completed", "input_tokens": 1000, "cached_tokens": 900, "cache_write_tokens": 0, "output_tokens": 50, "reasoning_tokens": 20, "cost_usd": 0.0044, "latency_s": <duration>, "incomplete": null}
+{"ts": <time>, "turn": 1, "kind": "tool_call", "tool": "bash", "args": "{\"command\": \"kill -INT $PPID; sleep 5\"}"}
+{"ts": <time>, "turn": 1, "kind": "tool_result_repair", "added": 1}
+{"ts": <time>, "turn": 2, "kind": "model_call", "request": 1, "model": "fake", "request_model": "fake", "status": "completed", "input_tokens": 1001, "cached_tokens": 900, "cache_write_tokens": 0, "output_tokens": 50, "reasoning_tokens": 20, "cost_usd": 0.00441, "latency_s": <duration>, "incomplete": null}
+{"ts": <time>, "turn": 2, "kind": "assistant", "text": "The command was cut off; picking up again."}
+{"ts": <time>, "turn": 2, "kind": "finish", "status": "done", "summary": "The command was cut off; picking up again."}

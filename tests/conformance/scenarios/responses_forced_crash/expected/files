@@ -1,0 +1,13 @@
+.state/
+.state/last_error.txt
+.state/meta.json
+.state/session.lock
+.state/transcript.last_good.json
+config.json
+log/
+log/harness.log
+log/outputs/
+log/stderr.log
+prompt.md
+task.md
+transcript.json

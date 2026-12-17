@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import difflib
+import fcntl
 import hashlib
 import json
 import os
@@ -38,6 +40,7 @@ META_VERSION = re.compile(r'("version":\s*")[^"]*"')
 FETCH_ACCEPT = re.compile(r"^accept: \*/\*\n", re.M)
 JITTERED_WAIT = re.compile(r"(retrying in )\d+\.\d\d+s")
 JITTERED_TOTAL = re.compile(r'("throttle_wait_s":\s*)\d+\.\d\d+')
+TRACEBACK = re.compile(r"^Traceback \(most recent call last\):\n(?:[ \t].*\n)*", re.M)
 
 
 def names() -> list[str]:
@@ -55,9 +58,15 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
         auth.refresh_error = sign_in.pop("refresh_error", None)
         signed_in_store(tmp / "home" / ".freehand", **sign_in)
         env["FREEHAND_AUTH_BASE"] = auth.url
+    runs = [impl if each == "impl" else each for each in spec.get("runs", ["impl"])]
     try:
         session = prepare(scenario / "session", tmp, server.url)
-        code = start(impl, session, tmp, env)
+        codes = []
+        for each in runs:
+            if spec.get("fresh_trace"):
+                shutil.rmtree(session.parent / f".{session.name}.trace", ignore_errors=True)
+            with held_elsewhere(session, each) if spec.get("locked") else contextlib.nullcontext():
+                codes.append(start(each, session, tmp, env))
     finally:
         server.close()
         if auth:
@@ -73,7 +82,8 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
         literals[found[1]] = literals[str(uuid.UUID(found[1]))] = "<session_id>"
     if "transcript.json" in files:
         literals[hashlib.sha256(files["transcript.json"].read_bytes()).hexdigest()] = "<sha256 of transcript.json>"
-    observed = {"exit_code": f"{code}\n", "files": "".join(f"{entry}\n" for entry in sorted(files))}
+    observed = {"exit_code": "".join(f"{code}\n" for code in codes),
+                "files": "".join(f"{entry}\n" for entry in sorted(files))}
     dropped = CLIENT_HEADERS if spec["provider"] == "anthropic" else frozenset()
     for n, (path, headers, raw) in enumerate(zip(server.paths, server.headers, server.raw_bodies), 1):
         observed[f"requests/{n:03d}"] = request(path, headers, raw, dropped)
@@ -96,13 +106,31 @@ def prepare(source: Path, tmp: Path, api_base: str) -> Path:
     return session
 
 
+@contextlib.contextmanager
+def held_elsewhere(session: Path, impl: str):
+    state = session / ".state"
+    state.mkdir(parents=True, exist_ok=True)
+    with open(state / "session.lock", "a+") as lock:
+        if impl == "python":
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+            return
+        owner = state / "session.pid"
+        owner.write_text(f"{os.getpid()}\n")
+        try:
+            yield
+        finally:
+            owner.unlink()
+
+
 def start(impl: str, session: Path, tmp: Path, extra: dict[str, str]) -> int:
     home = tmp / "home"
     home.mkdir(exist_ok=True)
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "FREEHAND_HOME": str(home / ".freehand"),
            "FREEHAND_SESSION": str(session), "LOGNAME": USER, "USER": USER, **extra}
     if impl == "python":
-        shutil.copytree(RUNTIME, session / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(RUNTIME, session / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                        dirs_exist_ok=True)
         return subprocess.run(["bash", str(session / "src" / "run.sh")], env=env, capture_output=True,
                               timeout=120).returncode
     (session / "log").mkdir(exist_ok=True)
@@ -150,6 +178,8 @@ def normalise(entry: str, text: str, literals: dict[str, str]) -> str:
         text = FETCH_ACCEPT.sub("", USER_AGENT.sub(r"\1<version>", text))
     if entry == "session/.state/meta.json":
         text = META_VERSION.sub(r'\1<version>"', text)
+    if entry.endswith((".log", "/last_error.txt")):
+        text = TRACEBACK.sub("Traceback (most recent call last):\n<frames>\n", text)
     return CLOCK.sub("<time> ", text) if entry.endswith(".log") else text
 
 
