@@ -24,7 +24,11 @@ import * as session from "./session.ts"
 import * as ui from "./ui.ts"
 import { endpoint, fail, require, validate_advanced, WorkbenchError } from "./workbench.ts"
 
-const deepcopy = <A>(value: A): A => structuredClone(value)
+const deepcopy = <A>(value: A): A => {
+  if (Array.isArray(value)) return value.map(deepcopy) as A
+  if (isDict(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, deepcopy(v)])) as A
+  return value
+}
 
 const short_id = (): string => crypto.randomUUID().replaceAll("-", "").slice(0, 12)
 

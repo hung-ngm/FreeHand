@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -8,9 +8,13 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import * as session from "../src/freehand/session.ts"
+import { add, fake, in_web, item, listing, post } from "./connections.ts"
 import { _dummy_agent, anthropic_params } from "./fake_providers.ts"
 import { FakeResponsesWS } from "./fake_ws.ts"
 import { agent_layer, FakeResponses, make_session, meta, say, send_json, signed_in_store } from "./fakes.ts"
+import { in_tmp } from "./headless.ts"
+import { bench_get, bench_post, create, type Served } from "./web.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -132,3 +136,87 @@ it.effect("test_rejected_tier_does_not_retry_downgrade_or_switch_credentials", (
         expect(meta(h).finish_summary).toContain("service_tier priority is not supported")
       }).pipe(Effect.provide(agent_layer(h, client, { OPENAI_API_KEY: "fixture-api-key" })))
     })))
+
+const web = (body: (s: Served) => Effect.Effect<void, unknown, any>) => () =>
+  in_tmp((tmp_path) => in_web(tmp_path, fake(listing()).client, body))
+
+const workbench_create = (s: Served) => create(s)
+
+describe("test_tier_model_overrides_restore_connection_default", () => {
+  const overrides = (fallback: string | null) =>
+    web((s) =>
+      Effect.gen(function*() {
+        const cfg = {
+          provider: "openai-responses",
+          model: "custom-a",
+          service_tier: fallback,
+          model_options: {
+            "custom-a": { service_tier: "default" },
+            "custom-b": { service_tier: "flex" },
+            "custom-c": { service_tier: null }
+          }
+        }
+        yield* add(s, cfg, { default: true })
+        const c = yield* s.hub.controller(yield* workbench_create(s))
+        expect(c.agent.cfg.service_tier).toBe("default")
+        for (const [model, tier] of [["custom-b", "flex"], ["other", fallback], ["custom-c", fallback],
+          ["custom-a", "default"]] as const) {
+          yield* c.configure("model", model)
+          expect(c.agent.cfg.service_tier ?? null).toBe(tier)
+        }
+        expect((c.agent.cfg.model_defaults as Dict).service_tier ?? null).toBe(fallback)
+      }))
+  it.live("default=None", overrides(null))
+  it.live("default=priority", overrides("priority"))
+})
+
+it.live("test_tier_profiles_and_advanced_clear_do_not_change_existing_session", web((s) =>
+  Effect.gen(function*() {
+    const a = yield* add(s, { provider: "openai-responses", model: "custom", service_tier: "priority" },
+      { default: true }, "A")
+    const c = yield* s.hub.controller(yield* workbench_create(s))
+    const before = { ...c.agent.cfg }
+    const b = yield* add(s, { provider: "openai-responses", model: "custom" }, {}, "B")
+    for (const [cid, tier] of [[b, null], [a, "priority"], [b, null], [a, "priority"]] as const) {
+      expect((yield* post(s, { operation: "activate", id: cid })).status).toBe(200)
+      expect((yield* session.new_config(s.hub.cwd, { interactive: true })).service_tier ?? null).toBe(tier)
+    }
+    expect(((yield* bench_get(s, "advanced")).data.values as Dict).service_tier).toBe("priority")
+    expect((yield* bench_post(s, "advanced", null, { values: { service_tier: null } })).status).toBe(200)
+    expect("service_tier" in (yield* session.read_settings)).toBe(false)
+    expect("service_tier" in ((yield* item(s, a)).config as Dict)).toBe(false)
+    expect(c.agent.cfg).toEqual(before)
+    for (const provider of ["anthropic", "openai-chat"]) {
+      yield* session.save_setting("service_tier", "priority")
+      const cfg = yield* session.new_config(s.hub.cwd, { interactive: true, overrides: { provider } })
+      expect("service_tier" in cfg).toBe(false)
+    }
+  })))
+
+describe("test_invalid_tiers_fail_before_saving", () => {
+  const refused = (tier: unknown, override: boolean) =>
+    web((s) =>
+      Effect.gen(function*() {
+        const setting = { service_tier: tier }
+        const values: Dict = override ? { model_options: { custom: setting } } : setting
+        const before = yield* session.read_settings
+        expect((yield* bench_post(s, "advanced", null, { values: { model: "not-saved", ...values } })).status)
+          .toBe(400)
+        expect((yield* post(s, { name: "Not saved", config: { provider: "openai-responses", ...values } })).status)
+          .toBe(400)
+        expect(yield* session.read_settings).toEqual(before)
+      }))
+  const tiers: Array<readonly [string, unknown]> = [["True", true], ["123", 123], ["tier2", []], ["tier3", {}],
+    ["", ""], [" priority", " priority"], ["priority\n", "priority\n"], ["tier7", "a".repeat(101)]]
+  for (const override of [false, true]) {
+    for (const [name, tier] of tiers) {
+      it.live(`override=${override ? "True" : "False"}-tier=${name}`, refused(tier, override))
+    }
+  }
+})
+
+it.live("test_future_tier_name_is_not_rewritten", web((s) =>
+  Effect.gen(function*() {
+    expect((yield* bench_post(s, "advanced", null, { values: { service_tier: "future-tier" } })).status).toBe(200)
+    expect((yield* session.new_config(s.hub.cwd, { interactive: false })).service_tier).toBe("future-tier")
+  })))

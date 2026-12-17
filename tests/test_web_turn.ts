@@ -172,9 +172,9 @@ it.live("the server answers only its own page, with the token or a ticket scoped
       const icon = yield* call(s, "/api/model-icons/openai.svg", { token: false })
       expect([icon.status, icon.headers.get("cache-control")]).toEqual([200, "max-age=604800"])
       expect((yield* call(s, "/api/nothing")).data).toEqual({ error: "Not found.", code: "error" })
-      const later = yield* call(s, "/api/search?q=x")
+      const later = yield* call(s, "/api/mcp/x/tools")
       expect([later.status, later.data.code]).toEqual([500, "error"])
-      expect(String(later.data.detail)).toContain("not ported yet (ticket 28)")
+      expect(String(later.data.detail)).toContain("not ported yet (ticket 29)")
     })).pipe(Effect.provide(cli_layer(tmp_path)))
   ))
 

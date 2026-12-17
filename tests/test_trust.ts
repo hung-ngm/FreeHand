@@ -1,11 +1,15 @@
 import { describe, expect, it } from "@effect/vitest"
+import { execFileSync, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
+import { FileIndex } from "../src/freehand/inputs.ts"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import { Hub } from "../src/freehand/server.ts"
 import * as session from "../src/freehand/session.ts"
+import { Snapshots } from "../src/freehand/snapshots.ts"
 import { agent_layer, call, FakeResponses, make_session, run_agent, say, transcript } from "./fakes.ts"
 import { cli_layer, in_tmp, run_cli } from "./headless.ts"
 
@@ -145,3 +149,24 @@ describe("test_the_sandbox_flags_are_gone", () => {
       ))
   }
 })
+
+it.live("test_looking_at_a_repository_does_not_run_its_fsmonitor", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const work = join(tmp_path, "repo")
+      const ran = join(tmp_path, "fsmonitor-ran")
+      mkdirSync(work)
+      execFileSync("git", ["init", "-q"], { cwd: work })
+      writeFileSync(join(work, "a.txt"), "a\n")
+      execFileSync("git", ["config", "core.fsmonitor", `touch ${ran}; false`], { cwd: work })
+      spawnSync("git", ["ls-files", "-co"], { cwd: work })
+      if (!existsSync(ran)) return
+      rmSync(ran)
+      expect(yield* session.git_root(work)).toBe(work)
+      expect(yield* new FileIndex(work).list()).toContain("a.txt")
+      expect(yield* new Hub(work).files(work, "a")).toContain("a.txt")
+      mkdirSync(join(tmp_path, "session"))
+      const snaps = yield* Snapshots.make(join(tmp_path, "session"), work)
+      expect(yield* snaps.checkpoint("before")).not.toBe(null)
+      expect(existsSync(ran)).toBe(false)
+    }).pipe(Effect.provide(cli_layer(tmp_path)))))

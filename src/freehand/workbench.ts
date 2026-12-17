@@ -13,6 +13,7 @@ import * as attachments from "./attachments.ts"
 import * as connections from "./connections.ts"
 import type { Controller } from "./control.ts"
 import * as gitflow from "./gitflow.ts"
+import { suffix_of } from "./html_preview.ts"
 import { type AgentServices, DEFAULT_CONFIG, VERSION } from "./runtime/agent.ts"
 import * as limits from "./limits.ts"
 import * as auth from "./runtime/auth.ts"
@@ -35,12 +36,12 @@ import {
   py_tail,
   PyFloat,
   truthy,
-  unported,
   urlsplit,
   utf8_decode,
   which
 } from "./runtime/pycompat.ts"
 import * as session from "./session.ts"
+import { Terminal } from "./terminals.ts"
 import * as ui from "./ui.ts"
 import * as workbench_state from "./workbench_state.ts"
 
@@ -52,6 +53,97 @@ export class WorkbenchError extends Data.TaggedError("WorkbenchError")<{
 
 export const fail = (message: string, status = 400, code = "workbench"): Effect.Effect<never, WorkbenchError> =>
   Effect.fail(new WorkbenchError({ message, status, code }))
+
+const terminal_error = (error: unknown): WorkbenchError =>
+  new WorkbenchError({ message: error instanceof Error ? error.message : String(error), status: 400, code: "workbench" })
+
+const base_name = (path: string): string => path.slice(path.lastIndexOf("/") + 1)
+
+export class CsvError extends Error {}
+
+export const csv_rows = (text: string, delimiter: string, most = 1000): Array<Array<string>> => {
+  const rows: Array<Array<string>> = []
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? []
+  let fields: Array<string> = []
+  let field_text = ""
+  let state = "start_record"
+  const save = () => {
+    if (field_text.length > 131072) throw new CsvError("field larger than field limit (131072)")
+    fields.push(field_text)
+    field_text = ""
+  }
+  const step = (c: string | null) => {
+    const newline = c === "\n" || c === "\r"
+    if (state === "start_record") {
+      if (c === null) return
+      if (newline) {
+        state = "eat_crnl"
+        return
+      }
+      state = "start_field"
+    }
+    if (state === "start_field") {
+      if (newline || c === null) {
+        save()
+        state = c === null ? "start_record" : "eat_crnl"
+      } else if (c === '"') state = "in_quoted"
+      else if (c === delimiter) save()
+      else {
+        field_text += c
+        state = "in_field"
+      }
+    } else if (state === "in_field") {
+      if (newline || c === null) {
+        save()
+        state = c === null ? "start_record" : "eat_crnl"
+      } else if (c === delimiter) {
+        save()
+        state = "start_field"
+      } else field_text += c
+    } else if (state === "in_quoted") {
+      if (c === null) return
+      if (c === '"') state = "quote_in_quoted"
+      else field_text += c
+    } else if (state === "quote_in_quoted") {
+      if (c === '"') {
+        field_text += c
+        state = "in_quoted"
+      } else if (c === delimiter) {
+        save()
+        state = "start_field"
+      } else if (newline || c === null) {
+        save()
+        state = c === null ? "start_record" : "eat_crnl"
+      } else {
+        field_text += c
+        state = "in_field"
+      }
+    } else if (state === "eat_crnl") {
+      if (c === null) state = "start_record"
+      else if (!newline) {
+        throw new CsvError("new-line character seen in unquoted field - do you need to open the file with newline=''?")
+      }
+    }
+  }
+  let at = 0
+  while (at < lines.length) {
+    do {
+      if (at >= lines.length) {
+        if (fields.length || state !== "start_record") {
+          save()
+          state = "start_record"
+        }
+        break
+      }
+      for (const c of lines[at++]!) step(c)
+      step(null)
+    } while (state !== "start_record")
+    rows.push(fields.slice(0, 100))
+    fields = []
+    if (rows.length > most) break
+  }
+  return rows
+}
 
 export const require = (condition: unknown, message: string, status = 400): Effect.Effect<void, WorkbenchError> =>
   condition ? Effect.void : fail(message, status)
@@ -539,8 +631,6 @@ export interface WorkbenchHub {
   list_project(raw: unknown, listed: boolean): Effect.Effect<string, unknown, session.Services>
 }
 
-const LATER_GET = new Set(["terminals", "csv"])
-
 const UNLOCKED = new Set(["state", "endpoint-key", "advanced", "connection", "connection-models", "limits-install"])
 
 const SESSION_NAME = /^[A-Za-z0-9_.-]+$/
@@ -550,6 +640,7 @@ const workdir_of = (c: Controller): Effect.Effect<string, never, FileSystem.File
 
 export class Workbench {
   readonly hub: WorkbenchHub
+  readonly terminals = new Map<string, Terminal>()
   readonly started = Date.now() / 1000
   readonly lock = Semaphore.makeUnsafe(1)
   run: (cwd: string, args: ReadonlyArray<string>, timeout?: number) => Effect.Effect<string, WorkbenchError, Services> =
@@ -557,6 +648,14 @@ export class Workbench {
 
   constructor(hub: WorkbenchHub) {
     this.hub = hub
+  }
+
+  terminals_running(): boolean {
+    return [...this.terminals.values()].some((t) => t.poll() === null)
+  }
+
+  close(): Effect.Effect<void> {
+    return Effect.promise(() => Promise.all([...this.terminals.values()].map((t) => t.close())))
   }
 
   context(data: Dict) {
@@ -589,9 +688,16 @@ export class Workbench {
     })
   }
 
-  idle_folder(cwd: string, _terminals = false) {
+  idle_folder(cwd: string, terminals = false) {
     return Effect.gen({ self: this }, function*() {
       const resolved = yield* session.resolve(cwd)
+      if (terminals) {
+        let open = false
+        for (const t of this.terminals.values()) {
+          if (t.poll() === null && (yield* session.resolve(t.cwd)) === resolved) open = true
+        }
+        yield* require(!open, "Close terminals in this working folder before moving or removing it.", 409)
+      }
       for (const c of Array.from(this.hub.controllers.values())) {
         if ((yield* workdir_of(c)) === resolved) yield* c.idle()
       }
@@ -607,7 +713,6 @@ export class Workbench {
     return Effect.gen({ self: this }, function*() {
       if (action === "state") return yield* workbench_state.read
       if (action === "connections") return yield* connections.overview
-      if (LATER_GET.has(action)) return unported(28, action)
       const home = yield* auth.home
       if (action === "health") {
         const problem = yield* config_problem
@@ -621,7 +726,7 @@ export class Workbench {
           git: (yield* which("git")) !== null,
           disk_free: disk_free(home),
           ui_bytes: yield* workbench_state.size,
-          terminals: 0,
+          terminals: this.terminals.size,
           config_ok: problem === null,
           config_error: problem
         }
@@ -811,6 +916,29 @@ export class Workbench {
         }
         return { patch: py_head(patch, 400_000), cut: py_len(patch) > 400_000, path }
       }
+      if (action === "terminals") {
+        const after = py_int(py_or(field(data, "after"), 0))
+        const id = field(data, "id")
+        return {
+          items: [...this.terminals.values()].filter((t) => t.owner === base_name(c.dir) && (!truthy(id) || id === t.id))
+            .map((t) => t.read(after))
+        }
+      }
+      if (action === "csv") {
+        const path = yield* inside(cwd, field(data, "path", ""))
+        const fs = yield* FileSystem.FileSystem
+        const info = yield* Effect.option(fs.stat(path))
+        yield* require(Option.isSome(info) && info.value.type === "File" && Number(info.value.size) <= 2_000_000,
+          "CSV preview is limited to 2 MB.")
+        let text: string
+        try {
+          text = utf8_decode(yield* fs.readFile(path).pipe(Effect.orDie)).replace(/^\uFEFF/, "")
+        } catch {
+          return yield* fail("CSV must be UTF-8 encoded.")
+        }
+        const rows = csv_rows(text.replace(/\r\n?/g, "\n"), suffix_of(path).toLowerCase() === ".tsv" ? "\t" : ",")
+        return { rows: rows.slice(0, 1000), cut: rows.length > 1000, path }
+      }
       return yield* fail("Not found.", 404)
     })
   }
@@ -939,7 +1067,42 @@ export class Workbench {
         return { items: yield* save_scripts(project!, field(data, "items")) }
       }
       const [c, cwd] = yield* this.context(data)
-      if (action === "terminal") return unported(28, "terminals")
+      if (action === "terminal") {
+        const operation = field(data, "action")
+        if (operation === "start") {
+          yield* require(this.terminals.size < 12, "Close a terminal before opening another (maximum 12).", 409)
+          const command = field(data, "command")
+          const name = field(data, "name")
+          yield* require(command === null || command === undefined ||
+            (typeof command === "string" && Array.from(command).length <= 4000),
+          "A script is one command line of up to 4000 characters.")
+          const term = yield* Effect.try({
+            try: () => new Terminal(cwd, base_name(c.dir)),
+            catch: (error) => terminal_error(error)
+          })
+          term.name = typeof name === "string" ? Array.from(name).slice(0, 60).join("") : ""
+          this.terminals.set(term.id, term)
+          if (truthy(command)) {
+            yield* Effect.try({ try: () => term.write(py_strip(command as string) + "\r"), catch: terminal_error })
+          }
+          return term.read()
+        }
+        const term = this.terminals.get(py_str(field(data, "id")))
+        yield* require(term && term.owner === base_name(c.dir), "No such terminal in this session.", 404)
+        if (operation === "input") {
+          const text = field(data, "text")
+          yield* require(typeof text === "string", "Terminal input must be text.")
+          yield* Effect.try({ try: () => term!.write(text as string), catch: terminal_error })
+        } else if (operation === "resize") {
+          term!.resize(py_int(field(data, "rows", 30)), py_int(field(data, "cols", 100)))
+        } else if (operation === "close") {
+          yield* Effect.promise(() => term!.close())
+          this.terminals.delete(term!.id)
+        } else {
+          return yield* fail("Unknown terminal operation.")
+        }
+        return { ok: true }
+      }
       if (action === "open-folder") {
         yield* this.run(cwd, process.platform === "darwin" ? ["/usr/bin/open", cwd] : ["xdg-open", cwd])
         return { ok: true }

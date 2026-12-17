@@ -6,7 +6,7 @@ import * as FileSystem from "effect/FileSystem"
 import * as PlatformError from "effect/PlatformError"
 import * as connections from "../src/freehand/connections.ts"
 import * as auth from "../src/freehand/runtime/auth.ts"
-import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import { type Dict, py_equal } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import * as ui from "../src/freehand/ui.ts"
 import { add, type Answer, fake, in_web, item, listing, post, state } from "./connections.ts"
@@ -362,4 +362,38 @@ it.live("test_send_reasoning_setting_reaches_new_sessions", () =>
     Effect.gen(function*() {
       yield* session.save_setting("send_reasoning", true)
       expect((yield* new_config(s)).send_reasoning).toBe(true)
+    })))
+
+it.live("test_builtin_default_switch_restores_previously_saved_connection", () =>
+  served(listing(), (s) =>
+    Effect.gen(function*() {
+      yield* s.hub.use_service("deepseek")
+      yield* session.save_setting("model", "my-deepseek")
+      yield* session.save_setting("request_extra", { temperature: 0.4 })
+      yield* s.hub.use_service("anthropic")
+      expect((yield* session.read_settings).request_extra ?? null).toBeFalsy()
+      yield* s.hub.use_service("deepseek")
+      expect((yield* session.read_settings).model).toBe("my-deepseek")
+      expect(py_equal((yield* session.read_settings).request_extra, { temperature: 0.4 })).toBe(true)
+    })))
+
+it.live("test_legacy_profile_activation_sets_explicit_provider", () =>
+  served(listing(), (s) =>
+    Effect.gen(function*() {
+      yield* session.write_settings({ model: "custom-gpt" })
+      yield* s.hub.use_service("anthropic")
+      yield* s.hub.use_service("chatgpt")
+      expect((yield* session.read_settings).provider).toBe("openai-responses")
+      expect((yield* session.read_settings).model).toBe("custom-gpt")
+    })))
+
+it.live("test_builtin_account_action_reuses_ui_saved_api_key_profile", () =>
+  served(listing(), (s) =>
+    Effect.gen(function*() {
+      const spec: Dict = { ...session.SERVICES.deepseek, auth: "api_key", model: "custom-deepseek" }
+      delete spec.label
+      const cid = yield* add(s, spec, {}, "Saved DeepSeek")
+      yield* s.hub.use_service("deepseek")
+      expect((yield* session.read_settings).active_connection).toBe(cid)
+      expect((yield* session.read_settings).model).toBe("custom-deepseek")
     })))

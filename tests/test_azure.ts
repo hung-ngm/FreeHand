@@ -151,3 +151,9 @@ it.effect("test_the_page_asks_for_the_resource_and_the_deployment_and_refuses_an
       expect([settings.api_base, settings.model]).toEqual(["https://contoso-ai.openai.azure.com/openai/v1", "prod-gpt"])
     })
   ))
+
+it.effect("test_a_key_saved_for_azure_without_its_resource_is_refused_before_anything_is_written", () =>
+  Effect.gen(function*() {
+    const error = yield* Effect.flip(server.Hub.preset("azure"))
+    expect(error.message).toContain("resource name")
+  }))

@@ -761,7 +761,7 @@ and `check` work as today, including Google sign-in.
 
 ### 28: Server: files, attachments, terminals and previews
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** in the browser a person can attach and preview files and images, use the embedded terminal, see HTML
 previews, usage, and model and connection settings.
@@ -781,9 +781,9 @@ previews, usage, and model and connection settings.
 
 **Verify**
 
-- [ ] Translated attachment, input, preview and terminal tests pass.
-- [ ] The real-browser tests for attachments, images, sent files, dialogs, layout, usage and syntax pass.
-- [ ] The image ADR exists and the executable builds for all six targets with the library included.
+- [x] Translated attachment, input, preview and terminal tests pass.
+- [x] The real-browser tests for attachments, images, sent files, dialogs, layout, usage and syntax pass.
+- [x] The image ADR exists and the executable builds for all six targets with the library included.
 
 ### 29: MCP client and daemon
 

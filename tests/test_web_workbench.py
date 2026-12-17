@@ -84,9 +84,9 @@ def test_terminal_does_not_send_model_messages_and_appearance_survives_reload(cl
     chrome_page.eval("document.querySelector('.term-input').dispatchEvent(new ClipboardEvent('paste', "
                      "{clipboardData: new DataTransfer(), bubbles:true}))")
     # Exercise the actual terminal input API and the browser's output renderer.
-    wait_until(lambda: client.hub.workbench.terminals, what="a terminal")
-    term = next(iter(client.hub.workbench.terminals.values()))
-    term.write("printf 'browser-%s\\n' terminal\n")
+    wait_until(lambda: wb.get(client, "terminals", sid)[1]["items"], what="a terminal")
+    tid = wb.get(client, "terminals", sid)[1]["items"][0]["id"]
+    wb.post(client, "terminal", sid, action="input", id=tid, text="printf 'browser-%s\\n' terminal\n")
     chrome_page.wait_for("document.querySelector('.terminal-screen').textContent.includes('browser-terminal')")
     # appearance is a page of the one settings window
     chrome_page.eval("freehandWorkbench.open('appearance')")
@@ -97,7 +97,7 @@ def test_terminal_does_not_send_model_messages_and_appearance_survives_reload(cl
     assert chrome_page.eval("document.documentElement.lang") == "zh-CN"
     chrome_page.wait_for("$('settings').textContent === '设置'")
     chrome_page.eval("freehandStorage.flush()")
-    chrome_page.navigate(server.address(client.httpd, client.hub))
+    chrome_page.navigate(client.address())
     chrome_page.wait_for("document.documentElement.lang === 'zh-CN'")
     assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions

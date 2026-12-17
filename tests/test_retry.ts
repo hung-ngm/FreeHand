@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as Cause from "effect/Cause"
@@ -11,7 +11,10 @@ import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { type Dict, dumps, py_error } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
+import * as session from "../src/freehand/session.ts"
 import { agent_layer, clocked, make_session } from "./fakes.ts"
+import { cli_layer, in_tmp } from "./headless.ts"
+import { bench_post, start } from "./web.ts"
 
 type Outcome = Dict | providers.SendError | ((agent: runtime.Agent) => Dict | providers.SendError)
 
@@ -397,3 +400,31 @@ it.effect("test_interrupting_a_call_keeps_the_interrupt_that_arrives_with_a_fail
       expect(waits).toEqual([])
     })
   ))
+
+it.live("test_retry_settings_validate_and_apply_to_new_sessions_only", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const cwd = join(tmp_path, "project")
+      mkdirSync(cwd)
+      const s = yield* start(cwd)
+      const values: Dict = {
+        request_max_retries: 0,
+        stream_max_retries: 2,
+        unbounded_connection_retries: false,
+        stream_idle_timeout_ms: 60000,
+        retry_budget_s: null
+      }
+      const existing = yield* session.create(s.hub.cwd, { interactive: true })
+      const before = readFileSync(join(existing, "config.json"))
+      expect((yield* bench_post(s, "advanced", null, { values })).status).toBe(200)
+      const fresh = yield* session.create(s.hub.cwd, { interactive: true })
+      const config = JSON.parse(readFileSync(join(fresh, "config.json"), "utf8")) as Dict
+      expect(Object.fromEntries(Object.keys(values).map((k) => [k, config[k]]))).toEqual(values)
+      expect(readFileSync(join(existing, "config.json"))).toEqual(before)
+      for (const [key, value] of [["request_max_retries", -1], ["stream_max_retries", 101],
+        ["request_max_retries", true], ["stream_idle_timeout_ms", 0], ["unbounded_connection_retries", "false"]]) {
+        expect((yield* bench_post(s, "advanced", null, { values: { [key as string]: value } })).status).toBe(400)
+      }
+      const saved = yield* session.read_settings
+      expect(Object.fromEntries(Object.keys(values).map((k) => [k, saved[k] ?? null]))).toEqual(values)
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))

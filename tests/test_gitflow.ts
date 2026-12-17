@@ -244,3 +244,33 @@ it.live("test_push_rejects_leading_dash_branch_name", () =>
       expect(existsSync(join(cwd, "PWNED_BY_GITFLOW_PUSH"))).toBe(false)
     })).pipe(Effect.provide(cli_layer(tmp_path)))
   ))
+
+it.live("test_project_scripts_are_the_persons_and_run_in_a_terminal", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const s = yield* client(tmp_path)
+      const cwd = s.hub.cwd
+      const command = "printf 'hi-%s\\n' there"
+      const saved = yield* bench_post(s, "scripts", null, {
+        folder: cwd,
+        items: [{ name: "Say hi", command, setup: true }]
+      })
+      expect([saved.status, (saved.data.items as Array<Dict>)[0]!.setup]).toEqual([200, true])
+      expect((yield* bench_post(s, "scripts", null, { folder: "/" })).status).toBe(404)
+      expect((yield* bench_post(s, "scripts", null, { folder: cwd, items: [{ name: "x", command: "a\nb" }] })).status)
+        .toBe(400)
+      const sid = yield* create(s)
+      expect(((yield* bench_get(s, "scripts", sid)).data.items as Array<Dict>)[0]!.name).toBe("Say hi")
+      const scripts = (yield* session.load_settings).project_scripts as Record<string, Array<Dict>>
+      expect(scripts[cwd]![0]!.command).toBe(command)
+      const term = yield* bench_post(s, "terminal", sid, { action: "start", command, name: "Say hi" })
+      expect([term.status, term.data.name]).toEqual([200, "Say hi"])
+      const deadline = Date.now() + 20_000
+      while (true) {
+        const items = (yield* bench_get(s, "terminals", sid, { id: String(term.data.id) })).data.items as Array<Dict>
+        if (String(items[0]!.output).includes("hi-there")) break
+        if (Date.now() > deadline) throw new Error("the script's output never came")
+        yield* Effect.sleep("20 millis")
+      }
+      yield* bench_post(s, "terminal", sid, { action: "close", id: String(term.data.id) })
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))

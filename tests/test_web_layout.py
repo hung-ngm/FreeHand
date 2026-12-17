@@ -81,7 +81,7 @@ def test_menu_triggers_toggle_with_real_pointer_and_keyboard_events(client, chro
     workspace_menu(chrome_page)
     click_control(chrome_page, "#input")
     assert chrome_page.eval("!document.querySelector('.pop')")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -123,7 +123,7 @@ def test_menu_focus_is_quiet_for_pointer_and_visible_for_keyboard(client, chrome
         click_control(chrome_page, "#model")
         assert chrome_page.eval("!document.querySelector('.pop')")
         assert focus_style()["outline"] == "none"
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -160,7 +160,7 @@ def test_panel_opens_immediately_and_ignores_closed_or_outdated_requests(client,
     click_control(chrome_page, ".panel-toggle")
     assert chrome_page.eval("!$('drawer').hidden && Boolean(document.querySelector('.workbench[data-section=files]'))")
     assert chrome_page.eval("$('drawer-body').textContent.includes('Start a conversation')")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -184,7 +184,7 @@ def test_settings_dismisses_only_a_complete_backdrop_click(client, chrome_page):
     assert chrome_page.eval("dialog.open && !document.querySelector('dialog.stacked')")
     click_at(chrome_page, 4, 4)
     chrome_page.wait_for("!dialog.open && settingsFinished")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -266,7 +266,7 @@ def test_sidebar_search_and_inbox_are_reachable_without_project_tabs(client, chr
                      "b.querySelector('.name').textContent === 'Filter sessions').click()")
     assert chrome_page.eval("document.activeElement.id") == "find"
     assert chrome_page.eval("$('inbox').hasAttribute('aria-current')") is False
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -337,7 +337,7 @@ def test_workspace_menu_retains_git_editor_scripts_and_panels(client, chrome_pag
     assert "Commit" in chrome_page.eval("document.querySelector('.pop').textContent")
     e2e._press(chrome_page, "Escape", 27)
     assert chrome_page.eval("document.activeElement.matches('.workspace-menu')")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -360,7 +360,7 @@ def test_start_page_keeps_project_and_composer_together_without_suggestions(clie
         assert chrome_page.eval("$('title').getBoundingClientRect().right <= "
                                 "document.querySelector('.head-tools').getBoundingClientRect().left")
         assert chrome_page.eval("$('send').getBoundingClientRect().right <= innerWidth")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -385,7 +385,7 @@ def test_long_workspace_menu_and_script_editor_fit_small_windows(client, chrome_
                             "document.querySelector('.script-row').clientWidth")
     assert chrome_page.eval("document.querySelector('.script-list').scrollHeight > "
                             "document.querySelector('.script-list').clientHeight")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -418,7 +418,7 @@ def test_grouped_settings_mobile_picker_shortcuts_and_chinese_labels(client, chr
     assert chrome_page.eval("$('dialog').getBoundingClientRect().bottom <= innerHeight")
     chrome_page.eval("document.querySelector('.settings-close').click()")
     assert not chrome_page.eval("dialog.open")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 

@@ -13,7 +13,7 @@ import * as suggestions from "../src/freehand/suggestions.ts"
 import { FakeAnthropic, FakeChat, text, tool_use } from "./fake_providers.ts"
 import { call, FakeResponses, say } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
-import { created, post, type Served, start, wait_until } from "./web.ts"
+import { call as fetch_api, created, post, type Served, start, wait_until } from "./web.ts"
 
 const manager_at = (path: string, publish: suggestions.Publish = () => {}) =>
   Effect.flatMap(FiberSet.make(), (workers) => suggestions.Suggestions.make(path, publish, workers))
@@ -255,3 +255,32 @@ it.live("test_reopened_controller_preserves_completed_turn_and_cached_prediction
       yield* reopened.close()
     })).pipe(Effect.provide(cli_layer(tmp_path)))
   ))
+
+it.live("test_setting_defaults_scopes_and_boolean_validation", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const s = yield* start(tmp_path)
+      expect(((yield* fetch_api(s, "/api/settings")).data.values as Dict).next_question).toBe(null)
+      const [sid, first] = yield* create(s, tmp_path)
+      expect((yield* first.state()).next_question).toBeFalsy()
+      expect((yield* first.state()).suggestion_turn).toBe(null)
+      for (const value of [true, false, null]) {
+        const set = yield* post(s, "/api/settings", { key: "next_question", value })
+        expect([set.status, (set.data.values as Dict).next_question]).toEqual([200, value])
+        const [, controller] = yield* create(s, tmp_path)
+        expect((yield* controller.state()).next_question).toBe(value === true)
+      }
+      expect((yield* first.state()).next_question).toBe(false)
+      for (const value of [1, 0, "true", [], {}]) {
+        expect((yield* post(s, "/api/settings", { key: "next_question", value })).status).toBe(400)
+        expect((yield* post(s, `/api/sessions/${sid}/config`, { key: "next_question", value })).status).toBe(409)
+      }
+      first.busy = true
+      expect((yield* post(s, `/api/sessions/${sid}/config`, { key: "next_question", value: true })).status).toBe(200)
+      expect(first.pending).toEqual({ next_question: true })
+      expect((yield* first.state()).next_question).toBeFalsy()
+      first.busy = false
+      yield* first.apply_pending()
+      expect((yield* first.state()).next_question).toBe(true)
+      expect((yield* session.read_settings).next_question).toBe(true)
+    })).pipe(Effect.provide(cli_layer(tmp_path)))))
