@@ -102,13 +102,17 @@ let _bundled: Record<string, Dict> | null = null
 
 export const bundled_efforts = (): Efforts => (_bundled_efforts ??= clean_efforts((metadata as Dict).efforts))
 
-export const bundled = (): Record<string, Dict> => {
+const read_bundled = (): Record<string, Dict> => {
   if (_bundled === null) {
     const models = (metadata as Dict).models
     _bundled = isDict(models) ? Object.fromEntries(Object.entries(models).map(([k, v]) => [k, clean(v)])) : {}
   }
   return _bundled
 }
+
+export const tools = { bundled: read_bundled }
+
+export const bundled = (): Record<string, Dict> => tools.bundled()
 
 export const lookup = (model: string): Dict => clean(Object.hasOwn(bundled(), model) ? bundled()[model] : undefined)
 

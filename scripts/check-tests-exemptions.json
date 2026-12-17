@@ -20,6 +20,7 @@
   "tests/test_key_stays_with_its_service.py::test_the_banner_does_not_name_a_key_that_is_not_sent": "the terminal banner `ui.plan_text` belongs to ticket 32",
   "tests/test_model_efforts.py::test_names_said_for_the_levels": "the terminal's effort labels belong to ticket 32",
   "tests/test_model_efforts.py::test_the_browser_is_offered_and_may_set_only_the_efforts_of_the_model": "the browser's settings endpoints belong to ticket 28",
+  "tests/test_model_metadata.py::test_generator_is_reproducible_offline_and_does_not_replace_snapshot_with_empty_catalog": "runs scripts/model-metadata.py, the Python generator of the bundled snapshot, which goes with the Python harness in ticket 34",
   "tests/test_next_question.py::test_setting_defaults_scopes_and_boolean_validation": "the settings endpoint belongs to ticket 28",
   "tests/test_pricing_display.py::test_a_summary_without_a_title_shows_its_first_line": "the terminal renderer belongs to ticket 32",
   "tests/test_pricing_display.py::test_an_interrupted_reasoning_step_keeps_its_title": "the terminal renderer belongs to ticket 32",

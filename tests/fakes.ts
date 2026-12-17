@@ -8,6 +8,7 @@ import * as BunPath from "@effect/platform-bun/BunPath"
 import * as Clock from "effect/Clock"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Digest from "effect/crypto/Digest"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import type * as Exit from "effect/Exit"
 import * as HttpClient from "effect/http/HttpClient"
@@ -106,6 +107,7 @@ export const fake_jwt = (claims: Record<string, unknown>): string => {
 interface FakeAuthOptions {
   readonly scope?: string
   readonly rotate_refresh_tokens?: boolean
+  readonly refresh_delay?: number
 }
 
 export class FakeAuth {
@@ -124,8 +126,13 @@ export class FakeAuth {
   constructor(options: FakeAuthOptions = {}) {
     this.scope = options.scope ?? "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
     this.rotate_refresh_tokens = options.rotate_refresh_tokens ?? false
+    const delay = Duration.seconds(options.refresh_delay ?? 0)
     this.client = HttpClient.make((request, url) =>
-      Effect.sync(() => HttpClientResponse.fromWeb(request, this.respond(request, url)))
+      Effect.sync(() => HttpClientResponse.fromWeb(request, this.respond(request, url))).pipe(
+        Effect.tap(() =>
+          Effect.sleep(request.method === "POST" && url.pathname.endsWith("/token") ? delay : Duration.zero)
+        )
+      )
     )
   }
 

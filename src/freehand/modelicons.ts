@@ -30,6 +30,76 @@ export const base = (name: string): string => {
   return out
 }
 
+type Tally = Map<string, Map<string, number>>
+
+const vote = (table: Tally, key: string, maker: string, weight = 1): void => {
+  if (!key || !maker) return
+  const counts = table.get(key) ?? new Map<string, number>()
+  table.set(key, counts)
+  counts.set(maker, (counts.get(maker) ?? 0) + weight)
+}
+
+const most_common = (table: Tally): Record<string, string> => {
+  const out: Record<string, string> = {}
+  for (const [key, counts] of table) {
+    let best: string | null = null
+    let top = 0
+    for (const [who, n] of counts) {
+      if (best === null || n > top) [best, top] = [who, n]
+    }
+    if (best !== null) out[key] = best
+  }
+  return out
+}
+
+const maker_of = (key: string): string =>
+  key.includes("/") && !key.startsWith("@") ? norm(strip_tildes(key).split("/")[0]!) : ""
+
+export const build = (catalog: Dict, icons: ReadonlyArray<string>, version: string): Dict => {
+  const models: Tally = new Map()
+  const families: Tally = new Map()
+  const family_of: Tally = new Map()
+  const listed: Array<readonly [string, Dict]> = []
+  for (const [k, v] of Object.entries(catalog)) {
+    if (isDict(v) && isDict(v.models)) listed.push([norm(k), v.models])
+  }
+  const providers = new Map(listed)
+  const makers = new Map<string, number>()
+  for (const prov of providers.values()) {
+    for (const k of Object.keys(prov)) {
+      const maker = maker_of(k)
+      if (k.includes("/") && !k.startsWith("@")) makers.set(maker, (makers.get(maker) ?? 0) + 1)
+    }
+  }
+  for (const [pid, prov] of providers) {
+    for (const [key, raw] of Object.entries(prov)) {
+      const info = isDict(raw) ? raw : {}
+      const maker = maker_of(key)
+      const own = !maker && (makers.get(pid) ?? 0) >= 2 ? pid : ""
+      const name = base(key)
+      const family = norm(typeof info.family === "string" ? info.family : "")
+      for (const [who, weight] of [[maker, 1], [own, 3]] as const) {
+        vote(models, name, who, weight)
+        vote(families, family, who, weight)
+      }
+      if (family) vote(family_of, name, family)
+    }
+  }
+  const heads = new Set([
+    ...[...families.keys()].map((f) => f.split("-")[0]!),
+    ...[...family_of.values()].flatMap((v) => [...v.keys()].map((f) => f.split("-")[0]!))
+  ])
+  return {
+    version,
+    icons: [...new Set(icons)].sort(),
+    models: most_common(models),
+    families: most_common(families),
+    family_of: most_common(family_of),
+    heads: [...heads].filter((h) => /[a-z]{3}/.test(h)).sort()
+  }
+}
+
+
 const _brand = (raw: string, icons: ReadonlySet<string>, loose = false): string => {
   const word = norm(raw)
   const tries = [word, word.replace(/\d+$/, ""), word.replaceAll("-", ""), word.split("-")[0]!]
