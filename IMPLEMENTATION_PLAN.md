@@ -596,7 +596,8 @@ drive the session, server or command line, but the tests below exercise only the
      `test_post_user_agent_does_not_hide_unrelated_forbidden_errors`,
      `test_mistral_hosted_deepseek_passes_strict_schema_and_tool_round_trip`,
      `test_model_list_and_sign_in_requests_pass_the_gateway_check`,
-     `test_standalone_auth_requests_pass_the_gateway_check`.
+     `test_standalone_auth_requests_pass_the_gateway_check` (Python sends a bare `freehand` there because the copied
+     runtime cannot read its package version; the TypeScript runtime has the version built in and sends it).
    - `tests/test_service_tier.py`: `test_responses_tier_is_explicit_and_independent`,
      `test_other_providers_do_not_take_the_responses_tier`, `test_tier_reaches_the_wire_with_either_credential`,
      `test_rejected_tier_does_not_retry_downgrade_or_switch_credentials`.
@@ -608,14 +609,23 @@ drive the session, server or command line, but the tests below exercise only the
    - `tests/test_trust.py`: `test_the_tool_is_bash_with_a_command_description_and_timeout`,
      `test_commands_run_with_the_persons_permissions`.
    - `tests/test_stop_under_lock.py`: `test_submit_tidies_a_stopped_turn_before_it_lets_the_lock_go` (create the
-     session directory without the session module, as the runtime tests do).
+     session directory without the session module, as the runtime tests do),
+     `test_output_shared_between_turns_goes_after_what_another_window_did`,
+     `test_only_one_of_two_windows_gets_to_run_a_turn_at_a_time` (port `Agent.add_user_context`).
+   - `tests/test_key_stays_with_its_service.py`, also: `test_the_key_named_for_an_address_is_the_one_it_is_sent`,
+     `test_openai_key_named_on_purpose_for_another_address_is_sent`,
+     `test_a_responses_address_set_by_hand_is_not_sent_the_openai_key`,
+     `test_a_session_saved_by_an_older_version_without_a_key_name_does_not_fall_back_to_the_openai_key`,
+     `test_a_rejected_request_that_carried_no_key_says_how_to_name_one`. They use the session module only to create
+     the session directory.
+   - `tests/test_upstream_faults.py`: every test. The whole file is runtime-only; the gate's search missed it.
 2. Add every other test of those files to `scripts/check-tests-exemptions.json`, each reason naming its ticket.
 3. A ported test that fails is a difference from Python: fix the runtime, not the test.
 
 **Verify**
 
 - [ ] The tests listed above pass in TypeScript.
-- [ ] `bun run check:tests` no longer lists any of these seven files as not yet ported, and reports no missing names.
+- [ ] `bun run check:tests` no longer lists any of these eight files as not yet ported, and reports no missing names.
 
 ---
 
