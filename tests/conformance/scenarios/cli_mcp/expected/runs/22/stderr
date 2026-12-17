@@ -1,0 +1,2 @@
+usage: freehand mcp tools [-h] [--json] [--timeout TIMEOUT] NAME [tool]
+freehand mcp tools: error: argument --timeout: invalid float value: 'soon'

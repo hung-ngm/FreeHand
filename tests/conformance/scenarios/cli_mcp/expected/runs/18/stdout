@@ -1,0 +1,2 @@
+Added gone: no-such-command-for-freehand
+New sessions are told about it; `freehand mcp tools gone` checks that it answers.

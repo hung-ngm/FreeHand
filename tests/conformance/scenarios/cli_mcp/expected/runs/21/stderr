@@ -1,0 +1,2 @@
+usage: freehand mcp call [-h] [--timeout TIMEOUT] NAME tool [arguments]
+freehand mcp call: error: the following arguments are required: tool

@@ -1,0 +1,220 @@
+{
+ "provider": "responses",
+ "settings": {
+  "api_base": "{api_base}",
+  "api_key_env": "OPENAI_API_KEY"
+ },
+ "env": {
+  "OPENAI_API_KEY": "sk-conformance",
+  "MY_SECRET": "secret-1"
+ },
+ "files": {
+  "fake_mcp.py": "import json, os, sys\n\ndef send(message):\n    sys.stdout.write(json.dumps(message) + \"\\n\")\n    sys.stdout.flush()\n\nprint(\"starting up\", file=sys.stderr)\nfor line in sys.stdin:\n    m = json.loads(line)\n    method, params = m.get(\"method\"), m.get(\"params\") or {}\n    if method == \"initialize\":\n        send({\"jsonrpc\": \"2.0\", \"id\": m[\"id\"], \"result\": {\"protocolVersion\": params[\"protocolVersion\"],\n              \"capabilities\": {\"tools\": {}}, \"serverInfo\": {\"name\": \"fake\", \"version\": \"1\"}}})\n    elif method == \"tools/list\":\n        if not params.get(\"cursor\"):\n            send({\"jsonrpc\": \"2.0\", \"id\": m[\"id\"], \"result\": {\"nextCursor\": \"page-2\", \"tools\": [\n                {\"name\": \"echo\", \"description\": \"Say it back.\\nSecond line.\", \"inputSchema\": {\n                    \"type\": \"object\", \"properties\": {\"text\": {\"type\": \"string\"}}, \"required\": [\"text\"]}}]}})\n        else:\n            send({\"jsonrpc\": \"2.0\", \"id\": m[\"id\"], \"result\": {\"tools\": [\n                {\"name\": \"fail\", \"description\": \"Always fails.\"}]}})\n    elif method == \"tools/call\":\n        send({\"jsonrpc\": \"2.0\", \"method\": \"notifications/message\", \"params\": {\"level\": \"info\", \"data\": \"working\"}})\n        send({\"jsonrpc\": \"2.0\", \"id\": \"srv-1\", \"method\": \"roots/list\"})\n        answer = json.loads(sys.stdin.readline())\n        args = params.get(\"arguments\") or {}\n        if params[\"name\"] == \"echo\":\n            text = f\"{args.get('text')} | roots: {answer['error']['code']} | token: {os.environ.get('FAKE_TOKEN')}\"\n            send({\"jsonrpc\": \"2.0\", \"id\": m[\"id\"], \"result\": {\"content\": [{\"type\": \"text\", \"text\": text}]}})\n        elif params[\"name\"] == \"fail\":\n            send({\"jsonrpc\": \"2.0\", \"id\": m[\"id\"], \"result\": {\"isError\": True, \"content\": [\n                {\"type\": \"text\", \"text\": \"it broke\"}]}})\n        else:\n            send({\"jsonrpc\": \"2.0\", \"id\": m[\"id\"], \"error\": {\n                \"code\": -32602, \"message\": \"Unknown tool: \" + params[\"name\"]}})\n"
+ },
+ "script": [],
+ "invocations": [
+  {
+   "argv": [
+    "mcp"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "add",
+    "files",
+    "--env",
+    "FAKE_TOKEN=${MY_SECRET}",
+    "--",
+    "{python}",
+    "fake_mcp.py"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "add",
+    "docs",
+    "--url",
+    "http://127.0.0.1:9/mcp",
+    "--header",
+    "Authorization=Bearer ${DOCS_TOKEN}"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "list"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "tools",
+    "files"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "tools",
+    "files",
+    "echo"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "tools",
+    "files",
+    "--json"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "tools",
+    "files",
+    "nope"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "call",
+    "files",
+    "echo",
+    "{\"text\": \"hi\"}"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "call",
+    "files",
+    "echo",
+    "-"
+   ],
+   "stdin": "{\"text\": \"from stdin\"}"
+  },
+  {
+   "argv": [
+    "mcp",
+    "call",
+    "files",
+    "fail"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "call",
+    "files",
+    "nope"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "call",
+    "files",
+    "echo",
+    "[1]"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "call",
+    "files",
+    "echo",
+    "{not json"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "tools",
+    "missing"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "add",
+    "both",
+    "--url",
+    "http://x",
+    "--",
+    "cmd"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "add",
+    "bad name",
+    "--url",
+    "http://x"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "add",
+    "gone",
+    "--",
+    "no-such-command-for-freehand"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "tools",
+    "gone"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "bogus"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "call",
+    "files"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "tools",
+    "files",
+    "--timeout",
+    "soon"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "remove",
+    "files"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "remove",
+    "files"
+   ]
+  },
+  {
+   "argv": [
+    "mcp",
+    "--help"
+   ]
+  }
+ ]
+}

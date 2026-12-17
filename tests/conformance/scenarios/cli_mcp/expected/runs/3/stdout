@@ -1,0 +1,2 @@
+Added docs: http://127.0.0.1:9/mcp
+New sessions are told about it; `freehand mcp tools docs` checks that it answers.

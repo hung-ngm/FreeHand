@@ -7,6 +7,7 @@ import * as auth from "../src/freehand/runtime/auth.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import { SnapshotError } from "../src/freehand/snapshots.ts"
+import * as workbench from "../src/freehand/workbench.ts"
 import * as workbench_state from "../src/freehand/workbench_state.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
 import { bench_get as get, bench_post, call, create, git, post, type Served, start } from "./web.ts"
@@ -43,6 +44,44 @@ it.live("test_state_survives_server_ports_and_merges_separate_drafts", client((s
     expect(statSync(join(yield* auth.home, "workbench.sqlite3")).mode & 0o777).toBe(0o600)
     expect((yield* changes({ "freehand.drafts": { a: null } })).status).toBe(200)
     expect(JSON.parse(String((yield* get(s, "state")).data["freehand.drafts"]))).toEqual({ b: "second" })
+  })))
+
+it.live("test_mcp_quotes_advanced_settings_and_skill_management", client((s) =>
+  Effect.gen(function*() {
+    const added = yield* post(s, "/api/mcp", {
+      name: "space",
+      command_line: "\"/path with spaces/server\" \"one two\" \"\"",
+      pairs_line: "HOME=\"a b\" ARG=\"a=b\""
+    })
+    expect(added.status).toBe(200)
+    expect(((yield* session.read_settings).mcp_servers as Dict).space).toEqual({
+      command: "/path with spaces/server",
+      args: ["one two", ""],
+      env: { HOME: "a b", ARG: "a=b" }
+    })
+    expect((yield* post(s, "/api/mcp", { name: "bad", command_line: "\"unterminated" })).status).toBe(400)
+    const config = {
+      provider: "openai-chat",
+      api_base: "https://gateway.example/v1",
+      api_key_env: "CUSTOM_API_KEY",
+      request_extra: { temperature: 0.1 },
+      bash_timeout_s: 30
+    }
+    const advanced = (values: Dict) => bench_post(s, "advanced", null, { values })
+    expect((yield* advanced(config)).status).toBe(200)
+    expect(((yield* get(s, "advanced")).data.values as Dict).request_extra).toEqual({ temperature: 0.1 })
+    for (const value of ["http://remote.example/v1", "https://user:password@example.com", "file:///tmp/api"]) {
+      expect((yield* advanced({ api_base: value })).status).toBe(400)
+    }
+    expect((yield* advanced({ unknown: true })).status).toBe(400)
+    const skill = (data: Dict) => bench_post(s, "skill", null, data)
+    expect((yield* skill({ name: "writer", text: "# Writer\nUseful skill" })).status).toBe(200)
+    expect((yield* skill({ name: "writer", text: "replacement" })).status).toBe(409)
+    expect((yield* skill({ name: "writer", text: "replacement", replace: true })).status).toBe(200)
+    expect(((yield* get(s, "skills")).data.items as Array<Dict>)[0]!.text).toBe("replacement")
+    expect((yield* skill({ name: "../escape", text: "bad" })).status).toBe(400)
+    expect((yield* skill({ name: "writer", remove: true, confirm: true })).status).toBe(200)
+    expect((yield* get(s, "skills")).data.items).toEqual([])
   })))
 
 it.live("test_export_and_project_promotion_preserve_old_context", client((s, tmp_path) =>
@@ -141,6 +180,21 @@ it.live("test_safe_undo_refuses_ambiguous_overlapping_turns", client((s) =>
     }
     expect(read(join(a.cwd, "shared.txt"))).toBe("overlap")
   })))
+
+it.effect("test_state_bad_values_are_transactional", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      yield* workbench_state.patch({ "freehand.drafts": { A: "kept" } })
+      const bad = yield* Effect.exit(workbench_state.patch({ "freehand.drafts": { A: "bad" }, "freehand.large": 123 }))
+      expect(Exit.isFailure(bad)).toBe(true)
+      expect(JSON.parse(String((yield* workbench_state.read)["freehand.drafts"])).A).toBe("kept")
+      const parsed = yield* Effect.exit(workbench.parse_mcp("test", "missing-equals"))
+      expect(parsed).toMatchObject({ _tag: "Failure" })
+      expect(Exit.isFailure(parsed) && parsed.cause.reasons.some((r) =>
+        r._tag === "Fail" && r.error instanceof workbench.WorkbenchError
+      )).toBe(true)
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
 
 it.effect("test_out_of_order_unload_writes_cannot_replace_newer_draft", () =>
   in_tmp((tmp_path) =>
