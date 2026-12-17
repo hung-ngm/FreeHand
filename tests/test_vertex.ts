@@ -5,11 +5,16 @@ import { join } from "node:path"
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
 import * as ConfigProvider from "effect/ConfigProvider"
 import * as Effect from "effect/Effect"
+import * as connections from "../src/freehand/connections.ts"
 import * as google from "../src/freehand/google.ts"
 import * as auth from "../src/freehand/runtime/auth.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
+import * as server from "../src/freehand/server.ts"
+import * as session from "../src/freehand/session.ts"
+import * as ui from "../src/freehand/ui.ts"
 import { FakeAnthropic, FakeChat, text } from "./fake_providers.ts"
 import { make_session, meta, run_agent } from "./fakes.ts"
+import { type CliServices, cli_layer, login as headless_login, new_config, presets } from "./headless.ts"
 
 const ROOT = "/v1/projects/my-project/locations/global"
 
@@ -177,3 +182,120 @@ it.effect("test_the_sign_in_is_looked_for_where_gcloud_keeps_it", () =>
       expect(yield* auth.google_problem.pipe(Effect.provide(named))).toBe(auth.GOOGLE_INSTALL)
     }).pipe(Effect.provide(BunFileSystem.layer))
   }))
+
+const installed = (yes = true) =>
+  Effect.provideService(auth.GoogleCredentials, { installed: yes, token: () => Effect.succeed("google-token") })
+
+const gcloud_env = (tmp_path: string, extra: Record<string, string> = {}) => ({
+  CLOUDSDK_CONFIG: join(tmp_path, "gcloud"),
+  ...extra
+})
+
+const sign_in = (tmp_path: string) => {
+  mkdirSync(join(tmp_path, "gcloud"), { recursive: true })
+  writeFileSync(join(tmp_path, "gcloud", "application_default_credentials.json"), "{}")
+}
+
+const in_google_home = <A, E>(
+  use: (tmp_path: string) => Effect.Effect<A, E, CliServices>,
+  extra: Record<string, string> = {}
+) =>
+  temporary((tmp_path) =>
+    use(tmp_path).pipe(Effect.provide(cli_layer(tmp_path, undefined, gcloud_env(tmp_path, extra))), installed())
+  )
+
+const login = (tmp_path: string, extra: Record<string, string>, ...args: Array<string>) =>
+  headless_login(tmp_path, "", gcloud_env(tmp_path, extra), ...args)
+
+it.effect("test_login_vertex_names_the_project_and_saves_no_key", () =>
+  in_google_home((tmp_path) =>
+    Effect.gen(function*() {
+      sign_in(tmp_path)
+      const ran = yield* login(tmp_path, {}, "vertex", "--project", "my-project").pipe(installed())
+      expect(ran.rc).toBe(0)
+      expect(ran.out).toContain("New sessions use Google Vertex AI in the project my-project.")
+      const cfg = yield* new_config(tmp_path)
+      expect([cfg.provider, cfg.auth, cfg.model]).toEqual([providers.CHAT, "google", "google/gemini-4-neon"])
+      expect(cfg.api_base).toBe(`https://aiplatform.googleapis.com${ROOT}/endpoints/openapi`)
+      expect(yield* session.credentials_problem(cfg)).toBe(null)
+      expect(yield* (yield* auth.Store.make()).api_keys()).toEqual({})
+    })
+  ))
+
+it.effect("test_login_vertex_claude_takes_the_project_gcloud_is_set_to_and_says_when_the_sign_in_is_missing", () =>
+  in_google_home((tmp_path) =>
+    Effect.gen(function*() {
+      const ran = yield* login(tmp_path, { CLOUDSDK_CORE_PROJECT: "my-project" }, "vertex-claude").pipe(installed())
+      expect(ran.rc).toBe(0)
+      expect(ran.err).toContain(auth.GOOGLE_LOGIN)
+      const cfg = yield* new_config(tmp_path)
+      expect([cfg.provider, cfg.auth, cfg.model]).toEqual([providers.ANTHROPIC, "google", "claude-opus-5-5"])
+      expect(cfg.api_base).toBe(`https://aiplatform.googleapis.com${ROOT}`)
+      expect(yield* session.credentials_problem(cfg)).toBe(auth.GOOGLE_LOGIN)
+    }), { CLOUDSDK_CORE_PROJECT: "my-project" }))
+
+it.effect("test_without_the_library_or_with_a_project_that_cannot_be_nothing_changes", () =>
+  in_google_home((tmp_path) =>
+    Effect.gen(function*() {
+      const missing = yield* login(tmp_path, {}, "vertex", "--project", "my-project").pipe(installed(false))
+      expect(missing.rc).toBe(1)
+      expect(missing.err).toContain("pip install 'freehand-ai[vertex]'")
+      for (const project of ["", "evil.com/x", "My_Project", "1project"]) {
+        const ran = yield* login(tmp_path, {}, "vertex", ...(project ? [`--project=${project}`] : [])).pipe(installed())
+        expect(ran.rc).toBe(1)
+        expect(ran.err).toContain("Google Cloud project ID")
+      }
+      expect(Object.hasOwn(yield* session.load_settings, "api_base")).toBe(false)
+    })
+  ))
+
+it.effect("test_the_page_offers_vertex_without_a_key_and_its_connections_are_named_for_it", () =>
+  in_google_home((tmp_path) =>
+    Effect.gen(function*() {
+      const vertex = (yield* presets).vertex!
+      expect(vertex.config.auth).toBe("google")
+      expect(Object.hasOwn(vertex.config, "api_key_env")).toBe(false)
+      expect([vertex.places!.project!.value, vertex.signin]).toEqual(["", auth.GOOGLE_LOGIN])
+      expect((yield* Effect.flip(connections.validate(vertex.config))).message).toMatch(/project/)
+      sign_in(tmp_path)
+      const saved = yield* connections.mutate({
+        name: "Google Vertex AI",
+        default: true,
+        config: { ...vertex.config, api_base: vertex.address.replace("{project}", "my-project") }
+      })
+      expect(saved.ok).toBe(true)
+      expect(yield* (yield* auth.Store.make()).api_keys()).toEqual({})
+      const settings = yield* session.load_settings
+      expect(settings.auth).toBe("google")
+      expect(yield* server.Hub.prototype.current_service(settings)).toBe("vertex")
+      expect(connections.label(settings)).toBe("Google Vertex AI")
+      expect((yield* connections.credential(settings)).ready).toBe(true)
+      const rows = Object.fromEntries((yield* server.Hub.prototype.credentials()).map((r) => [r.id, r]))
+      expect([rows.vertex!.present, rows.vertex!.source]).toEqual([true, "sign-in"])
+      expect(Object.hasOwn(server.KEYS, "vertex")).toBe(false)
+      const elsewhere = yield* Effect.flip(connections.validate({
+        provider: providers.ANTHROPIC,
+        auth: "google",
+        api_base: "https://api.anthropic.com"
+      }))
+      expect(elsewhere.message).toMatch(/Vertex AI/)
+    })
+  ))
+
+it.effect("test_the_models_of_a_vertex_connection_are_typed_in_and_a_missing_sign_in_is_named", () =>
+  in_google_home((tmp_path) =>
+    Effect.gen(function*() {
+      const cfg = {
+        provider: providers.ANTHROPIC,
+        auth: "google",
+        api_base: "https://aiplatform.googleapis.com" + ROOT
+      }
+      const none = yield* Effect.flip(ui._fetch_models(cfg))
+      expect(none._tag).toBe("DiscoveryGuidance")
+      expect(none.message).toMatch(/gcloud auth application-default login/)
+      sign_in(tmp_path)
+      const typed = yield* Effect.flip(ui._fetch_models({ ...cfg, provider: providers.CHAT }))
+      expect(typed._tag).toBe("DiscoveryGuidance")
+      expect(typed.message).toMatch(/enter a model ID/)
+    })
+  ))

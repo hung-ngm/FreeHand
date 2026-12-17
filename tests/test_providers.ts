@@ -42,7 +42,7 @@ import {
   serve,
   transcript
 } from "./fakes.ts"
-import { cli_layer, in_tmp } from "./headless.ts"
+import { cli_layer, in_tmp, login, new_config } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -1278,4 +1278,17 @@ it.live("test_the_gateway_setting_picks_the_api_from_the_model_name", () =>
       expect(pinned.model).toBe("gw-gpt-6-astra")
       expect(pinned.accounts).toEqual({ "gw-": "team-a" })
     }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
+it.effect("test_service_presets_configure_chat_sessions", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const ran = yield* login(tmp_path, "ds-secret-key\n", {}, "deepseek")
+      expect(ran.rc).toBe(0)
+      expect(ran.out).toContain("New sessions use DeepSeek")
+      const cfg = yield* new_config(tmp_path).pipe(Effect.provide(cli_layer(tmp_path)))
+      expect([cfg.provider, cfg.api_base]).toEqual(["openai-chat", "https://api.deepseek.com/v1"])
+      expect([cfg.api_key_env, cfg.model]).toEqual(["DEEPSEEK_API_KEY", "deepseek-v4-pro"])
+      expect(cfg.context_window).toBe(1048576)
+    })
   ))

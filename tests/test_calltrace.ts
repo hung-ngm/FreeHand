@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest"
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
 import * as Cause from "effect/Cause"
 import * as Digest from "effect/crypto/Digest"
@@ -15,7 +15,19 @@ import * as Layer from "effect/Layer"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as calltrace from "../src/freehand/runtime/calltrace.ts"
 import { type Dict, dumps, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
-import { agent_layer, make_session, run_agent, say, send_json, send_sse, stream_events } from "./fakes.ts"
+import * as session from "../src/freehand/session.ts"
+import {
+  agent_layer,
+  call,
+  FakeResponses,
+  make_session,
+  run_agent,
+  say,
+  send_json,
+  send_sse,
+  stream_events
+} from "./fakes.ts"
+import { cli_layer, in_tmp, run_cli } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -136,3 +148,38 @@ it.effect("an interrupted call is recorded as cancelled after the reasoning summ
         error: "" })
     }).pipe(Effect.provide(agent_layer(h, client)))
   }))
+
+it.live("test_the_trace_command_lists_rebuilds_and_verifies", () =>
+  in_tmp((tmp_path) => {
+    const srv = new FakeResponses([[call("bash", 1, { command: "echo hi" })], [say("ok")]])
+    return Effect.gen(function*() {
+      yield* session.save_setting("api_base", srv.url)
+      const d = yield* session.create(tmp_path, { interactive: true })
+      const agent = yield* runtime.Agent.make(d)
+      yield* agent.start()
+      yield* agent.submit("say hi")
+      const listed = yield* run_cli(["trace", basename(d)], tmp_path)
+      expect(listed.rc).toBe(0)
+      expect(listed.out).toContain("2 requests (0 failed)")
+      expect(listed.out).toContain("ok · 1,000 in")
+      expect(calltrace.trace_dir(d)).toBe(join(dirname(yield* session.sessions_dir), "trace", basename(d)))
+      expect(existsSync(join(d, "log", "trace"))).toBe(false)
+      const verified = yield* run_cli(["trace", basename(d), "--verify"], tmp_path)
+      expect(verified.rc).toBe(0)
+      expect(verified.out).toContain("2 of 2 requests rebuild exactly")
+      const second = yield* run_cli(["trace", basename(d), "--request", "2"], tmp_path)
+      expect(second.rc).toBe(0)
+      expect(JSON.parse(second.out)).toEqual(srv.requests[1])
+    }).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+it.live("test_removing_a_session_removes_its_trace", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const d = yield* session.create(tmp_path, { interactive: true })
+      yield* (yield* calltrace.Trace.open(calltrace.trace_dir(d))).put({ x: 1 })
+      expect((yield* run_cli(["sessions", "rm", basename(d), "-y"], tmp_path)).rc).toBe(0)
+      expect(existsSync(d)).toBe(false)
+      expect(existsSync(calltrace.trace_dir(d))).toBe(false)
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))

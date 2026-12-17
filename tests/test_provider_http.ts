@@ -8,6 +8,7 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import { version } from "../package.json"
+import * as cli from "../src/freehand/cli.ts"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as auth from "../src/freehand/runtime/auth.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
@@ -245,3 +246,12 @@ it.effect("test_standalone_auth_requests_pass_the_gateway_check", () =>
     expect(result[0], result[1]).toBe(0)
     expect(seen.map(([, , agent]) => agent)).toEqual([OURS, OURS])
   })))
+
+it.effect("test_reasoning_check_sends_the_user_agent", () =>
+  Effect.gen(function*() {
+    const srv = new FakeResponses([[say("17:45")], [say("17:45")]])
+    yield* cli.reasoning_round_trip("key", "m", srv.url + "/v1").pipe(
+      Effect.provideService(HttpClient.HttpClient, srv.client)
+    )
+    expect(srv.headers.map((h) => h["user-agent"])).toEqual([OURS, OURS])
+  }))

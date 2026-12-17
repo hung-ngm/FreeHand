@@ -2,6 +2,10 @@ import { describe, expect, it } from "@effect/vitest"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import * as Effect from "effect/Effect"
+import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientResponse from "effect/http/HttpClientResponse"
+import * as modelmetadata from "../src/freehand/modelmetadata.ts"
+import * as providers from "../src/freehand/runtime/providers.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import * as ui from "../src/freehand/ui.ts"
@@ -140,4 +144,85 @@ it.live("test_the_command_line_refuses_an_effort_the_model_does_not_take", () =>
       expect(sessions(tmp_path)).toEqual([])
       expect(srv.requests).toEqual([])
     }).pipe(Effect.provide(cli_layer(tmp_path, srv.client)))
+  }))
+
+describe("test_catalog_reasoning_options_become_freehand_levels", () => {
+  const cases: ReadonlyArray<readonly [unknown, string | null]> = [
+    [[{ type: "effort", values: ["low", "high", "max"] }], "low high max"],
+    [[{ type: "toggle" }], "none high"],
+    [[{ type: "toggle" }, { type: "effort", values: ["max", "minimal", "high"] }], "none high max"],
+    [[{ type: "effort", values: ["max", "none", "low"] }], "none low max"],
+    [[], ""],
+    [[{ type: "budget_tokens", min: 1024 }], null],
+    [null, null],
+    ["toggle", null],
+    [[{ type: "effort", values: "low" }], null]
+  ]
+  for (const [options, levels] of cases) {
+    it(JSON.stringify(options), () => {
+      expect(modelmetadata.effort_levels(options)).toBe(levels)
+    })
+  }
+})
+
+it("test_levels_are_kept_per_service_and_looked_up_by_the_api_host", () => {
+  const entry = (...options: Array<unknown>) => ({ reasoning_options: options })
+  const effort = (...values: Array<string>) => ({ type: "effort", values })
+  const catalog = {
+    moonshotai: { api: KIMI, models: { "kimi-k3": entry(effort("low", "high", "max")) } },
+    resale: { api: "https://resale.example/v1", models: { "kimi-k3": entry({ type: "toggle" }) } },
+    anthropic: { models: { "claude-x": entry(effort("low", "max")) } },
+    "google-vertex": { models: { "claude-x@default": entry() } },
+    "twins-a": { api: "https://twins.example/a", models: { m: entry(effort("low", "high")) } },
+    "twins-b": { api: "https://twins.example/b", models: { m: entry(effort("high", "max")) } },
+    budget: { api: "https://budget.example", models: { m: entry({ type: "budget_tokens" }) } },
+    broken: null
+  }
+  const table = modelmetadata.build_efforts(catalog)
+  expect(table).toEqual({
+    "api.moonshot.ai": { "kimi-k3": "low high max" },
+    "resale.example": { "kimi-k3": "none high" },
+    anthropic: { "claude-x": "low max" },
+    "google-vertex": { "claude-x@default": "" },
+    "twins.example": { m: "high" }
+  })
+  const look = (base: string, model: string) => modelmetadata.efforts([table], base, model)
+  expect(look(KIMI, "kimi-k3")).toEqual(["low", "high", "max"])
+  expect(look("https://resale.example/v1", "moonshotai/kimi-k3")).toEqual(["none", "high"])
+  expect(look("https://api.anthropic.com", "claude-x")).toEqual(["low", "max"])
+  expect(look("https://aiplatform.googleapis.com/v1/projects/p/locations/global", "claude-x")).toEqual([])
+  expect(look("http://127.0.0.1:4000/v1", "kimi-k3")).toBe(null)
+  expect(look("", "kimi-k3")).toBe(null)
+  expect(look(KIMI, "")).toBe(null)
+  expect(modelmetadata.clean_efforts({ h: { m: "low max", bad: "loud", n: 3 }, x: [] }))
+    .toEqual({ h: { m: "low max" } })
+})
+
+it("test_the_bundled_snapshot_has_the_levels_the_services_document", () => {
+  const look = (base: string, model: string) => modelmetadata.efforts([modelmetadata.bundled_efforts()], base, model)
+  expect(look(KIMI, "kimi-k3.1-pro")).toEqual(["low", "high", "max"])
+  expect(look("https://open.bigmodel.cn/api/paas/v4", "glm-5.2")).toEqual(["none", "high", "max"])
+  expect(look("https://api.minimax.io/v1", "MiniMax-M3")).toEqual(["none", "high"])
+  expect(look("https://api.minimax.cn/v1", "MiniMax-M4")).toEqual(["low", "medium", "high", "xhigh", "max"])
+})
+
+it.live("test_catalog_sync_stores_the_levels_and_a_model_list_refresh_keeps_them", () =>
+  in_tmp((tmp_path) => {
+    const catalog = {
+      svc: {
+        api: "https://svc.example/v1",
+        models: { m: { limit: { context: 1000, output: 100 }, reasoning_options: [{ type: "toggle" }] } }
+      }
+    }
+    let answer: Dict = catalog
+    const client = HttpClient.make((request) =>
+      Effect.sync(() => HttpClientResponse.fromWeb(request, Response.json(answer)))
+    )
+    return Effect.gen(function*() {
+      expect(yield* session.sync_catalog()).toBe(1)
+      expect(yield* session.model_efforts({ api_base: "https://svc.example/v1" }, "m")).toEqual(["none", "high"])
+      answer = { data: [{ id: "m" }] }
+      yield* session.refresh_models("token", "https://svc.example/v1", providers.CHAT)
+      expect(yield* session.model_efforts({ api_base: "https://svc.example/v1" }, "m")).toEqual(["none", "high"])
+    }).pipe(Effect.provide(cli_layer(tmp_path, client)))
   }))

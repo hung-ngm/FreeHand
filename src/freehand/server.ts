@@ -426,14 +426,15 @@ export class Hub {
           primary: name === "openai" || name === "anthropic"
         })
       }
+      const google = (yield* auth.google_problem) === null
       for (const [name, spec] of Object.entries(session.SERVICES)) {
         if (spec.auth !== "google") continue
         rows.push({
           id: name,
           label: spec.label,
           name: spec.label,
-          present: false,
-          source: "",
+          present: google,
+          source: google ? "sign-in" : "",
           detail: "Google Cloud sign-in",
           provider: spec.provider,
           primary: false
