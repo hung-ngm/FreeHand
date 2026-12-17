@@ -515,7 +515,7 @@ are accounted as today; progress events are emitted as today.
 
 ### 20: Container delivery and the Harbor adapter
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** a benchmark operator runs a Harbor task with the compiled runtime in a container that has no Python,
 Node or Bun, on glibc and on musl.
@@ -533,9 +533,9 @@ Node or Bun, on glibc and on musl.
 
 **Verify**
 
-- [ ] Each Linux binary runs the text-only scenario inside a minimal container of its libc with no interpreters.
-- [ ] One Harbor task completes with the glibc binary and one with the musl binary, using fake providers.
-- [ ] The adapter's existing tests pass.
+- [x] Each Linux binary runs the text-only scenario inside a minimal container of its libc with no interpreters.
+- [x] One Harbor task completes with the glibc binary and one with the musl binary, using fake providers.
+- [x] The adapter's existing tests pass.
 
 ### 21: Maintainer review of model-visible sentences about the runtime source
 

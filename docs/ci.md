@@ -5,7 +5,7 @@ The release workflows reuse it **on the release commit**, not on an unrelated gr
 
 ```text
 change scope ──┐
-quick checks ──┴─► core + browser + typescript + runtime/install/dependencies ──► CI result
+quick checks ──┴─► core + browser + typescript + delivery + runtime/install/dependencies ──► CI result
 ```
 
 ## What runs
@@ -16,6 +16,7 @@ quick checks ──┴─► core + browser + typescript + runtime/install/depen
 | Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
 | Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards, on Python 3.10 |
 | TypeScript | Lint, type-check, tests, dependency and test-name checks, both compiled executables: Linux/macOS |
+| Container delivery | The four Linux runtimes run a scenario in glibc and musl containers with no interpreters (arm64 under qemu); one Harbor task completes on each libc |
 | Runtime / install / dependencies | Python 3.9 imports, installer smoke test, desktop dependency audit/contracts |
 | CI result | Always runs; verifies that every applicable job succeeded and writes a readable summary |
 

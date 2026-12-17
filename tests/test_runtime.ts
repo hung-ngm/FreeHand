@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
@@ -22,6 +23,7 @@ import {
   FakeResponses,
   make_session,
   meta,
+  PKG,
   run_agent,
   say,
   send_json,
@@ -521,6 +523,28 @@ it.effect("a tool call the API finds without a result gets an error result and t
       expect(meta(h).status).toBe("done")
     })
   ))
+
+it("test_runner_propagates_failure_without_restart", () => {
+  for (const exit_code of [1, 75]) {
+    const tmp_path = mkdtempSync(join(tmpdir(), "freehand-runner-"))
+    try {
+      const h = make_session(tmp_path, "http://127.0.0.1:1")
+      mkdirSync(join(h, "src"))
+      copyFileSync(join(PKG, "runtime", "run.sh"), join(h, "src", "run.sh"))
+      writeFileSync(join(h, "src", "freehand-runtime"), `#!/bin/sh\necho started >> invocations\nexit ${exit_code}\n`, {
+        mode: 0o755
+      })
+      const result = spawnSync("bash", [join(h, "src", "run.sh")], {
+        env: { ...process.env, FREEHAND_SESSION: h },
+        timeout: 10_000
+      })
+      expect(result.status).toBe(exit_code)
+      expect(readFileSync(join(h, "invocations"), "utf8")).toBe("started\n")
+    } finally {
+      rmSync(tmp_path, { recursive: true, force: true })
+    }
+  }
+})
 
 it.effect("test_unhandled_runtime_error_is_recorded_as_stopped", () =>
   temporary((tmp_path) => {

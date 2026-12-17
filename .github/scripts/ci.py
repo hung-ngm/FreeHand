@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 
-CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'typescript', 'install-script',
+CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'typescript', 'delivery', 'install-script',
           'desktop-dependencies')
 
 

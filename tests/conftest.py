@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import os
 import warnings
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +24,10 @@ def pytest_addoption(parser):
     parser.addoption("--require-browser", action="store_true", help="Fail instead of skipping missing browser tests")
     parser.addoption("--impl", choices=("python", "binary", "compare"), default="python",
                      help="Run conformance scenarios on the Python runtime, the compiled runtime, or both and compare")
+    parser.addoption("--binary", type=Path, default=None,
+                     help="The compiled runtime --impl=binary runs (default: build/freehand-runtime)")
+    parser.addoption("--container", metavar="IMAGE", default=None,
+                     help="Run the compiled runtime inside this Docker image instead of on the host")
     parser.addoption("--update-expected", action="store_true",
                      help="Rewrite each conformance scenario's expected output from the Python runtime")
 
