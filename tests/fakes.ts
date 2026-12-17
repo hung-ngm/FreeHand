@@ -96,6 +96,13 @@ export class FakeResponses {
   }
 }
 
+export const fake_jwt = (claims: Record<string, unknown>): string => {
+  const enc = (d: unknown) =>
+    btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(d)))).replaceAll("+", "-")
+      .replaceAll("/", "_").replace(/=+$/, "")
+  return `${enc({ alg: "none" })}.${enc(claims)}.sig`
+}
+
 interface FakeAuthOptions {
   readonly scope?: string
   readonly rotate_refresh_tokens?: boolean
@@ -110,6 +117,7 @@ export class FakeAuth {
   readonly rotate_refresh_tokens: boolean
   readonly client: HttpClient.HttpClient
   refresh_error: string | null = null
+  nonce: string | null = null
   issued = 0
   valid_refresh = "refresh-0"
 
@@ -155,6 +163,14 @@ export class FakeAuth {
     return send_json(200, {
       access_token: `access-${this.issued}`,
       refresh_token: `refresh-${this.issued}`,
+      id_token: fake_jwt({
+        iss: this.url,
+        aud: this.client_id,
+        sub: "user-1",
+        email: "dev@example.com",
+        nonce: this.nonce,
+        exp: Date.now() / 1000 + 3600
+      }),
       token_type: "Bearer",
       expires_in: 3600,
       scope: this.scope

@@ -41,6 +41,7 @@ import {
   utf8_decode,
   utf8_encode
 } from "./runtime/pycompat.ts"
+import * as connections from "./connections.ts"
 import * as session from "./session.ts"
 import * as ui from "./ui.ts"
 import * as usercommands from "./usercommands.ts"
@@ -97,6 +98,12 @@ export class ApiError extends Data.TaggedError("ApiError")<{
   readonly status: number
   readonly payload: Dict
 }> {}
+
+const discovered = <A, R>(effect: Effect.Effect<A, ui.ModelsFailure, R>): Effect.Effect<A, ApiError, R> =>
+  Effect.mapError(effect, (exc) => {
+    const [code, message] = connections.discovery_error(exc)
+    return api_error(502, message, "discovery_" + code)
+  })
 
 const api_error = (status: number, message: string, code = "error", extra: Dict = {}): ApiError =>
   new ApiError({ status, payload: { error: message, code, ...extra } })
@@ -789,9 +796,11 @@ const get = (
       return json(yield* hub.overview(yield* hub.location(query), limit, every))
     }
     if (at("api", "models")) {
-      if (query.connection) return unported(27, "another connection's models")
-      const cfg = yield* session.new_config((yield* hub.location(query)) ?? hub.cwd, { interactive: true })
-      return json(yield* ui.models_reply(cfg))
+      const where = (yield* hub.location(query)) ?? hub.cwd
+      const cfg = query.connection
+        ? yield* connections.picker_config(query.connection, where)
+        : yield* session.new_config(where, { interactive: true })
+      return json(yield* discovered(ui.models_reply(cfg)))
     }
     if (at("api", "commands")) {
       const sid = query.session ?? ""
@@ -857,7 +866,7 @@ const get = (
     }
     if (session_route && parts[3] === "models") {
       const c = yield* hub.controller(parts[2]!)
-      return json(yield* ui.models_reply({ ...c.agent.cfg }))
+      return json(yield* discovered(ui.models_reply({ ...c.agent.cfg })))
     }
     if (session_route && parts[3] === "events") {
       const raw_after = request.headers["last-event-id"] ?? query.after

@@ -141,7 +141,7 @@ export const run = (
     return py_head(out, 1_000_000)
   })
 
-export const GIT = [...session.GIT, "-c", "credential.interactive=false"] as const
+export const GIT = ["git", "-c", "core.fsmonitor=false", "-c", "credential.interactive=false"] as const
 
 export const git = (cwd: string, ...args: Array<string>): Effect.Effect<string, WorkbenchError, Services> =>
   run(cwd, [...GIT, ...args])

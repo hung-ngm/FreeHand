@@ -42,7 +42,6 @@ import {
   py_strip,
   round_,
   truthy,
-  unported,
   utf8_decode
 } from "./runtime/pycompat.ts"
 import * as session from "./session.ts"
@@ -299,9 +298,7 @@ export class Controller {
       const agent = yield* Agent.make(session_dir)
       agent.log_to_stderr = false
       agent.steerable = true
-      for (const event of hooks.EVENTS) {
-        if ((yield* hooks.configured(event)).length) unported(27, "hooks")
-      }
+      yield* hooks.attach(agent, session_dir, cwd)
       const resumed = yield* agent.start()
       const scope = yield* Scope.make()
       const workers = yield* FiberSet.make().pipe(Scope.provide(scope))
@@ -1038,6 +1035,12 @@ export class Controller {
       const [status, summary] = exit.value
       const elapsed_s = float_(round_((yield* now) - t0, 1))
       this.emit({ type: "turn_end", status, summary: status !== "replied" ? summary : "", elapsed_s })
+      yield* hooks.run_event("post_turn", {
+        session: this.dir.slice(this.dir.lastIndexOf("/") + 1),
+        cwd: this.cwd,
+        status,
+        elapsed_s
+      }, this.cwd)
       if ((status === "replied" || status === "done") && !this.titling && (yield* session.auto_titles)) {
         this.titling = true
         this.start_job(this.name())

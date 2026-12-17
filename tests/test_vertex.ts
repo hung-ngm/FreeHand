@@ -1,8 +1,11 @@
 import { expect, it } from "@effect/vitest"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
+import * as ConfigProvider from "effect/ConfigProvider"
 import * as Effect from "effect/Effect"
+import * as google from "../src/freehand/google.ts"
 import * as auth from "../src/freehand/runtime/auth.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
 import { FakeAnthropic, FakeChat, text } from "./fake_providers.ts"
@@ -21,6 +24,7 @@ const with_tokens = (tokens: ReadonlyArray<string>) => {
   const given = [...tokens]
   const asked: Array<boolean> = []
   const google: auth.GoogleSignIn = {
+    installed: true,
     token: (force_refresh) =>
       Effect.sync(() => {
         asked.push(force_refresh)
@@ -87,3 +91,89 @@ it.effect("test_the_runtime_alone_has_no_google_sign_in_and_says_so", () =>
       expect(meta(h).finish_summary).toBe(auth.GOOGLE_INSTALL)
     })
   ))
+
+class Creds implements google.Credentials {
+  token: string | null = null
+  valid = false
+  refreshed = 0
+  fail: Error | null = null
+  readonly expire = () => {
+    this.valid = false
+  }
+  readonly getAccessToken = async () => {
+    if (!this.valid || !this.token) {
+      if (this.fail) throw this.fail
+      this.refreshed += 1
+      this.token = `token-${this.refreshed}`
+      this.valid = true
+    }
+    return { token: this.token }
+  }
+}
+
+const fake_google = (missing = false) => {
+  const creds = new Creds()
+  const asked: Array<ReadonlyArray<string>> = []
+  const library: google.Library = {
+    find: async (scopes) => {
+      asked.push([...scopes])
+      if (missing) throw new Error("Could not load the default credentials.")
+      return creds
+    }
+  }
+  return { creds, asked, signin: google.make(library) }
+}
+
+const refused = (message: string) => Object.assign(new Error(message), { response: { status: 400 } })
+
+it.effect("test_a_token_is_read_once_and_refreshed_when_it_has_expired_or_was_refused", () =>
+  Effect.gen(function*() {
+    const { creds, asked, signin } = fake_google()
+    expect(yield* signin.token(false)).toBe("token-1")
+    expect(yield* signin.token(false)).toBe("token-1")
+    expect(asked).toEqual([["https://www.googleapis.com/auth/cloud-platform"]])
+    creds.valid = false
+    expect(yield* signin.token(false)).toBe("token-2")
+    expect(yield* signin.token(true)).toBe("token-3")
+    expect(asked.length).toBe(1)
+  }))
+
+it.effect("test_no_sign_in_or_a_revoked_one_asks_for_gcloud_and_an_unreachable_google_is_worth_retrying", () =>
+  Effect.gen(function*() {
+    const none = yield* Effect.flip(fake_google(true).signin.token(false))
+    expect(none._tag).toBe("NeedLogin")
+    expect(none.message).toMatch(/gcloud auth application-default login/)
+    const { creds, asked, signin } = fake_google()
+    creds.fail = new Error("offline")
+    const offline = yield* Effect.flip(signin.token(false))
+    expect(offline._tag).toBe("AuthError")
+    creds.fail = refused("revoked")
+    const revoked = yield* Effect.flip(signin.token(false))
+    expect(revoked._tag).toBe("NeedLogin")
+    expect(revoked.message).toMatch(/revoked/)
+    creds.fail = null
+    expect(yield* signin.token(false)).toBe("token-1")
+    expect(asked.length).toBe(2)
+    const runtime_only = yield* Effect.flip(auth.google_token())
+    expect(runtime_only.message).toMatch(/freehand-ai\[vertex\]/)
+  }))
+
+it.effect("test_the_sign_in_is_looked_for_where_gcloud_keeps_it", () =>
+  temporary((tmp_path) => {
+    const gcloud = join(tmp_path, "gcloud")
+    const env = (extra: Record<string, string> = {}) =>
+      ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HOME: tmp_path, CLOUDSDK_CONFIG: gcloud, ...extra } }))
+    const installed = Effect.provideService(auth.GoogleCredentials, {
+      installed: true,
+      token: () => Effect.succeed("")
+    })
+    return Effect.gen(function*() {
+      expect(yield* auth.google_problem.pipe(installed, Effect.provide(env()))).toBe(auth.GOOGLE_LOGIN)
+      mkdirSync(gcloud, { recursive: true })
+      writeFileSync(join(gcloud, "application_default_credentials.json"), "{}")
+      expect(yield* auth.google_problem.pipe(installed, Effect.provide(env()))).toBe(null)
+      const named = env({ GOOGLE_APPLICATION_CREDENTIALS: join(tmp_path, "missing.json") })
+      expect(yield* auth.google_problem.pipe(installed, Effect.provide(named))).toMatch(/does not exist/)
+      expect(yield* auth.google_problem.pipe(Effect.provide(named))).toBe(auth.GOOGLE_INSTALL)
+    }).pipe(Effect.provide(BunFileSystem.layer))
+  }))

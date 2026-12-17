@@ -10,7 +10,9 @@ import * as Queue from "effect/Queue"
 import type * as Scope from "effect/Scope"
 import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
+import * as google from "./google.ts"
 import * as agent from "./runtime/agent.ts"
+import * as auth from "./runtime/auth.ts"
 import * as calltrace from "./runtime/calltrace.ts"
 import * as providers from "./runtime/providers.ts"
 import { type Dict, dumps, exception_text, py_repr, py_strip, utf8_decode } from "./runtime/pycompat.ts"
@@ -647,6 +649,7 @@ if (import.meta.main) {
   const fiber = Effect.runFork(
     program(process.argv.slice(2)).pipe(
       Effect.provideService(ui.Sigint, sigint),
+      Effect.provideService(auth.GoogleCredentials, google.make()),
       Effect.provideService(HttpClient.TracerPropagationEnabled, false),
       Effect.provide(agent.layer)
     )

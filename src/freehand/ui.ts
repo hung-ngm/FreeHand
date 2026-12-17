@@ -1,9 +1,13 @@
+import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as FileSystem from "effect/FileSystem"
+import type * as HttpClient from "effect/http/HttpClient"
 import * as Option from "effect/Option"
+import * as connections from "./connections.ts"
 import * as hooks from "./hooks.ts"
 import { Agent, type AgentServices, plan_signs, type SessionBusy, VERSION } from "./runtime/agent.ts"
+import * as auth from "./runtime/auth.ts"
 import { USAGE_URL } from "./runtime/auth.ts"
 import * as providers from "./runtime/providers.ts"
 import {
@@ -221,24 +225,97 @@ export const models_key = (cfg: Dict): Array<string> => {
 export const models_scope = (cfg: Dict): string =>
   sha256_hex(utf8_encode(dumps([py_or(field(cfg, "connection_id"), "current"), models_key(cfg)])))
 
-const offered_models = (cfg: Dict): Effect.Effect<Array<string>, never, FileSystem.FileSystem> =>
+export const MODELS_FRESH_S = 600
+export const warming = { on: true }
+const _models_seen = new Map<string, readonly [number, Array<string>]>()
+const _models_warming = new Set<string>()
+
+export type ModelServices = FileSystem.FileSystem | HttpClient.HttpClient | session.Services
+
+export type ModelsFailure =
+  | connections.DiscoveryGuidance
+  | auth.HTTPError
+  | auth.RequestFailed
+  | auth.NeedLogin
+  | auth.AuthError
+
+const slugs = (models: ReadonlyArray<Dict>): Array<string> => models.map((m) => m.slug as string)
+
+export const _fetch_models = (cfg: Dict): Effect.Effect<Array<string>, ModelsFailure, ModelServices> =>
   Effect.gen(function*() {
-    const profiles = field(yield* session.load_settings, "connections")
-    const profile = isDict(profiles) ? field(profiles, py_str(field(cfg, "connection_id"))) : null
-    if (isDict(profile) && Array.isArray(profile.models) && profile.models.length) {
-      return unported(27, "a connection's saved model list")
-    }
     const provider = py_str(py_or(field(cfg, "provider"), "openai-responses"))
-    if (provider === providers.COPILOT || truthy(field(cfg, "gateway")) || field(cfg, "auth") === "google") {
-      return unported(27, "model discovery")
+    if (provider === providers.COPILOT) return unported(31, "the Copilot model list")
+    const gw = field(cfg, "gateway")
+    if (truthy(gw) && isDict(gw)) {
+      const key = yield* providers.api_key(py_str(py_or(field(gw, "api_key_env"), "")) || null)
+      return slugs(yield* auth.list_models(key ?? "", py_str(gw.api_base)))
     }
-    if (yield* plan_signs(cfg)) return unported(27, "model discovery")
-    const env = py_str(py_or(field(cfg, "api_key_env"), ""))
-    const key = field(cfg, "auth") === "none" ? null : yield* providers.api_key(env)
-    if (provider === "anthropic" || key || provider === "openai-chat" || field(cfg, "auth") === "none") {
-      return unported(27, "model discovery")
+    if (field(cfg, "auth") === "google") {
+      return yield* new connections.DiscoveryGuidance({
+        message: (yield* auth.google_problem) ??
+          "Vertex AI does not list its models here; enter a model ID, like google/gemini-4-neon or claude-opus-5-5."
+      })
     }
-    return []
+    const official = rstrip(py_str(py_or(field(cfg, "api_base"), "")), "/") ===
+      providers.get(providers.RESPONSES).api_base
+    if (provider === "openai-responses" && official && (yield* plan_signs(cfg))) {
+      const store = yield* auth.Store.make()
+      const token = yield* store.access_token()
+      const models = yield* session.refresh_models(token, py_str(cfg.api_base), providers.RESPONSES, 5)
+      return models.filter((m) => py_or(field(m, "visibility"), "list") === "list" && truthy(field(m, "slug")))
+        .map((m) => m.slug as string)
+    }
+    const key = field(cfg, "auth") === "none"
+      ? null
+      : yield* providers.api_key(py_str(py_or(field(cfg, "api_key_env"), "")) || null)
+    if (provider === "anthropic") {
+      if (!key) {
+        return yield* new connections.DiscoveryGuidance({
+          message: "No Anthropic API key: `freehand login anthropic` saves one " +
+            `(or set $${py_str(field(cfg, "api_key_env"))}).`
+        })
+      }
+      return slugs(yield* session.refresh_models(key, py_str(cfg.api_base), provider, 5))
+    }
+    const can_list = key || provider === "openai-chat" || field(cfg, "auth") === "none"
+    return can_list ? slugs(yield* auth.list_models(key ?? "", py_str(cfg.api_base))) : []
+  })
+
+const now_s = Effect.map(Clock.currentTimeMillis, (ms) => ms / 1000)
+
+export const list_models = (cfg: Dict): Effect.Effect<Array<string>, ModelsFailure, ModelServices> =>
+  Effect.gen(function*() {
+    const got = yield* _fetch_models(cfg)
+    _models_seen.set(dumps(models_key(cfg)), [yield* now_s, [...got]])
+    return got
+  })
+
+export const warm_models = (cfg: Dict): Effect.Effect<void, never, ModelServices> =>
+  Effect.gen(function*() {
+    const key = dumps(models_key(cfg))
+    const hit = _models_seen.get(key)
+    if (!warming.on || _models_warming.has(key) || (hit && (yield* now_s) - hit[0] < MODELS_FRESH_S)) return
+    _models_warming.add(key)
+    yield* Effect.forkDetach(list_models(cfg).pipe(
+      Effect.ignore,
+      Effect.ensuring(Effect.sync(() => {
+        _models_warming.delete(key)
+      }))
+    ))
+  })
+
+export const models_now = (cfg: Dict): Effect.Effect<Array<string>, ModelsFailure, ModelServices> =>
+  Effect.gen(function*() {
+    const hit = _models_seen.get(dumps(models_key(cfg)))
+    if (hit === undefined) return yield* list_models(cfg)
+    yield* warm_models(cfg)
+    return [...hit[1]]
+  })
+
+export const offered_models = (cfg: Dict): Effect.Effect<Array<string>, ModelsFailure, ModelServices> =>
+  Effect.gen(function*() {
+    const saved = yield* connections.saved_models(cfg)
+    return saved !== null ? [...saved] : yield* models_now(cfg)
   })
 
 export const said_item = (provider: string, text: string): Dict | null => {
@@ -262,7 +339,7 @@ export const efforts_text = (offered: ReadonlyArray<string>): string => {
   return names.length === 1 ? names[0]! : `${names.slice(0, -1).join(", ")} or ${names.at(-1)!}`
 }
 
-export const models_reply = (cfg: Dict): Effect.Effect<Dict, never, FileSystem.FileSystem> =>
+export const models_reply = (cfg: Dict): Effect.Effect<Dict, ModelsFailure, ModelServices> =>
   Effect.gen(function*() {
     const models = yield* offered_models(cfg)
     const efforts: Dict = {}
@@ -669,9 +746,7 @@ export const run_headless = (
       saved_cfg = {}
     }
     const workdir = py_str(py_or(isDict(saved_cfg) ? field(saved_cfg, "workdir") : null, yield* session.Cwd))
-    for (const event of hooks.EVENTS) {
-      if ((yield* hooks.configured(event)).length) unported(27, "hooks")
-    }
+    yield* hooks.attach(agent, session_dir, workdir)
     const renderer = json_out !== null ? new JsonEvents(json_out) : new Renderer(options.console)
     agent.observer = (kind, data) => renderer.observe(kind, data)
     const emit = (obj: Dict) => (renderer as JsonEvents).emit(obj)
