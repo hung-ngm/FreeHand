@@ -6,7 +6,8 @@ import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import * as ui from "../src/freehand/ui.ts"
 import { _dummy_agent, anthropic_params, FakeChat } from "./fake_providers.ts"
-import { cli_layer, freehand_home, in_tmp, run_cli } from "./fakes.ts"
+import {  } from "./fakes.ts"
+import { cli_layer, freehand_home, in_tmp, run_cli } from "./headless.ts"
 
 const KIMI = "https://api.moonshot.ai/v1"
 const MISTRAL = [

@@ -29,12 +29,10 @@ import {
 import {
   agent_layer,
   call,
-  cli_layer,
   clocked,
   expected_prompt,
   FakeResponses,
   fetch_client,
-  in_tmp,
   interrupt_fixture,
   make_session,
   meta,
@@ -44,6 +42,7 @@ import {
   serve,
   transcript
 } from "./fakes.ts"
+import { cli_layer, in_tmp } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(

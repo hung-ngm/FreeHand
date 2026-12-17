@@ -11,18 +11,16 @@ import * as session from "../src/freehand/session.ts"
 import {
   agent_layer,
   call,
-  cli_layer,
   developer_texts,
   FakeAuth,
   FakeResponses,
-  freehand_home,
-  in_tmp,
   make_session,
   run_agent,
   say,
   send_json,
   transcript
 } from "./fakes.ts"
+import { cli_layer, freehand_home, in_tmp } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(

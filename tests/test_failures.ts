@@ -7,17 +7,8 @@ import * as Exit from "effect/Exit"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, dumps } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
-import {
-  agent_layer,
-  cli_layer,
-  clocked,
-  fetch_client,
-  in_tmp,
-  make_session,
-  meta,
-  run_cli,
-  serve
-} from "./fakes.ts"
+import { agent_layer, clocked, fetch_client, make_session, meta, serve } from "./fakes.ts"
+import { cli_layer, in_tmp, run_cli } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(

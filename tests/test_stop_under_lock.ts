@@ -11,7 +11,8 @@ import * as runtime from "../src/freehand/runtime/agent.ts"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import * as ui from "../src/freehand/ui.ts"
-import { agent_layer, call, cli_layer, FakeResponses, in_tmp, make_session, say, transcript } from "./fakes.ts"
+import { agent_layer, call, FakeResponses, make_session, say, transcript } from "./fakes.ts"
+import { cli_layer, in_tmp } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(

@@ -18,15 +18,12 @@ import {
   agent_layer,
   alive,
   call,
-  cli_layer,
   FakeResponses,
   fetch_client,
   group_alive,
-  in_tmp,
   interrupt_fixture,
   make_session,
   meta,
-  run_cli,
   saved,
   say,
   send_json,
@@ -34,6 +31,7 @@ import {
   transcript,
   until
 } from "./fakes.ts"
+import { cli_layer, in_tmp, run_cli } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(

@@ -13,16 +13,8 @@ import * as shellenv from "../src/freehand/runtime/shellenv.ts"
 import * as wsclient from "../src/freehand/runtime/wsclient.ts"
 import * as session from "../src/freehand/session.ts"
 import { FakeChat } from "./fake_providers.ts"
-import {
-  agent_layer,
-  cli_layer,
-  FakeResponses,
-  in_tmp,
-  make_session,
-  run_agent,
-  run_cli,
-  say
-} from "./fakes.ts"
+import { agent_layer, FakeResponses, make_session, run_agent, say } from "./fakes.ts"
+import { cli_layer, in_tmp, run_cli } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
