@@ -319,7 +319,8 @@ it.live("test_two_prompts_run_concurrently_with_distinct_cwds_and_mcp", () => {
   right.gates.set(0, barrier)
   return live((tmp_path) =>
     Effect.gen(function*() {
-      const command = (yield* session.own_command) + " mcp call host echo \"{}\"; pwd > cwd.txt"
+      const client = [process.execPath, join(import.meta.dirname, "acp_mcp_call.ts")].map(session.shlex_quote).join(" ")
+      const command = client + " host echo \"{}\"; pwd > cwd.txt"
       steps_left.push([call("bash", 1, { command })], [say("left finished")])
       steps_right.push([call("bash", 1, { command })], [say("right finished")])
       const a = join(tmp_path, "left")

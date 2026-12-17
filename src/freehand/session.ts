@@ -46,6 +46,7 @@ import {
   py_int,
   py_len,
   py_or,
+  round_,
   py_repr,
   py_split,
   py_str,
@@ -804,6 +805,67 @@ export const model_metadata = (
     const window = yield* context_window(model, known)
     if (window) metadata.context_window = window
     return modelmetadata.clean(metadata)
+  })
+
+export const fork = (
+  d: string,
+  given: ReadonlyArray<Dict> | null = null,
+  given_messages: ReadonlyArray<unknown> | null = null,
+  rewind_users: number | null = null
+): Effect.Effect<string, never, AgentServices | Services> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const is = (path: string, type: string) =>
+      Effect.map(Effect.option(fs.stat(path)), (info) => Option.isSome(info) && info.value.type === type)
+    const items = given ?? (yield* _transcript_items(d))
+    const src = yield* info(d)
+    const fresh = yield* create(py_str(py_or(field(src, "cwd"), yield* Cwd)), {
+      interactive: truthy(field(src, "interactive", true)),
+      project: project_path(src) !== null
+    })
+    for (const name of ["config.json", "prompt.md", "snapshots.json"]) {
+      if (yield* is(path_join(d, name), "File")) {
+        yield* fs.copyFile(path_join(d, name), path_join(fresh, name)).pipe(Effect.orDie)
+      }
+    }
+    for (const name of ["images", "snapshots.git"]) {
+      if (yield* is(path_join(d, name), "Directory")) {
+        yield* fs.copy(path_join(d, name), path_join(fresh, name)).pipe(Effect.orDie)
+      }
+    }
+    yield* fs.makeDirectory(path_join(fresh, "log"), { recursive: true }).pipe(Effect.orDie)
+    const journal = path_join(d, "log/journal.jsonl")
+    if (yield* is(journal, "File")) {
+      yield* fs.copyFile(journal, path_join(fresh, "log/journal.jsonl")).pipe(Effect.orDie)
+    }
+    const saved = yield* read_json(path_join(d, ".state/meta.json"))
+    const meta = isDict(saved) ? saved : {}
+    if (rewind_users !== null) {
+      const line = dumps({
+        ts: float_(round_((yield* Clock.currentTimeMillis) / 1000, 3)),
+        turn: field(meta, "turn", 0),
+        kind: "rewind",
+        users: rewind_users
+      }) + "\n"
+      yield* fs.writeFileString(path_join(fresh, "log/journal.jsonl"), line, { flag: "a" }).pipe(Effect.orDie)
+    }
+    let messages = given_messages
+    if (messages === null) {
+      const found = yield* read_json(path_join(d, "messages.json"))
+      messages = Array.isArray(found) ? found : []
+    }
+    yield* _atomic_write_json(path_join(fresh, "messages.json"), messages)
+    yield* fs.makeDirectory(path_join(fresh, ".state"), { recursive: true }).pipe(Effect.orDie)
+    yield* _atomic_write_json(path_join(fresh, ".state/meta.json"), { ...meta, status: "idle", finish_summary: null })
+    const copy = yield* Agent.make(fresh)
+    copy.log_to_stderr = false
+    yield* copy.start()
+    copy.items = [...items]
+    yield* copy.save_transcript()
+    yield* copy.save_meta()
+    const title = py_str(py_or(field(src, "title"), "Untitled"))
+    yield* set_title(fresh, title.endsWith("(branch)") ? title : `${title} (branch)`)
+    return fresh
   })
 
 export class TrashRefused extends Data.TaggedError("TrashRefused")<{ readonly message: string }> {}

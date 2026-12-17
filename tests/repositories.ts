@@ -72,3 +72,18 @@ export const message = (c: Controller, text: string) =>
     yield* c.mine()
     return commit!
   })
+
+export const nested_turn = (s: Served) =>
+  Effect.gen(function*() {
+    const c = yield* conversation(s)
+    writeFileSync(join(c.cwd, "homepage.html"), "<h1>Original homepage</h1>\n")
+    repository(join(c.cwd, "tools", "helper"))
+    const commit = yield* message(c, "Update the homepage and commit changes in tools/helper")
+    writeFileSync(join(c.cwd, "homepage.html"), "<h1>Updated homepage</h1>\n")
+    advance(join(c.cwd, "tools", "helper"))
+    const changes = yield* c.snaps.diff(commit, null, 0)
+    yield* c.snaps.finish(commit, String(changes.to))
+    yield* c.agent.journal("changes", { files: changes.files, commit, to: changes.to })
+    yield* c.mine()
+    return c
+  })

@@ -53,6 +53,18 @@ export const cells = (text: string, start: number, end: number): string => {
   return out
 }
 
+export const ago = (ts: number, now: number = Date.now() / 1000): string => {
+  const s = Math.max(0, Math.trunc(now - ts))
+  if (s < 60) return "just now"
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`
+  if (s < 2 * 86400) return "yesterday"
+  if (s < 30 * 86400) return `${Math.floor(s / 86400)}d ago`
+  const d = new Date(ts * 1000)
+  const two = (n: number) => String(n).padStart(2, "0")
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`
+}
+
 export const duration = (seconds: number): string => {
   const s = Math.trunc(seconds)
   const two = (n: number) => String(n).padStart(2, "0")
@@ -492,6 +504,7 @@ export class TextConsole implements Console {
 export interface LogMarks {
   mark(): number
   drop_from(n: number): void
+  reflow(): void
 }
 
 export class ScreenLog implements Console, LogMarks {
@@ -522,6 +535,11 @@ export class ScreenLog implements Console, LogMarks {
 
   drop_from(n: number): void {
     for (const entry of this.entries.splice(n)) entry.block.redraw = null
+    this.on_change()
+  }
+
+  reflow(): void {
+    for (const entry of this.entries) entry.lines = null
     this.on_change()
   }
 
@@ -839,7 +857,7 @@ export class InputArea {
   }
   readonly buffer: InputBuffer
   commands: Record<string, string>
-  readonly files: Suggestions | null
+  files: Suggestions | null
   readonly needs_arg: ReadonlySet<string>
   vim: boolean
   vi_mode: "insert" | "navigation" = "insert"
@@ -1146,6 +1164,7 @@ export class InputArea {
       this.ctrl_x = true
     } else if (name === "r" && !this.menu_visible()) {
       this.left = b.text
+      b.reset()
       this.submit(HISTORY)
     } else if (name === "v") {
       const paste_image = this.host.paste_image

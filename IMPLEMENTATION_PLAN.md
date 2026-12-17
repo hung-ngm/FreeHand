@@ -958,7 +958,7 @@ the trust question, `/help`, `/model`, `/effort`, `/thinking`, `/theme` (its pic
 
 ### 32c2: Terminal interface: sessions, undo and rewind
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** `/resume`, `/fork`, `/undo`, Esc Esc rewind, Ctrl-R search of what was sent, `--fork`, picking a
 session for `--resume` without an id, and the replay of a resumed session.
@@ -974,8 +974,8 @@ session for `--resume` without an id, and the replay of a resumed session.
 
 **Verify**
 
-- [ ] Translated tests of this part pass, and no ticket-32c2 exemption is left.
-- [ ] A pseudo-terminal check of resuming a session (`freehand -c`, then `/resume`) passes against `build/freehand`
+- [x] Translated tests of this part pass, and no ticket-32c2 exemption is left.
+- [x] A pseudo-terminal check of resuming a session (`freehand -c`, then `/resume`) passes against `build/freehand`
   and against Python.
 
 ### 32d: Terminal interface: themes, styles and full-screen mode

@@ -2616,7 +2616,12 @@ const pick_session = (
       return null
     }
     if (latest) return py_str(found[0]!.path)
-    return unported_command("picking a session to resume")
+    const palette = style.PALETTES[yield* style.detect(field(yield* session.load_settings, "theme"))]!
+    const home = (yield* getenv("HOME")) ?? ""
+    const pick = yield* screen.select(palette, "Resume a session", ui.session_rows(found, home), {
+      subtitle: "Esc starts a new session"
+    })
+    return typeof pick === "number" ? py_str(found[pick]!.path) : null
   })
 
 const run_interactive = (
@@ -2626,10 +2631,14 @@ const run_interactive = (
   overrides: Dict
 ): Effect.Effect<number, never, Services> =>
   Effect.gen(function*() {
-    if (args.fork) return unported_command("--fork in the terminal")
     const resuming = args.cont || args.resume !== null
     let d = resuming ? yield* pick_session(output, cwd, args.resume || null, args.cont) : null
     const resumed = d !== null
+    if (d !== null && args.fork) {
+      const before = d.slice(d.lastIndexOf("/") + 1)
+      d = yield* session.fork(d)
+      output.err(`Forked ${before} into ${d.slice(d.lastIndexOf("/") + 1)}.\n`)
+    }
     if (d === null) {
       if ((yield* session.trust(cwd)) === null && (yield* ask_trust(cwd)) === null) return 0
       d = yield* session.create(cwd, { interactive: true, overrides })

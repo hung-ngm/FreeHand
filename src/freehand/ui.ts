@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync, statSync } from "node:fs"
+import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs"
 import * as Cause from "effect/Cause"
 import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
@@ -63,7 +63,7 @@ import {
   which
 } from "./runtime/pycompat.ts"
 import * as session from "./session.ts"
-import { type SnapshotError, Snapshots } from "./snapshots.ts"
+import { SnapshotConflict, type SnapshotError, Snapshots } from "./snapshots.ts"
 import * as style from "./style.ts"
 import * as tui from "./tui.ts"
 import * as usercommands from "./usercommands.ts"
@@ -670,6 +670,17 @@ export class Renderer {
     return this._tail[1].slice(-limit)
   }
 
+  output_so_far(): string {
+    const path = this.tool_file
+    let text: string
+    try {
+      text = path ? utf8_decode(readFileSync(path)) : ""
+    } catch {
+      return ""
+    }
+    return text.startsWith("$ ") && text.includes("\n") ? text.slice(text.indexOf("\n") + 1) : text
+  }
+
   set_theme(name: string): void {
     this.theme = Object.hasOwn(style.PALETTES, name) ? name : "dark"
     this.p = style.PALETTES[this.theme]!
@@ -1092,7 +1103,7 @@ export class Renderer {
       let body: string
       if (c.result === null) {
         out.push(this.header("bash", c.args, [["accent", "running"]]))
-        body = ""
+        body = c === g.calls.at(-1) ? this.output_so_far() : ""
       } else {
         const [b, ok, status] = bash_parts(c.result)
         body = b
@@ -1133,6 +1144,16 @@ export class Renderer {
     }))
   }
 
+  expand_last(): void {
+    if (!this.last_output) return
+    const [head, text] = this.last_output
+    this.close_line()
+    this.gap("expand")
+    this.c.print(new Block((w) => head.build(w)))
+    const lines = session.splitlines(text.replace(/\n+$/, ""))
+    this.c.print(new Block(() => this.elbow(lines.length ? lines : [""])))
+  }
+
   context_edit(data: Dict): void {
     this.close_line()
     this.gap("edit")
@@ -1155,6 +1176,74 @@ export class Renderer {
     const viewed = data.viewed as ReadonlyArray<Dict>
     const parts: tui.Line = [["accent", "◉ "], ["", "Viewed " + viewed_note(viewed)]]
     this.c.print(line_block(this.header("view_image", {}, meta, parts)))
+  }
+
+  cut_note(): void {
+    this.c.print(this.threaded([["dim", "… the rest of this reply was not kept in the log (sessions before this " +
+      "version cut long replies)"]], [["rule", PIPE + "  "]]))
+  }
+
+  replay(entry: Dict): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return Effect.gen({ self: this }, function*() {
+      const k = py_str(entry.kind)
+      const args = isDict(entry.args) ? entry.args : {}
+      const result = isDict(entry.result) ? entry.result : null
+      const whole = !Object.hasOwn(args, "_truncated")
+      if (k === "user") {
+        const n = py_int(py_or(field(entry, "images"), 0))
+        this.user(py_str(entry.text), n ? [`${n} image${n !== 1 ? "s" : ""}`] : [])
+      } else if (k === "assistant") {
+        this.close_line()
+        this.in_reply = false
+        this.write(py_str(entry.text) + "\n", "text")
+        this.close_line()
+        if (truthy(field(entry, "partial"))) this.cut_note()
+      } else if (k === "finish") {
+        this.in_reply = false
+        if (py_strip(py_str(entry.summary))) this.reply(py_str(entry.summary), "ok")
+        if (truthy(field(entry, "partial"))) this.cut_note()
+      } else if (k === "edit") {
+        const data: Dict = {
+          when: truthy(entry.you) ? "between turns" : "",
+          before: entry.before,
+          after: entry.after,
+          tokens_before: field(entry, "tokens_before"),
+          tokens_after_est: field(entry, "tokens_after_est"),
+          images_before: field(entry, "images_before"),
+          images_after: field(entry, "images_after"),
+          viewed: field(entry, "viewed")
+        }
+        if (truthy(data.viewed)) this.images_viewed(data)
+        else this.context_edit(data)
+      } else if (k === "compaction" || k === "compaction_failed") {
+        this.notice(compaction_note(entry), truthy(field(entry, "error")) ? "warn" : "dim")
+      } else if (k === "interrupt") {
+        this.interrupted()
+      } else if (k === "turn_end" && ![null, "replied", "done"].includes(field(entry, "status") as string | null)) {
+        const said = `${py_str(entry.status)}: ${py_str(py_or(field(entry, "summary"), ""))}`
+        this.close_turn([["err", said.replace(/[: ]+$/, "")]])
+      } else if (k === "bash" && truthy(field(entry, "stopped")) && !truthy(result) && whole) {
+        this.tool_start("bash", args)
+        this.tool_end("bash", args, STOPPED)
+      } else if (k === "bash" && truthy(result) && whole) {
+        const r = result!
+        const tail = truthy(field(r, "killed"))
+          ? `[killed after ${py_str(field(r, "duration_s"))}s timeout]`
+          : `[exit ${py_str(field(r, "exit_code"))}, ${format_fixed(py_float(py_or(field(r, "duration_s"), 0)), 1)}s]`
+        const output = yield* exporter.bash_output(entry)
+        this.tool_start("bash", args)
+        this.tool_end("bash", args, output.replace(/\n+$/, "") + "\n" + tail)
+      } else if (k === "bash" || k === "apply_patch" || k === "view_image") {
+        const r = result ?? {}
+        const ok = k === "bash"
+          ? field(r, "exit_code") === 0 && !truthy(field(r, "killed"))
+          : field(r, "ok", true) !== false
+        this.gap("tool")
+        const shown = whole ? args : { command: args._truncated }
+        const meta: tui.Line | null = ok && truthy(r) ? null : [["err", "failed"]]
+        this.c.print(new Block(() => [this.header(k, shown, meta)]))
+      }
+    })
   }
 }
 
@@ -1368,9 +1457,40 @@ export const editor_command = (
 
 export const NEEDS_ARG: ReadonlySet<string> = new Set(["/rename"])
 export const SHELL_TAIL = 5
+export const REPLAY_STEPS = 40
 
 export const size_text = (n: number): string =>
   n < 1024 ? `${n} bytes` : n < 1024 * 1024 ? `${Math.floor(n / 1024)} KB` : `${format_fixed(n / 1024 / 1024, 1)} MB`
+const base_name = (path: string): string => path.slice(path.lastIndexOf("/") + 1)
+
+const listed = (paths: ReadonlyArray<string>): string =>
+  paths.slice(0, 20).join(", ") + (paths.length > 20 ? ` and ${paths.length - 20} more` : "")
+
+const files_text = (n: number): string => `${n} file${n !== 1 ? "s" : ""}`
+
+export const session_rows = (
+  found: ReadonlyArray<Dict>,
+  home: string,
+  folders = false
+): Array<readonly [string, string]> =>
+  found.map((s) => {
+    const m = isDict(s.meta) ? s.meta : {}
+    let cost = ""
+    const usd = py_float(py_or(field(m, "cost_usd"), 0))
+    if (field(m, "cost_known", true) !== false && truthy(field(m, "cost_known", true)) && usd >= 0.01) {
+      cost = ` · ${field(m, "auth") === "chatgpt" ? "≈" : ""}$${format_fixed(usd, 2)}`
+    }
+    const turns = py_int(s.turns)
+    const calls = `${turns} call${turns !== 1 ? "s" : ""}`
+    const title = py_str(py_or(field(s, "title"), "(no title)"))
+    if (folders) {
+      let where = short_path(py_str(py_or(field(s, "cwd"), "?")), home)
+      if (where.length > 40) where = "…" + where.slice(-39)
+      return [tui.fit(title, 44), `${where} · ${tui.ago(py_float(s.updated))} · ${calls}${cost}`] as const
+    }
+    return [title, `${tui.ago(py_float(s.updated))} · ${calls}${cost}`] as const
+  })
+
 export const unported_note = (ticket: string): string => `is not ported to this version yet (ticket ${ticket})`
 export const GATEWAY_DOC = "https://github.com/microsoft/FreeHand/blob/main/docs/gateway.md"
 export const MCP_TIMEOUT_S = 30.0
@@ -1563,7 +1683,7 @@ export type InteractiveServices = AgentServices
 export class Interactive {
   static readonly BUSY_OK = new Set(["/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy",
     "/quit", "/vim", "/mouse"])
-  readonly cwd: string
+  cwd: string
   readonly c: Console
   readonly logc: LogMarks | null
   readonly overrides: Dict
@@ -1582,7 +1702,7 @@ export class Interactive {
   area!: tui.InputArea
   submitted!: Queue.Queue<string | null>
   context!: Context.Context<InteractiveServices>
-  fork!: (effect: Effect.Effect<unknown, unknown, InteractiveServices>) => Fiber.Fiber<unknown, unknown>
+  spawn!: (effect: Effect.Effect<unknown, unknown, InteractiveServices>) => Fiber.Fiber<unknown, unknown>
   reading = false
   images = new Map<number, readonly [string, Uint8Array]>()
   image_paths = new Map<number, string>()
@@ -1605,6 +1725,8 @@ export class Interactive {
   setup_due = false
   first: string | null = null
   context_estimate: readonly [number, unknown] | null = null
+  hidden_steps = 0
+  last_snap: Deferred.Deferred<void> | null = null
   _said = ""
   _said_at = -1
 
@@ -1639,7 +1761,7 @@ export class Interactive {
       app.theme_setting = py_str(py_or(field(settings, "theme"), "auto"))
       app.home = (yield* getenv("HOME")) ?? ""
       app.context = yield* Effect.context<InteractiveServices>()
-      app.fork = yield* FiberSet.runtime(workers)<InteractiveServices>()
+      app.spawn = yield* FiberSet.runtime(workers)<InteractiveServices>()
       app.submitted = yield* Queue.unbounded<string | null>()
       yield* app.open(session_dir)
       app.area = yield* app.make_prompt(settings)
@@ -1805,32 +1927,12 @@ export class Interactive {
         strings: () => list,
         append_string: (text) => {
           list.push(text)
-          this.fork(inputs.store_history(file, this.cwd, text))
+          this.spawn(inputs.store_history(file, this.cwd, text))
         }
       }
-      const index = new inputs.FileIndex(this.cwd)
-      let scanning = false
-      const scan = () => {
-        if (scanning || !index.stale()) return
-        scanning = true
-        this.fork(index.list().pipe(Effect.ensuring(Effect.sync(() => {
-          scanning = false
-          const area = this.area
-          if (area && !area.menu.length && area.buffer.before().includes("@")) {
-            area.menu = area.suggest(area.buffer.before())
-            area.on_change()
-          }
-        }))))
-      }
-      scan()
       const area = new tui.InputArea(this, this.c.width, {
         commands: yield* this.menu_commands(),
-        files: {
-          matches: (query, limit) => {
-            scan()
-            return index.matches_now(query, limit)
-          }
-        },
+        files: this.file_index(this.cwd),
         history,
         needs_arg: NEEDS_ARG,
         vim: field(settings, "editor_mode") === "vim",
@@ -1839,12 +1941,36 @@ export class Interactive {
       const kind = field(settings, "context_bar")
       area.bar_kind = (meter.KINDS as ReadonlyArray<unknown>).includes(kind) ? kind as string : "wide"
       area.fork = (effect) => {
-        this.fork(effect)
+        this.spawn(effect)
       }
       area.on_submit = (text) => Queue.offerUnsafe(this.submitted, text)
       area.on_change = () => this.refresh()
       return area
     })
+  }
+
+  file_index(cwd: string): tui.Suggestions {
+    const index = new inputs.FileIndex(cwd)
+    let scanning = false
+    const scan = () => {
+      if (scanning || !index.stale()) return
+      scanning = true
+      this.spawn(index.list().pipe(Effect.ensuring(Effect.sync(() => {
+        scanning = false
+        const area = this.area
+        if (area && !area.menu.length && area.buffer.before().includes("@")) {
+          area.menu = area.suggest(area.buffer.before())
+          area.on_change()
+        }
+      }))))
+    }
+    scan()
+    return {
+      matches: (query, limit) => {
+        scan()
+        return index.matches_now(query, limit)
+      }
+    }
   }
 
   read(prefill: string): Effect.Effect<string | null, never, InteractiveServices> {
@@ -2042,6 +2168,86 @@ export class Interactive {
       yield* this.print_banner(this.c)
       this.renderer.printed = true
       this.renderer.last_kind = "banner"
+      if (this.resumed && this.agent.items.length) yield* this.replay()
+    })
+  }
+
+  replay(resumed = true, every = false): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      let entries = (yield* exporter.timeline(this.dir)).filter((e) => !["step", "shared", "refusal"].includes(
+        py_str(e.kind)
+      ))
+      const r = this.renderer
+      this.hidden_steps = every ? 0 : Math.max(entries.length - REPLAY_STEPS, 0)
+      if (this.hidden_steps) {
+        r.notice(`… ${this.hidden_steps} earlier steps · ctrl+o shows them (/export the whole session)`)
+        entries = entries.slice(-REPLAY_STEPS)
+        while (entries.length && entries[0]!.kind !== "user") {
+          this.hidden_steps += 1
+          entries.shift()
+        }
+      }
+      let started = 0
+      let last = 0
+      const close = () => {
+        if (!r.in_turn) return
+        const took = started && last && last >= started ? `Worked for ${tui.duration(last - started)}` : "Done"
+        r.close_turn([["ok", "✓ "], ["dim", took]])
+      }
+      for (const e of entries) {
+        if (e.kind === "user" && !truthy(field(e, "queued"))) {
+          close()
+          started = py_float(py_or(field(e, "ts"), 0))
+        }
+        yield* r.replay(e)
+        const result = isDict(e.result) ? e.result : {}
+        last = py_float(py_or(field(e, "ts"), py_or(field(result, "ts"), last)))
+      }
+      r.end_group()
+      close()
+      if (!resumed) return
+      const [head, tail] = footer_parts(this.agent)
+      const share = context_share(this.agent)
+      r.notice(`Resumed · ${py_str(field(this.agent.meta, "turn"))} model calls so far · ${head}` +
+        (share ? ` · ${format_fixed(round_(share * 100, 0), 0)}% context` : "") + (tail ? ` · ${tail}` : ""))
+    })
+  }
+
+  expand_last(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const r = this.renderer
+      if (this.logc === null) {
+        r.expand_last()
+        return
+      }
+      r.expanded = !r.expanded
+      if (r.expanded && this.hidden_steps && !this.busy) {
+        yield* this.redraw_conversation(true)
+        this.flash("Showing every step and command · ctrl+o to fold the commands")
+        return
+      }
+      this.logc.reflow()
+      this.flash(r.expanded
+        ? "Showing every command and its output · ctrl+o to fold"
+        : "Commands folded · ctrl+o to show them")
+    })
+  }
+
+  redraw_conversation(every = false): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      if (this.logc === null) return
+      this.logc.drop_from(0)
+      const r = this.renderer
+      r.printed = false
+      r.in_turn = false
+      r.in_reply = false
+      r.group = null
+      r.last_kind = null
+      this.c.print(new Block(() => [[]]))
+      yield* this.print_banner(this.c)
+      r.printed = true
+      r.last_kind = "banner"
+      if (this.agent.items.length) yield* this.replay(false, every)
     })
   }
 
@@ -2098,12 +2304,11 @@ export class Interactive {
         }
         if (text === null) break
         if (text === tui.REWIND) {
-          this.say(`Esc Esc rewind ${unported_note("32c2")}.`, "warn")
+          yield* this.rewind()
           continue
         }
         if (text === tui.HISTORY) {
-          this.prefill = this.area.left
-          this.say(`Ctrl-R search ${unported_note("32c2")}.`, "warn")
+          yield* this.search_history()
           continue
         }
         if (text === tui.MODEL) {
@@ -2251,7 +2456,7 @@ export class Interactive {
       const fiber = yield* FiberSet.run(this.workers, work, { startImmediately: true })
       const ended = yield* this.question<Exit.Exit<A, E> | null>((done) => {
         const question = new tui.Wait(label, tail, () => done(null))
-        this.fork(Effect.flatMap(Fiber.await(fiber), (exit) => Effect.sync(() => done(exit))))
+        this.spawn(Effect.flatMap(Fiber.await(fiber), (exit) => Effect.sync(() => done(exit))))
         return question
       })
       if (ended === null) return [false, null] as const
@@ -2286,7 +2491,9 @@ export class Interactive {
       let arg = space < 0 ? "" : py_strip(text.slice(space + 1))
       const cfg = this.agent.cfg
       if (cmd === "/quit") return "quit"
-      if (cmd === "/undo" || cmd === "/fork" || cmd === "/resume") this.say(`${cmd} ${unported_note("32c2")}.`, "warn")
+      if (cmd === "/undo") yield* this.undo()
+      else if (cmd === "/fork") yield* this.fork()
+      else if (cmd === "/resume") yield* this.resume()
       else if (cmd === "/mouse") this.say(`${cmd} ${unported_note("32d")}.`, "warn")
       else if (cmd === "/help") this.help()
       else if (cmd === "/model") yield* this.model(arg)
@@ -2632,7 +2839,7 @@ export class Interactive {
           return out
         }))
         if (url) {
-          this.fork(this.copier(url))
+          this.spawn(this.copier(url))
           this.say("The link is on the clipboard too.", "dim")
         }
         if (hint) this.say(hint, "warn")
@@ -2970,6 +3177,83 @@ export class Interactive {
       yield* this.print_banner(this.c)
       r.printed = true
       r.last_kind = "banner"
+      if (this.resumed && this.agent.items.length) yield* this.replay()
+    })
+  }
+
+  fork(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this._wait_snapshot()
+      if (!this.agent.items.length) {
+        this.say("Nothing to fork yet: send a message first.", "dim")
+        return
+      }
+      const before = base_name(this.dir)
+      const d = yield* session.fork(this.dir, [...this.agent.items], yield* this.messages())
+      yield* this.open(d)
+      this.forget_inputs()
+      yield* this.start_over()
+      this.say(`Forked into ${base_name(d)}; the conversation goes on here. ${before} is kept as it was: ` +
+        `/resume or freehand --resume ${before}.`, "dim")
+    })
+  }
+
+  resume(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      let everywhere = false
+      while (true) {
+        const others = (found: ReadonlyArray<Dict>) => found.filter((s) => s.path !== this.dir)
+        const found = others(everywhere ? yield* session.all_sessions : yield* session.for_cwd(this.cwd))
+        if (!found.length && !everywhere && !others(yield* session.all_sessions).length) {
+          this.say("No earlier sessions.", "dim")
+          return
+        }
+        const keys = (everywhere ? "ctrl+a this folder" : "ctrl+a every folder") + " · ctrl+r rename · ctrl+d delete"
+        const pick = yield* this.select("Resume a session" + (everywhere ? " · every folder" : ""),
+          session_rows(found, this.home, everywhere), {
+            subtitle: found.length ? "" : "None in this folder: ctrl+a shows every folder's.",
+            actions: { "c-a": "all", "c-r": "rename", "c-d": "delete" },
+            keys
+          })
+        if (pick === null || typeof pick === "string") return
+        if (typeof pick !== "number") {
+          const [what, at] = pick
+          if (what === "all") {
+            everywhere = !everywhere
+          } else if (at !== null && what === "rename") {
+            const title = yield* this.ask("Rename the session", "", py_str(py_or(field(found[at]!, "title"), "")))
+            if (title) yield* session.set_title(py_str(found[at]!.path), title)
+          } else if (at !== null && what === "delete") {
+            const path = py_str(found[at]!.path)
+            const title = tui.fit(py_str(py_or(field(found[at]!, "title"), base_name(path))), 50)
+            const trash = short_path(path_join(yield* auth.home, "trash"), this.home)
+            const sure = yield* this.picked(`Delete “${title}”?`, [["No, keep it", ""],
+              ["Yes, delete it", `moved to ${trash}, from where it can come back`]], { filterable: false })
+            if (sure === 1) {
+              const trashed = yield* Effect.result(session.trash(path))
+              if (Result.isFailure(trashed)) this.say(`Not deleted: ${trashed.failure.message}`, "err")
+            }
+          }
+          continue
+        }
+        const chosen = found[pick]!
+        yield* this.open(py_str(chosen.path))
+        this.forget_inputs()
+        const where = py_str(py_or(field(chosen, "cwd"), this.cwd))
+        const fs = yield* FileSystem.FileSystem
+        const info = yield* Effect.option(fs.stat(where))
+        const moved = where !== this.cwd && Option.isSome(info) && info.value.type === "Directory"
+        if (moved) {
+          this.cwd = where
+          if (this.area) this.area.files = this.file_index(where)
+        }
+        yield* this.start_over()
+        if (moved) {
+          this.say(`This session works in ${short_path(where, this.home)}: commands and @ files are from there now.`,
+            "dim")
+        }
+        return
+      }
     })
   }
 
@@ -3005,7 +3289,7 @@ export class Interactive {
       const store = yield* auth.Store.make()
       const acct = yield* store.active().pipe(Effect.orElseSucceed(() => null))
       const found: Array<string> = []
-      const chatgpt = field(this.agent.meta, "auth") === "chatgpt" || plan_signs(this.agent.cfg)
+      const chatgpt = field(this.agent.meta, "auth") === "chatgpt" || (yield* plan_signs(this.agent.cfg))
       const env = py_str(py_or(field(this.agent.cfg, "api_key_env"), ""))
       if (acct && truthy(field(acct, "refresh_token"))) {
         found.push(`ChatGPT sign-in (${py_str(py_or(field(acct, "email"), field(acct, "subject")))})` +
@@ -3120,6 +3404,222 @@ export class Interactive {
     })
   }
 
+  save_messages(records: ReadonlyArray<unknown>): Effect.Effect<void, never, FileSystem.FileSystem> {
+    return session._atomic_write_json(path_join(this.dir, "messages.json"), records)
+  }
+
+  _wait_snapshot(): Effect.Effect<void> {
+    return this.last_snap ? Deferred.await(this.last_snap) : Effect.void
+  }
+
+  cut_point(record: Dict | null, text: string, nth: number): number | null {
+    const snippet = py_head(py_strip(text), 200)
+    const found: Array<number> = []
+    this.agent.items.forEach((item, i) => {
+      if (snippet && user_item_text(item).includes(snippet)) found.push(i)
+    })
+    if (record !== null) {
+      const at = py_int(py_or(field(record, "items"), 0))
+      if (found.some((i) => at <= i && i <= at + 2)) return at
+    }
+    return found.length ? found[Math.min(nth, found.length - 1)]! : null
+  }
+
+  search_history(): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function*() {
+      const left = this.area.left
+      const history = this.area.buffer.history
+      const sent = [...new Set([...history.strings()].reverse())]
+      if (!sent.length) {
+        this.area.flash("Nothing sent yet", 1.5)
+        this.prefill = left
+        return
+      }
+      const rows = sent.map((t) => {
+        const lines = session.splitlines(t)
+        return [py_head(lines[0] ?? "", 200), t.includes("\n") ? `+${lines.length - 1} lines` : ""] as const
+      })
+      const pick = yield* this.picked("Search what you sent", rows, {
+        subtitle: "Type to filter · Enter puts it in the input"
+      })
+      if (pick !== null && py_strip(left) && left !== sent[pick]) history.append_string(left)
+      this.prefill = pick !== null ? sent[pick]! : left
+    })
+  }
+
+  rewind(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this._wait_snapshot()
+      const shown = (yield* exporter.timeline(this.dir)).filter((e) => e.kind === "user" && !truthy(field(e, "queued")))
+      if (!shown.length) {
+        this.say("Nothing to rewind yet.", "dim")
+        return
+      }
+      const records = (yield* this.messages()).map((r) => isDict(r) ? r : {})
+      const offset = shown.length - records.length
+      const record_at = (i: number): Dict | null => 0 <= i - offset && i - offset < records.length
+        ? records[i - offset]!
+        : null
+      const firsts = shown.map((e) => session.splitlines(py_strip(py_str(e.text)))[0] ?? "")
+      const rows = firsts.map((first, i) => {
+        const record = record_at(i)
+        return [first, record ? tui.ago(py_float(record.time)) : ""] as const
+      })
+      const pick = yield* this.picked("Rewind", rows, {
+        initial: rows.length - 1,
+        subtitle: "Go back to before one of your messages: the conversation, the files, or both"
+      })
+      if (pick === null) return
+      const record = record_at(pick)
+      const text = py_str(shown[pick]!.text)
+      const cut = this.cut_point(record, text, firsts.slice(0, pick).filter((f) => f === firsts[pick]).length)
+      let changes: ReadonlyArray<readonly [string, string]> = []
+      if (record && truthy(field(record, "commit")) && !this.snaps.disabled) {
+        changes = yield* this.snaps.changes_since(py_str(record.commit)).pipe(Effect.orElseSucceed(() => []))
+      }
+      const files = files_text(changes.length)
+      const options: Array<readonly [string, string]> = []
+      if (changes.length && cut !== null) {
+        options.push(["Restore code and conversation", `${files} and everything from this message on`])
+      }
+      if (cut !== null) options.push(["Restore conversation", "keep the files as they are"])
+      if (changes.length) options.push(["Restore code", `${files}; keep the conversation`])
+      if (!options.length) {
+        this.say("Nothing to restore: the files have not changed since, and a context edit took this message " +
+          "out of the transcript.", "dim")
+        return
+      }
+      options.push(["Never mind", ""])
+      const choice = yield* this.picked(`Rewind to before “${tui.fit(firsts[pick]!, 50)}”`, options,
+        { filterable: false })
+      if (choice === null || options[choice]![0] === "Never mind") return
+      const what = options[choice]![0]
+      const listing = listed(changes.map(([, p]) => p))
+      if (what.includes("code") && record) {
+        const commit = py_str(record.commit)
+        const restored = yield* Effect.result(this.snaps.restore_to(commit).pipe(
+          Effect.catchIf((e): e is SnapshotConflict => e instanceof SnapshotConflict, (e) =>
+            Effect.flatMap(this.overwrite_ok(e), (ok) =>
+              ok ? this.snaps.restore_to(commit, false, true) : Effect.succeed(null)))
+        ))
+        if (Result.isFailure(restored)) {
+          this.say(`The files could not be restored: ${restored.failure.message}`, "err")
+          return
+        }
+        if (restored.success === null) return
+      }
+      if (what.includes("conversation") && cut !== null) {
+        const agent = this.agent
+        agent.items = agent.items.slice(0, cut)
+        yield* agent.save_transcript()
+        yield* agent.journal("rewind", { users: pick })
+        yield* agent.save_meta()
+        yield* this.save_messages(records.slice(0, Math.max(pick - offset, 0)))
+        this.fresh = this.fresh || cut === 0
+        this.context_estimate = null
+        if (!what.includes("code") && changes.length) {
+          agent.notes.push("[harness] the user rewound the conversation to before one of their messages; " +
+            `the files kept the changes made after it: ${listing}.`)
+        }
+        this.prefill = text
+        yield* this.redraw_conversation()
+      } else if (what.includes("code")) {
+        this.agent.notes.push(`[harness] the user put the files back as they were before their message ` +
+          `“${py_head(firsts[pick]!, 80)}”: ${listing}.`)
+      }
+      const outcome: Record<string, string> = {
+        "Restore code and conversation": `the conversation and ${files}`,
+        "Restore conversation": "the conversation; the files stay as they are",
+        "Restore code": `${files}; the conversation stays`
+      }
+      this.say(`Rewound to before “${tui.fit(firsts[pick]!, 60)}”: ${outcome[what]}.`, "ok")
+    })
+  }
+
+  overwrite_ok(exc: SnapshotConflict): Effect.Effect<boolean> {
+    this.say(exc.message, "warn")
+    return Effect.map(this.picked("Overwrite those changes too?", [["No, keep my changes", "nothing is restored"],
+      ["Yes, overwrite them", "/undo right after puts them back"]], { filterable: false }), (pick) => pick === 1)
+  }
+
+  put_back(): Effect.Effect<boolean, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      const [before, paths] = this.snaps.overwritten ?? ["", []]
+      this.snaps.overwritten = null
+      if (!paths.length) return false
+      const question = `Put back your changes to ${tui.fit(listed(paths), 60)} that the rewind replaced?`
+      const pick = yield* this.picked(question,
+        [["No, undo the last turn instead", ""], ["Yes, put them back", ""]], { filterable: false })
+      if (pick !== 1) return false
+      const done = yield* Effect.result(this.snaps.restore_paths(before, paths))
+      if (Result.isFailure(done)) {
+        this.say(`The files could not be restored: ${done.failure.message}`, "err")
+        return true
+      }
+      if (done.success.length) {
+        this.agent.notes.push(`[harness] the user put back their own changes to these files: ` +
+          `${listed(done.success.map(([, p]) => p))}.`)
+      }
+      this.say(`Put back ${files_text(done.success.length)}.`, "dim")
+      return true
+    })
+  }
+
+  undo(): Effect.Effect<void, never, InteractiveServices> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this._wait_snapshot()
+      if (this.snaps.disabled) {
+        this.say(this.snaps.disabled, "warn")
+        return
+      }
+      if (this.snaps.overwritten && (yield* this.put_back())) return
+      const entries = yield* this.snaps.entries()
+      const last = entries.at(-1)
+      if (!last) {
+        this.say("Nothing to undo in this session.", "dim")
+        return
+      }
+      const changes = yield* Effect.result(this.snaps.changes_since(py_str(last.commit)))
+      if (Result.isFailure(changes)) {
+        this.say(`The files could not be restored: ${changes.failure.message}`, "err")
+        return
+      }
+      if (!changes.success.length) {
+        yield* this.snaps._save(entries.slice(0, -1))
+        this.say(`No file changes since before “${label_text(last)}”. /undo again to go further back.`, "dim")
+        return
+      }
+      const names: Record<string, string> = { A: "remove (added)", M: "restore", D: "restore (deleted)" }
+      const listing: Array<tui.Span> = [["", `Restore the files to how they were before “${label_text(last)}”:`]]
+      for (const [status, path] of changes.success.slice(0, 30)) {
+        listing.push(["dim", `\n  ${(names[status] ?? status).padEnd(18)}`], ["", path])
+      }
+      if (changes.success.length > 30) listing.push(["dim", `\n  … ${changes.success.length - 30} more`])
+      this.renderer.info((width) => tui.wrap(listing, width))
+      const sure = yield* this.picked("Undo these changes?", [["No, keep them", ""], ["Yes, restore these files", ""]],
+        { filterable: false })
+      if (sure !== 1) {
+        this.say("Kept.", "dim")
+        return
+      }
+      type Undone = readonly [Dict, Array<readonly [string, string]>] | null | false
+      const undone = yield* Effect.result(this.snaps.undo().pipe(
+        Effect.catchIf((e): e is SnapshotConflict => e instanceof SnapshotConflict, (e) =>
+          Effect.flatMap(this.overwrite_ok(e), (ok): Effect.Effect<Undone, SnapshotError, InteractiveServices> =>
+            ok ? this.snaps.undo(false, true) : Effect.succeed(false)))
+      ))
+      if (Result.isFailure(undone)) {
+        this.say(`The files could not be restored: ${undone.failure.message}`, "err")
+        return
+      }
+      if (undone.success === false) return
+      const done = undone.success?.[1] ?? []
+      this.agent.notes.push(`[harness] the user undid the file changes made since their message ` +
+        `“${py_str(last.label)}”; these files are back to their earlier state: ${listed(done.map(([, p]) => p))}.`)
+      this.say(`Undone: ${files_text(done.length)} restored. The model will be told with your next message.`, "ok")
+    })
+  }
+
   finish_snapshot(): Effect.Effect<void, never, InteractiveServices> {
     return Effect.gen({ self: this }, function*() {
       const entries = this.snaps.disabled ? [] : yield* this.snaps.entries()
@@ -3156,6 +3656,7 @@ export class Interactive {
         this.workers
       )
       agent.tools_gate = ready
+      this.last_snap = ready
       const parts: Array<Dict> = []
       for (const [, data] of images) {
         yield* exporter.store_image(this.dir, data).pipe(Effect.ignore)
