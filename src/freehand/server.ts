@@ -377,7 +377,9 @@ export class Hub {
   ready(settings: Dict): Effect.Effect<boolean, never, FileSystem.FileSystem> {
     return Effect.gen(function*() {
       if (truthy(field(settings, "gateway"))) return true
-      if (truthy(field(settings, "active_connection"))) return unported(27, "saved connections")
+      if (truthy(field(settings, "active_connection"))) {
+        return truthy((yield* connections.credential(settings)).ready)
+      }
       const cfg: Dict = {}
       for (const k of ["provider", "api_base", "api_key_env", "auth"]) {
         const v = field(settings, k)
@@ -461,16 +463,15 @@ export class Hub {
   settings(cwd: string | null): Effect.Effect<Dict, never, session.Services> {
     return Effect.gen({ self: this }, function*() {
       const s = yield* session.load_settings
-      if (truthy(field(s, "active_connection"))) return unported(27, "saved connections")
       const user = yield* session.user_file
       const home = yield* auth.home
       const values: Dict = {}
       for (const k of Object.keys(SETTINGS)) values[k] = field(s, k)
       const signin: Dict = {}
       for (const k of ["url", "error", "done", "code", "service"]) signin[k] = field(this.signin, k)
-      const connections = field(s, "connections")
+      const saved = field(s, "connections")
       const active = field(s, "active_connection")
-      const profile = isDict(connections) && typeof active === "string" ? field(connections, active) : null
+      const profile = isDict(saved) && typeof active === "string" ? field(saved, active) : null
       return {
         credentials: yield* this.credentials(),
         signin,
@@ -480,7 +481,7 @@ export class Hub {
         gateway: truthy(field(s, "gateway")),
         api_base: field(s, "api_base"),
         connection_name: isDict(profile) ? field(profile, "name") : null,
-        connection_credential: yield* credential(s),
+        connection_credential: yield* connections.credential(s),
         values,
         mcp: Object.entries(mcp.servers(s)).map(([n, spec]) => ({
           name: n,
@@ -604,26 +605,6 @@ const stable_pinned = (rows: Array<Dict>): Array<Dict> =>
 const describe = (spec: Dict): string =>
   truthy(spec.url) ? py_str(spec.url) : [py_str(spec.command), ...(Array.isArray(spec.args) ? spec.args : [])
     .map(py_str)].join(" ")
-
-const credential = (config: Dict): Effect.Effect<Dict, never, FileSystem.FileSystem> =>
-  Effect.gen(function*() {
-    const prov = providers.get(py_or(field(config, "provider"), providers.RESPONSES))
-    if (prov.name === providers.COPILOT) return unported(31, "Copilot")
-    const mode = py_or(field(config, "auth"), "auto")
-    if (mode === "google") return unported(27, "the Google sign-in")
-    const gateway = field(config, "gateway")
-    const env = py_str(py_or(isDict(gateway) ? field(gateway, "api_key_env") : null,
-      py_or(providers.key_env(config, prov), "")))
-    const store = yield* auth.Store.make()
-    const keys = yield* store.api_keys()
-    let source = ""
-    if (mode === "none") source = "none"
-    else if (yield* plan_signs(config)) {
-      source = (yield* Effect.orElseSucceed(store.has_login(), () => false)) ? "sign-in" : ""
-    } else if (yield* getenv(env)) source = "environment"
-    else if (keys[env]) source = "saved"
-    return { source, variable: env, ready: Boolean(source), saved: Boolean(keys[env]) }
-  })
 
 export const unexpected = (error: unknown): Dict => ({
   error: "Something went wrong in Freehand's local service. Try again; if it happens again, Service " +

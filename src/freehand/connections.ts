@@ -132,8 +132,7 @@ export const credential = (config: Dict): Effect.Effect<Dict, never, FileSystem.
     if (mode === "none") source = "none"
     else if (yield* plan_signs(config)) {
       source = (yield* Effect.orElseSucceed(store.has_login(), () => false)) ? "sign-in" : ""
-    }
-    else if (yield* getenv(env)) source = "environment"
+    } else if (yield* getenv(env)) source = "environment"
     else if (keys[env]) source = "saved"
     return { source, variable: env, ready: truthy(source), saved: truthy(keys[env]) }
   })

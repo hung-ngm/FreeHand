@@ -8,10 +8,13 @@ import * as Semaphore from "effect/Semaphore"
 import * as ChildProcess from "effect/process/ChildProcess"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Stream from "effect/Stream"
+import { statfsSync } from "node:fs"
 import * as attachments from "./attachments.ts"
+import * as connections from "./connections.ts"
 import type { Controller } from "./control.ts"
 import * as gitflow from "./gitflow.ts"
-import type { AgentServices } from "./runtime/agent.ts"
+import { type AgentServices, DEFAULT_CONFIG, VERSION } from "./runtime/agent.ts"
+import * as limits from "./limits.ts"
 import * as auth from "./runtime/auth.ts"
 import * as compaction from "./runtime/compaction.ts"
 import * as providers from "./runtime/providers.ts"
@@ -34,9 +37,11 @@ import {
   truthy,
   unported,
   urlsplit,
-  utf8_decode
+  utf8_decode,
+  which
 } from "./runtime/pycompat.ts"
 import * as session from "./session.ts"
+import * as ui from "./ui.ts"
 import * as workbench_state from "./workbench_state.ts"
 
 export class WorkbenchError extends Data.TaggedError("WorkbenchError")<{
@@ -462,6 +467,58 @@ const move = (source: string, target: string): Effect.Effect<void, never, FileSy
     yield* fs.remove(source, { recursive: true }).pipe(Effect.orDie)
   })
 
+const disk_free = (path: string): number => {
+  const info = statfsSync(path)
+  return Number(info.bavail) * Number(info.bsize)
+}
+
+export const read_json = (path: string): Effect.Effect<Dict, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const raw = yield* Effect.option(fs.readFileString(path))
+    if (Option.isNone(raw)) return {}
+    try {
+      const value = JSON.parse(raw.value)
+      return isDict(value) ? value : {}
+    } catch {
+      return {}
+    }
+  })
+
+export const inventory = (
+  root: string
+): Effect.Effect<readonly [number, number, boolean], never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    let size = 0
+    let count = 0
+    const walk = (folder: string): Effect.Effect<boolean, never, FileSystem.FileSystem> =>
+      Effect.gen(function*() {
+        const names = yield* fs.readDirectory(folder).pipe(Effect.orElseSucceed(() => [] as Array<string>))
+        const dirs: Array<string> = []
+        for (const name of names) {
+          const path = path_join(folder, name)
+          if (yield* is_link(path)) continue
+          if (yield* is_dir(path)) {
+            dirs.push(path)
+            continue
+          }
+          const info = yield* Effect.option(fs.stat(path))
+          if (Option.isSome(info)) {
+            size += Number(info.value.size)
+            count += 1
+          }
+          if (count >= 200_000) return true
+        }
+        for (const dir of dirs) {
+          if (yield* walk(dir)) return true
+        }
+        return false
+      })
+    const cut = yield* walk(root)
+    return [size, count, cut] as const
+  })
+
 const config_problem: Effect.Effect<string | null, never, FileSystem.FileSystem> = Effect.map(
   Effect.option(Effect.flip(session.read_settings)),
   (found) => Option.isSome(found) ? found.value.message : null
@@ -469,6 +526,10 @@ const config_problem: Effect.Effect<string | null, never, FileSystem.FileSystem>
 
 export interface WorkbenchHub {
   readonly cwd: string
+  readonly build: string
+  busy(): boolean
+  listed_sessions(): Effect.Effect<Array<Dict>, never, FileSystem.FileSystem>
+  row(s: Dict): Dict
   readonly controllers: ReadonlyMap<string, Controller>
   controller(sid: string): Effect.Effect<Controller, unknown, session.Services | AgentServices>
   projects(cwd: string | null, limit: number): Effect.Effect<Array<Dict>, never, session.Services>
@@ -476,8 +537,7 @@ export interface WorkbenchHub {
   list_project(raw: unknown, listed: boolean): Effect.Effect<string, unknown, session.Services>
 }
 
-const LATER_GET = new Set(["connections", "health", "trash", "workspaces", "usage", "tasks", "model-metadata",
-  "advanced", "skills", "terminals", "csv"])
+const LATER_GET = new Set(["terminals", "csv"])
 
 const UNLOCKED = new Set(["state", "endpoint-key", "advanced", "connection", "connection-models", "limits-install"])
 
@@ -488,6 +548,7 @@ const workdir_of = (c: Controller): Effect.Effect<string, never, FileSystem.File
 
 export class Workbench {
   readonly hub: WorkbenchHub
+  readonly started = Date.now() / 1000
   readonly lock = Semaphore.makeUnsafe(1)
   run: (cwd: string, args: ReadonlyArray<string>, timeout?: number) => Effect.Effect<string, WorkbenchError, Services> =
     run
@@ -543,11 +604,136 @@ export class Workbench {
   get(action: string, data: Dict) {
     return Effect.gen({ self: this }, function*() {
       if (action === "state") return yield* workbench_state.read
-      if (LATER_GET.has(action)) return unported(action === "terminals" || action === "csv" ? 28 : 27, action)
+      if (action === "connections") return yield* connections.overview
+      if (LATER_GET.has(action)) return unported(28, action)
+      const home = yield* auth.home
+      if (action === "health") {
+        const problem = yield* config_problem
+        return {
+          version: VERSION,
+          pid: process.pid,
+          started: this.started,
+          busy: this.hub.busy(),
+          build: this.hub.build,
+          home,
+          git: (yield* which("git")) !== null,
+          disk_free: disk_free(home),
+          ui_bytes: yield* workbench_state.size,
+          terminals: 0,
+          config_ok: problem === null,
+          config_error: problem
+        }
+      }
+      if (action === "trash") {
+        return {
+          items: (yield* all_records(true)).map((s) => ({
+            id: s.id,
+            title: field(s, "title"),
+            cwd: field(s, "cwd"),
+            updated: field(s, "updated")
+          }))
+        }
+      }
+      if (action === "workspaces") {
+        const records = [...yield* all_records(), ...yield* all_records(true)]
+        const resolved: Array<string> = []
+        for (const s of records) resolved.push(yield* session.resolve(py_str(py_or(field(s, "cwd"), "/"))))
+        const rows: Array<Dict> = []
+        const root = path_join(home, "workspaces")
+        const fs = yield* FileSystem.FileSystem
+        const names = (yield* fs.readDirectory(root).pipe(Effect.orElseSucceed(() => [] as Array<string>))).sort()
+        for (const name of names) {
+          const path = path_join(root, name)
+          if (!(yield* is_dir(path)) || (yield* is_link(path))) continue
+          const [size, count, cut] = yield* inventory(path)
+          const real = yield* session.resolve(path)
+          const owners = records.filter((_, i) => resolved[i] === real)
+            .map((s) => ({ id: s.id, title: field(s, "title"), trash: s.trash }))
+          rows.push({ id: name, path, bytes: size, files: count, partial: cut, owners })
+        }
+        return { items: rows, free: disk_free(home) }
+      }
+      if (action === "usage" || action === "tasks") {
+        const rows: Array<Dict> = []
+        let seen: unknown
+        try {
+          seen = JSON.parse((yield* workbench_state.read)["freehand.seen"] ?? "{}")
+        } catch {
+          seen = {}
+        }
+        for (const s of yield* this.hub.listed_sessions()) {
+          const row = this.hub.row(s)
+          const dir = py_str(s.path)
+          const meta = isDict(s.meta) ? s.meta : {}
+          row.busy = truthy(row.busy) || (yield* locked(dir))
+          const ended = yield* read_json(path_join(path_join(dir, ".state"), "workbench.json"))
+          const outcome = field(ended, "outcome")
+          let state = py_or(outcome, field(meta, "status", ""))
+          if (!truthy(row.busy) && field(meta, "status") === "running") state = "interrupted"
+          const config = yield* read_json(path_join(dir, "config.json"))
+          const service = yield* ui.service_text(config, py_str(py_or(field(meta, "auth"), "")))
+          Object.assign(row, {
+            updated: s.updated,
+            cost: field(meta, "cost_usd", 0),
+            cost_known: field(meta, "cost_known", true),
+            model: field(config, "model", ""),
+            service,
+            plan: (ui.PLAN_SERVICES as ReadonlyArray<string>).includes(service),
+            input: field(meta, "input_tokens", 0),
+            output: field(meta, "output_tokens", 0),
+            status: state,
+            seen: isDict(seen) ? field(seen, py_str(s.id), 0) : 0,
+            summary: outcome === state ? py_str(py_or(field(ended, "summary"), "")) : ""
+          })
+          const c = this.hub.controllers.get(py_str(s.id))
+          if (truthy(row.busy)) {
+            const live = py_or(c ? c.agent.meta : null, meta) as Dict
+            Object.assign(row, {
+              since: py_or(c ? py_or(c.asked_at, c.elsewhere_since) : null, py_or(field(s, "asked"), s.updated)),
+              doing: c && c.busy ? c.doing : null,
+              steps: field(live, "model_calls", 0),
+              commands: field(live, "bash_calls", 0)
+            })
+          }
+          rows.push(row)
+        }
+        return { items: rows, note: "Local session estimates, not a provider bill or remaining subscription quota." }
+      }
       if (action === "limits") {
         const rows: Array<Dict> = []
         for (const cred of yield* this.hub.credentials()) {
-          if (cred.present) unported(27, "the limits of a service")
+          const found = truthy(cred.present) ? yield* limits.read(py_str(cred.id), field(data, "fresh") === "1") : null
+          if (found) rows.push({ id: cred.id, name: cred.name, ...found })
+        }
+        return { items: rows }
+      }
+      if (action === "model-metadata") {
+        const model = field(data, "model", "")
+        yield* require(typeof model === "string" && py_len(model) <= 500, "Invalid model ID.")
+        return { model, metadata: yield* session.model_metadata(model as string) }
+      }
+      if (action === "advanced") {
+        const settings = yield* session.read_settings.pipe(
+          Effect.catchTag("SettingsError", (error) => fail(error.message))
+        )
+        return {
+          values: Object.fromEntries(Object.entries(settings).filter(([k]) => ADVANCED.has(k))),
+          defaults: { models: session.DEFAULT_MODELS, reasoning_effort: DEFAULT_CONFIG.reasoning_effort },
+          providers: ["openai-responses", "openai-chat", "anthropic", "copilot"]
+        }
+      }
+      if (action === "skills") {
+        const root = path_join(home, "skills")
+        const fs = yield* FileSystem.FileSystem
+        const rows: Array<Dict> = []
+        const names = (yield* fs.readDirectory(root).pipe(Effect.orElseSucceed(() => [] as Array<string>))).sort()
+        for (const name of names) {
+          const folder = path_join(root, name)
+          const path = path_join(folder, "SKILL.md")
+          if (!(yield* is_file(path)) || (yield* is_link(path)) || (yield* is_link(folder))) continue
+          const info = yield* Effect.option(fs.stat(path))
+          if (Option.isNone(info) || Number(info.value.size) > 1_000_000) continue
+          rows.push({ name, text: utf8_decode(yield* fs.readFile(path).pipe(Effect.orDie)), path })
         }
         return { items: rows }
       }
@@ -633,8 +819,11 @@ export class Workbench {
 
   _post(action: string, data: Dict) {
     return Effect.gen({ self: this }, function*() {
-      if (action === "connection" || action === "connection-models" || action === "limits-install") {
-        return unported(27, action)
+      if (action === "connection-models") return yield* connections.models(data, this.hub.cwd)
+      if (action === "connection") return yield* connections.mutate(data)
+      if (action === "limits-install") {
+        yield* require(field(data, "confirm") === true, "Confirm the installation first.")
+        return yield* limits.install(py_str(py_or(field(data, "service"), "")))
       }
       if (action === "state") {
         return yield* workbench_state.patch(field(data, "changes"), field(data, "client", ""), field(data, "seq", 0))
@@ -677,7 +866,16 @@ export class Workbench {
         yield* fs.remove(path, { recursive: true }).pipe(Effect.orDie)
         return { ok: true }
       }
-      if (action === "endpoint-key") return unported(27, "saving an API key")
+      if (action === "endpoint-key") {
+        const name = field(data, "name")
+        const key = field(data, "key")
+        yield* require(typeof name === "string" && /^[A-Z_][A-Z0-9_]{0,100}$/.test(name),
+          "Use an uppercase environment-variable name, such as CUSTOM_API_KEY.")
+        yield* require(key === null || key === undefined ||
+          (typeof key === "string" && py_len(py_strip(key)) > 0 && py_len(py_strip(key)) <= 20000), "Invalid API key.")
+        yield* (yield* auth.Store.make()).set_api_key(name as string, truthy(key) ? py_strip(key as string) : null)
+        return { ok: true }
+      }
       if (action === "advanced") {
         const values = field(data, "values")
         yield* require(isDict(values) && Object.keys(values).every((k) => ADVANCED.has(k)),

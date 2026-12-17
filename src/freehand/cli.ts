@@ -1,23 +1,55 @@
 import * as Cause from "effect/Cause"
+import * as Clock from "effect/Clock"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientRequest from "effect/http/HttpClientRequest"
+import * as Option from "effect/Option"
 import * as ChildProcess from "effect/process/ChildProcess"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Queue from "effect/Queue"
 import type * as Scope from "effect/Scope"
 import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
+import * as connections from "./connections.ts"
+import * as export_ from "./export.ts"
 import * as google from "./google.ts"
 import * as agent from "./runtime/agent.ts"
 import * as auth from "./runtime/auth.ts"
 import * as calltrace from "./runtime/calltrace.ts"
 import * as providers from "./runtime/providers.ts"
-import { type Dict, dumps, exception_text, py_repr, py_strip, utf8_decode } from "./runtime/pycompat.ts"
+import {
+  type Dict,
+  dumps,
+  exception_str,
+  exception_text,
+  field,
+  format_fixed,
+  format_g,
+  getenv,
+  group_thousands,
+  isDict,
+  loads,
+  path_join,
+  py_eq,
+  py_float,
+  py_int,
+  py_or,
+  py_repr,
+  py_str,
+  py_strip,
+  rstrip,
+  truthy,
+  unported,
+  utf8_decode,
+  which
+} from "./runtime/pycompat.ts"
 import * as server from "./server.ts"
 import * as session from "./session.ts"
+import * as stats from "./stats.ts"
 import * as ui from "./ui.ts"
 import * as usercommands from "./usercommands.ts"
 
@@ -107,21 +139,21 @@ export const VALUE_OPTIONS = new Set([
 ])
 export const EFFORT_CHOICES = ["none", "low", "medium", "high", "xhigh", "max"]
 export const COMMANDS: Record<string, number | null> = {
-  login: 27,
-  logout: 27,
-  status: 27,
-  models: 27,
-  sessions: 27,
-  trace: 27,
+  login: null,
+  logout: null,
+  status: null,
+  models: null,
+  sessions: null,
+  trace: null,
   skills: null,
   mcp: 29,
   acp: 30,
   web: null,
-  stats: 27,
-  doctor: 27,
-  gc: 27,
-  update: 27,
-  check: 27
+  stats: null,
+  doctor: null,
+  gc: null,
+  update: null,
+  check: null
 }
 const USAGE = HELP_LINES.slice(0, 6).join("\n") + "\n"
 const HELP = HELP_LINES.join("\n") + "\n"
@@ -523,6 +555,1500 @@ export const cmd_skills = (output: Output): Effect.Effect<number, never, session
     return 0
   })
 
+const SUB_HELP: Record<string, ReadonlyArray<string>> = {
+  login: [
+    "usage: freehand login [-h] [--key-env NAME] [--default] [--region REGION]",
+    "                      [--resource RESOURCE] [--deployment DEPLOYMENT]",
+    "                      [--project PROJECT] [--new-account] [--port PORT]",
+    "                      [--no-browser] [--allow-plaintext]",
+    "                      [{chatgpt,copilot,openai,anthropic,openrouter,gemini,deepseek,kimi,k" +
+      "imi-cn,qwen,qwen-cn,zai,zhipu,minimax,minimax-cn,xai,groq,mistral,bedrock,bedrock-openai,a" +
+      "zure,azure-claude,vertex,vertex-claude}]",
+    "",
+    "positional arguments:",
+    "  {chatgpt,copilot,openai,anthropic,openrouter,gemini,deepseek,kimi,kimi-cn,qwen,qwen-cn,z" +
+      "ai,zhipu,minimax,minimax-cn,xai,groq,mistral,bedrock,bedrock-openai,azure,azure-claude,ver" +
+      "tex,vertex-claude}",
+    "                        chatgpt (the default) signs in through the browser;",
+    "                        openai and anthropic ask for an API key; vertex and",
+    "                        vertex-claude use the Google Cloud sign-in",
+    "",
+    "options:",
+    "  -h, --help            show this help message and exit",
+    "  --key-env NAME        save a key under this variable's name instead, for a",
+    "                        gateway or another service that config.json names with",
+    "                        \"api_key_env\"",
+    "  --default             make this the provider of new sessions",
+    "  --region REGION       the region of a regional service (bedrock: default",
+    "                        AWS_REGION or us-east-1)",
+    "  --resource RESOURCE   the resource name in an Azure service's address",
+    "                        (azure, azure-claude)",
+    "  --deployment DEPLOYMENT",
+    "                        the deployment name an Azure service calls the model",
+    "                        by",
+    "  --project PROJECT     the Google Cloud project of a Vertex AI service",
+    "                        (default GOOGLE_CLOUD_PROJECT)",
+    "  --new-account         register another ChatGPT account",
+    "  --port PORT           local callback port (default 1455)",
+    "  --no-browser          print the sign-in link instead of opening a browser",
+    "  --allow-plaintext     copilot: agree, without being asked, that the GitHub",
+    "                        sign-in is kept in a file under Freehand's home",
+    "                        instead of the system keychain"
+  ],
+  logout: [
+    "usage: freehand logout [-h] [--key-env NAME]",
+    "                       [{chatgpt,copilot,openai,anthropic,openrouter,gemini,deepseek,kimi," +
+      "kimi-cn,qwen,qwen-cn,zai,zhipu,minimax,minimax-cn,xai,groq,mistral,bedrock,bedrock-openai," +
+      "azure,azure-claude}]",
+    "",
+    "positional arguments:",
+    "  {chatgpt,copilot,openai,anthropic,openrouter,gemini,deepseek,kimi,kimi-cn,qwen,qwen-cn,z" +
+      "ai,zhipu,minimax,minimax-cn,xai,groq,mistral,bedrock,bedrock-openai,azure,azure-claude}",
+    "",
+    "options:",
+    "  -h, --help            show this help message and exit",
+    "  --key-env NAME        remove the key saved under this variable's name"
+  ],
+  status: [
+    "usage: freehand status [-h]",
+    "",
+    "options:",
+    "  -h, --help  show this help message and exit"
+  ],
+  models: [
+    "usage: freehand models [-h]",
+    "                       [--provider {openai-responses,openai-chat,anthropic,copilot}]",
+    "                       [--sync] [--catalog-url CATALOG_URL]",
+    "",
+    "options:",
+    "  -h, --help            show this help message and exit",
+    "  --provider {openai-responses,openai-chat,anthropic,copilot}",
+    "                        default: the provider of new sessions",
+    "  --sync                refresh models.json context windows and pricing from",
+    "                        the model catalog (models.dev)",
+    "  --catalog-url CATALOG_URL",
+    "                        override the catalog JSON URL for --sync"
+  ],
+  sessions: [
+    "usage: freehand sessions [-h] [--all] [--limit LIMIT] [-o OUTPUT] [--html]",
+    "                         [-y]",
+    "                         [{list,export,rm}] [id]",
+    "",
+    "positional arguments:",
+    "  {list,export,rm}",
+    "  id                   session ID (a unique prefix is enough)",
+    "",
+    "options:",
+    "  -h, --help           show this help message and exit",
+    "  --all                list sessions from every directory",
+    "  --limit LIMIT",
+    "  -o, --output OUTPUT  export: write to this file instead of stdout (.html for",
+    "                       a web page)",
+    "  --html               export: a self-contained web page instead of Markdown",
+    "  -y, --yes            rm: do not ask"
+  ],
+  trace: [
+    "usage: freehand trace [-h] [--request REQUEST] [--verify] [-o OUTPUT] [id]",
+    "",
+    "positional arguments:",
+    "  id                   session ID (a unique prefix; default: the latest",
+    "                       session here)",
+    "",
+    "options:",
+    "  -h, --help           show this help message and exit",
+    "  --request REQUEST    print request N exactly as it was sent (JSON)",
+    "  --verify             rebuild every request and check it against its hash",
+    "  -o, --output OUTPUT  --request: write to this file instead of stdout"
+  ],
+  skills: [
+    "usage: freehand skills [-h]",
+    "",
+    "options:",
+    "  -h, --help  show this help message and exit"
+  ],
+  web: [
+    "usage: freehand web [-h] [--port PORT] [--no-open] [--background] [--json]",
+    "",
+    "options:",
+    "  -h, --help    show this help message and exit",
+    "  --port PORT   port on 127.0.0.1 (default: any free one)",
+    "  --no-open     print the address instead of opening a browser",
+    "  --background  for the desktop app: use the server running in the background,",
+    "                or start one that outlives the app, and print its address as",
+    "                one JSON line",
+    "  --json        print the address as one JSON line and open nothing (what the",
+    "                desktop app uses)"
+  ],
+  stats: [
+    "usage: freehand stats [-h] [--days DAYS] [--by-model]",
+    "",
+    "options:",
+    "  -h, --help   show this help message and exit",
+    "  --days DAYS  period in days (default 7)",
+    "  --by-model   one row per tool and model"
+  ],
+  doctor: [
+    "usage: freehand doctor [-h]",
+    "",
+    "options:",
+    "  -h, --help  show this help message and exit"
+  ],
+  gc: [
+    "usage: freehand gc [-h] [--days DAYS] [--dry-run]",
+    "",
+    "options:",
+    "  -h, --help   show this help message and exit",
+    "  --days DAYS  clean trash and outputs older than this many days (default 30)",
+    "  --dry-run    show what would be removed without deleting anything"
+  ],
+  update: [
+    "usage: freehand update [-h]",
+    "",
+    "options:",
+    "  -h, --help  show this help message and exit"
+  ],
+  check: [
+    "usage: freehand check [-h]",
+    "                      [--provider {openai-responses,openai-chat,anthropic,copilot}]",
+    "                      [--api-base API_BASE] [--api-key-env API_KEY_ENV]",
+    "                      [--model MODEL] [--effort {low,medium,high}]",
+    "                      [{openai,anthropic,openrouter,gemini,deepseek,kimi,kimi-cn,qwen,qwen" +
+      "-cn,zai,zhipu,minimax,minimax-cn,xai,groq,mistral,bedrock,bedrock-openai,azure,azure-claud" +
+      "e}]",
+    "",
+    "positional arguments:",
+    "  {openai,anthropic,openrouter,gemini,deepseek,kimi,kimi-cn,qwen,qwen-cn,zai,zhipu,minimax" +
+      ",minimax-cn,xai,groq,mistral,bedrock,bedrock-openai,azure,azure-claude}",
+    "                        service preset (e.g. gemini, deepseek)",
+    "",
+    "options:",
+    "  -h, --help            show this help message and exit",
+    "  --provider {openai-responses,openai-chat,anthropic,copilot}",
+    "  --api-base API_BASE   API base URL",
+    "  --api-key-env API_KEY_ENV",
+    "                        environment variable holding the API key",
+    "  --model MODEL         model slug (default: preset model, or gpt-6.1-sol on",
+    "                        ChatGPT)",
+    "  --effort {low,medium,high}",
+    "                        reasoning effort (default low)"
+  ]
+}
+
+export const DIST = "freehand-ai"
+export const SOURCE = "git+https://github.com/microsoft/FreeHand"
+export const CHECK_MODEL = "gpt-6.1-sol"
+export const KEY_SERVICES: Record<string, readonly [string, string, string]> = {
+  openai: ["OpenAI", providers.RESPONSES, "OPENAI_API_KEY"],
+  anthropic: ["Anthropic", providers.ANTHROPIC, "ANTHROPIC_API_KEY"],
+  openrouter: ["OpenRouter", providers.CHAT, "OPENROUTER_API_KEY"],
+  gemini: ["Google Gemini", providers.CHAT, "GEMINI_API_KEY"],
+  deepseek: ["DeepSeek", providers.CHAT, "DEEPSEEK_API_KEY"],
+  kimi: ["Moonshot Kimi", providers.CHAT, "MOONSHOT_API_KEY"],
+  "kimi-cn": ["Moonshot Kimi (CN)", providers.CHAT, "MOONSHOT_API_KEY"],
+  qwen: ["Alibaba Qwen", providers.CHAT, "DASHSCOPE_API_KEY"],
+  "qwen-cn": ["Alibaba Qwen (CN)", providers.CHAT, "DASHSCOPE_API_KEY"],
+  zai: ["Z.ai GLM", providers.CHAT, "ZAI_API_KEY"],
+  zhipu: ["Zhipu GLM (CN)", providers.CHAT, "ZHIPU_API_KEY"],
+  minimax: ["MiniMax", providers.CHAT, "MINIMAX_API_KEY"],
+  "minimax-cn": ["MiniMax (CN)", providers.CHAT, "MINIMAX_API_KEY"],
+  xai: ["xAI", providers.CHAT, "XAI_API_KEY"],
+  groq: ["Groq", providers.CHAT, "GROQ_API_KEY"],
+  mistral: ["Mistral", providers.CHAT, "MISTRAL_API_KEY"],
+  bedrock: ["Amazon Bedrock", providers.ANTHROPIC, "AWS_BEARER_TOKEN_BEDROCK"],
+  "bedrock-openai": ["Bedrock (OpenAI API)", providers.CHAT, "AWS_BEARER_TOKEN_BEDROCK"],
+  azure: ["Azure OpenAI", providers.RESPONSES, "AZURE_OPENAI_API_KEY"],
+  "azure-claude": ["Azure Foundry Claude", providers.ANTHROPIC, "ANTHROPIC_FOUNDRY_API_KEY"]
+}
+export const GOOGLE_SERVICES: Record<string, readonly [string, string]> = {
+  vertex: ["Google Vertex AI", providers.CHAT],
+  "vertex-claude": ["Vertex AI Claude", providers.ANTHROPIC]
+}
+export const CHECK_TASK = "This is a connectivity check of the Freehand harness. Call the bash tool with command " +
+  "'echo freehand-check && cat check_token.txt' right now, then reply with its output."
+
+interface OptSpec {
+  readonly flags: ReadonlyArray<string>
+  readonly dest: string
+  readonly value?: "str" | "int" | "float"
+  readonly choices?: ReadonlyArray<string>
+  readonly default?: unknown
+  readonly suppress?: boolean
+}
+
+interface PosSpec {
+  readonly dest: string
+  readonly choices?: ReadonlyArray<string>
+  readonly default: unknown
+}
+
+interface SubSpec {
+  readonly options: ReadonlyArray<OptSpec>
+  readonly positionals: ReadonlyArray<PosSpec>
+}
+
+const PROVIDER_NAMES = Object.keys(providers.PROVIDERS)
+
+const SUBCOMMANDS: Record<string, SubSpec> = {
+  login: {
+    options: [
+      { flags: ["--key-env"], dest: "key_env", value: "str" },
+      { flags: ["--default"], dest: "default" },
+      { flags: ["--region"], dest: "region", value: "str" },
+      { flags: ["--resource"], dest: "resource", value: "str" },
+      { flags: ["--deployment"], dest: "deployment", value: "str" },
+      { flags: ["--project"], dest: "project", value: "str" },
+      { flags: ["--new-account"], dest: "new_account" },
+      { flags: ["--port"], dest: "port", value: "int", default: auth.DEFAULT_PORT },
+      { flags: ["--no-browser"], dest: "no_browser" },
+      { flags: ["--allow-plaintext"], dest: "allow_plaintext" }
+    ],
+    positionals: [{
+      dest: "service",
+      default: "chatgpt",
+      choices: ["chatgpt", "copilot", ...Object.keys(KEY_SERVICES), ...Object.keys(GOOGLE_SERVICES)]
+    }]
+  },
+  logout: {
+    options: [{ flags: ["--key-env"], dest: "key_env", value: "str" }],
+    positionals: [{
+      dest: "service",
+      default: "chatgpt",
+      choices: ["chatgpt", "copilot", ...Object.keys(KEY_SERVICES)]
+    }]
+  },
+  status: { options: [], positionals: [] },
+  models: {
+    options: [
+      { flags: ["--provider"], dest: "provider", value: "str", choices: PROVIDER_NAMES },
+      { flags: ["--sync"], dest: "sync" },
+      { flags: ["--catalog-url"], dest: "catalog_url", value: "str" }
+    ],
+    positionals: []
+  },
+  sessions: {
+    options: [
+      { flags: ["--all"], dest: "all" },
+      { flags: ["--limit"], dest: "limit", value: "int", default: 30 },
+      { flags: ["-o", "--output"], dest: "output", value: "str" },
+      { flags: ["--html"], dest: "html" },
+      { flags: ["-y", "--yes"], dest: "yes" }
+    ],
+    positionals: [{ dest: "action", default: "list", choices: ["list", "export", "rm"] }, { dest: "id", default: null }]
+  },
+  trace: {
+    options: [
+      { flags: ["--request"], dest: "request", value: "int" },
+      { flags: ["--verify"], dest: "verify" },
+      { flags: ["-o", "--output"], dest: "output", value: "str" }
+    ],
+    positionals: [{ dest: "id", default: null }]
+  },
+  stats: {
+    options: [
+      { flags: ["--days"], dest: "days", value: "float", default: 7 },
+      { flags: ["--by-model"], dest: "by_model" }
+    ],
+    positionals: []
+  },
+  doctor: { options: [], positionals: [] },
+  gc: {
+    options: [
+      { flags: ["--days"], dest: "days", value: "float", default: 30 },
+      { flags: ["--dry-run"], dest: "dry_run" }
+    ],
+    positionals: []
+  },
+  update: { options: [], positionals: [] },
+  check: {
+    options: [
+      { flags: ["--provider"], dest: "provider", value: "str", choices: PROVIDER_NAMES, suppress: true },
+      { flags: ["--api-base"], dest: "api_base", value: "str", suppress: true },
+      { flags: ["--api-key-env"], dest: "api_key_env", value: "str", suppress: true },
+      { flags: ["--model"], dest: "model", value: "str" },
+      { flags: ["--effort"], dest: "effort", value: "str", default: "low", choices: ["low", "medium", "high"] }
+    ],
+    positionals: [{ dest: "service", default: null, choices: Object.keys(KEY_SERVICES) }]
+  }
+}
+
+class SubError {
+  readonly command: string
+  readonly message: string
+  constructor(command: string, message: string) {
+    this.command = command
+    this.message = message
+  }
+}
+
+type Namespace = Record<string, unknown>
+
+const NUMBER_LIKE = /^-\d+$|^-\d*\.\d+$/
+
+const parse_sub = (command: string, argv: ReadonlyArray<string>, top: Args): Namespace | "help" => {
+  const spec = SUBCOMMANDS[command]!
+  const ns: Namespace = {
+    task: top.task,
+    json: top.json,
+    cont: top.cont,
+    resume: top.resume,
+    fork: top.fork,
+    session_model: top.session_model,
+    session_effort: top.session_effort,
+    provider: top.provider,
+    api_base: top.api_base,
+    api_key_env: top.api_key_env,
+    command
+  }
+  for (const opt of spec.options) if (!opt.suppress) ns[opt.dest] = opt.value ? opt.default ?? null : false
+  for (const pos of spec.positionals) ns[pos.dest] = pos.default
+  const longs = new Map<string, OptSpec | "help">([["--help", "help"]])
+  const shorts = new Map<string, OptSpec | "help">([["-h", "help"]])
+  for (const opt of spec.options) {
+    for (const flag of opt.flags) (flag.startsWith("--") ? longs : shorts).set(flag, opt)
+  }
+  const label = (opt: OptSpec) => opt.flags.join("/")
+  const convert = (opt: OptSpec, text: string): unknown => {
+    let value: unknown = text
+    if (opt.value === "int" || opt.value === "float") {
+      try {
+        value = opt.value === "int" ? py_int(text) : py_float(text)
+      } catch {
+        throw new SubError(command, `argument ${label(opt)}: invalid ${opt.value} value: ${py_repr(text)}`)
+      }
+    }
+    if (opt.choices && !opt.choices.includes(value as string)) {
+      throw new SubError(command,
+        `argument ${label(opt)}: invalid choice: ${py_repr(value)} (choose from ${choose(opt.choices)})`)
+    }
+    return value
+  }
+  const is_arg = (text: string | undefined): boolean =>
+    text !== undefined && (!text.startsWith("-") || text === "-" || NUMBER_LIKE.test(text))
+  const positional: Array<string> = []
+  const extras: Array<string> = []
+  let i = 0
+  while (i < argv.length) {
+    const arg = argv[i]!
+    if (arg === "--") {
+      positional.push(...argv.slice(i + 1))
+      break
+    }
+    if (is_arg(arg)) {
+      positional.push(arg)
+      i += 1
+      continue
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=")
+      const name = eq < 0 ? arg : arg.slice(0, eq)
+      const explicit = eq < 0 ? null : arg.slice(eq + 1)
+      let opt = longs.get(name)
+      if (opt === undefined) {
+        const matches = [...longs.keys()].filter((key) => key.startsWith(name))
+        if (matches.length > 1) {
+          throw new SubError(command, `ambiguous option: ${name} could match ${matches.join(", ")}`)
+        }
+        opt = matches.length ? longs.get(matches[0]!) : undefined
+      }
+      if (opt === undefined) {
+        extras.push(arg)
+        i += 1
+        continue
+      }
+      if (opt === "help") return "help"
+      if (!opt.value) {
+        if (explicit !== null) {
+          throw new SubError(command, `argument ${label(opt)}: ignored explicit argument ${py_repr(explicit)}`)
+        }
+        ns[opt.dest] = true
+        i += 1
+      } else if (explicit !== null) {
+        ns[opt.dest] = convert(opt, explicit)
+        i += 1
+      } else if (is_arg(argv[i + 1])) {
+        ns[opt.dest] = convert(opt, argv[i + 1]!)
+        i += 2
+      } else {
+        throw new SubError(command, `argument ${label(opt)}: expected one argument`)
+      }
+      continue
+    }
+    let cluster = arg
+    let consumed = 1
+    while (cluster.length > 1) {
+      const opt = shorts.get(cluster.slice(0, 2))
+      if (opt === undefined) {
+        extras.push(cluster === arg ? arg : cluster)
+        break
+      }
+      if (opt === "help") return "help"
+      if (!opt.value) {
+        ns[opt.dest] = true
+        cluster = cluster.length > 2 ? "-" + cluster.slice(2) : ""
+        continue
+      }
+      const attached = cluster.slice(2)
+      if (attached) ns[opt.dest] = convert(opt, attached)
+      else if (is_arg(argv[i + 1])) {
+        ns[opt.dest] = convert(opt, argv[i + 1]!)
+        consumed = 2
+      } else throw new SubError(command, `argument ${label(opt)}: expected one argument`)
+      break
+    }
+    i += consumed
+  }
+  for (const [n, value] of positional.entries()) {
+    const pos = spec.positionals[n]
+    if (pos === undefined) {
+      extras.push(value)
+      continue
+    }
+    if (pos.choices && !pos.choices.includes(value)) {
+      throw new SubError(command,
+        `argument ${pos.dest}: invalid choice: ${py_repr(value)} (choose from ${choose(pos.choices)})`)
+    }
+    ns[pos.dest] = value
+  }
+  if (extras.length) throw new ArgumentError(`unrecognized arguments: ${extras.join(" ")}`)
+  return ns
+}
+
+const sub_usage = (command: string): string => {
+  const lines = SUB_HELP[command]!
+  const blank = lines.indexOf("")
+  return (blank < 0 ? lines : lines.slice(0, blank)).join("\n") + "\n"
+}
+
+interface StdinState {
+  buffer: string
+  readonly chunks: Queue.Queue<Uint8Array, Cause.Done>
+  readonly decoder: TextDecoder
+}
+
+const readers = new WeakMap<object, StdinState>()
+
+const stdin_state: Effect.Effect<StdinState, never, Stdio.Stdio> = Effect.gen(function*() {
+  const stdio = yield* Stdio.Stdio
+  const known = readers.get(stdio)
+  if (known) return known
+  const chunks = yield* Queue.unbounded<Uint8Array, Cause.Done>()
+  const state: StdinState = { buffer: "", chunks, decoder: new TextDecoder() }
+  readers.set(stdio, state)
+  yield* Effect.forkDetach(Stream.runForEach(stdio.stdin, (chunk) => Queue.offer(chunks, chunk)).pipe(
+    Effect.ignore,
+    Effect.ensuring(Queue.end(chunks))
+  ))
+  return state
+})
+
+const next_text = (state: StdinState): Effect.Effect<string | null> =>
+  Effect.gen(function*() {
+    if (state.buffer) {
+      const text = state.buffer
+      state.buffer = ""
+      return text
+    }
+    const chunk = yield* Queue.take(state.chunks).pipe(Effect.option)
+    return chunk._tag === "None" ? null : state.decoder.decode(chunk.value, { stream: true })
+  })
+
+const stdin_line: Effect.Effect<string | null, never, Stdio.Stdio> = Effect.gen(function*() {
+  const state = yield* stdin_state
+  let line = ""
+  for (;;) {
+    const text = yield* next_text(state)
+    if (text === null) return line || null
+    const at = text.indexOf("\n")
+    if (at >= 0) {
+      state.buffer = text.slice(at + 1)
+      return line + text.slice(0, at + 1)
+    }
+    line += text
+  }
+})
+
+const interrupted = <A>(
+  effect: Effect.Effect<A, never, Stdio.Stdio>
+): Effect.Effect<A | "interrupt", never, Stdio.Stdio> =>
+  Effect.gen(function*() {
+    const sigint = yield* ui.Sigint
+    return yield* Effect.raceFirst(effect, Effect.as(sigint, "interrupt" as const))
+  })
+
+const read_secret = (output: Output, prompt: string): Effect.Effect<string | "eof" | "interrupt", never, Stdio.Stdio> =>
+  Effect.gen(function*() {
+    const stdio = yield* Stdio.Stdio
+    if (!(yield* stdio.stdinIsTerminal)) {
+      const line = yield* stdin_line
+      return line === null ? "" : py_strip(line)
+    }
+    output.err(prompt)
+    const state = yield* stdin_state
+    const tty = process.stdin as { setRawMode?: (on: boolean) => void }
+    tty.setRawMode?.(true)
+    let typed = ""
+    const result = yield* Effect.gen(function*() {
+      for (;;) {
+        const text = yield* next_text(state)
+        if (text === null) return "eof" as const
+        for (const [i, ch] of [...text].entries()) {
+          if (ch === "\r" || ch === "\n") {
+            state.buffer = [...text].slice(i + 1).join("")
+            return py_strip(typed)
+          }
+          if (ch === "\u0003") return "interrupt" as const
+          if (ch === "\u0004") return typed ? py_strip(typed) : "eof" as const
+          if (ch === "\u007f" || ch === "\b") typed = typed.slice(0, -1)
+          else typed += ch
+        }
+      }
+    }).pipe(Effect.ensuring(Effect.sync(() => tty.setRawMode?.(false))))
+    output.err("\n")
+    return result
+  })
+
+const read_line = (
+  output: Output,
+  prompt: string,
+  offered = ""
+): Effect.Effect<string | "interrupt", never, Stdio.Stdio> =>
+  Effect.gen(function*() {
+    const stdio = yield* Stdio.Stdio
+    if (!(yield* stdio.stdinIsTerminal)) return offered
+    output.out(offered ? `${prompt} [${offered}]: ` : `${prompt}: `)
+    const line = yield* interrupted(stdin_line)
+    if (line === "interrupt") return line
+    return py_strip(line ?? "") || offered
+  })
+
+export const plan_line = (): string => `Using ChatGPT plan · Manage usage: ${auth.USAGE_URL}`
+
+type Cmd = Effect.Effect<number, never, Services>
+
+const key_target = (args: Namespace): readonly [string, string | null, string] | null => {
+  if (truthy(args.key_env)) return [py_str(args.key_env), null, py_str(args.key_env)]
+  const service = py_str(args.service)
+  return Object.hasOwn(KEY_SERVICES, service) ? KEY_SERVICES[service]! : null
+}
+
+const orDieAll = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, never, R> => Effect.orDie(effect)
+
+export const save_key = (
+  label: string,
+  provider: string | null,
+  name: string,
+  key: string,
+  options: {
+    readonly default?: boolean
+    readonly service?: string | null
+    readonly places?: Record<string, string> | null
+    readonly model?: string | null
+  } = {}
+): Effect.Effect<readonly [Array<string>, boolean], never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const store = yield* auth.Store.make()
+    let others = (yield* orDieAll(store.has_login())) || (yield* connections.copilot_ready)
+    if (!others) {
+      for (const [, , env] of Object.values(KEY_SERVICES)) {
+        if (yield* providers.api_key(env)) {
+          others = true
+          break
+        }
+      }
+    }
+    yield* orDieAll(store.set_api_key(name, key))
+    const said = [`Saved in ${store.path} (only your account can read it). It is used when ` +
+      `${name} is not set in the environment.`]
+    if (provider === null) return [[...said, `Name it in the settings that use it: "api_key_env": "${name}".`], false]
+    const extra = yield* orDieAll(session.service_settings(options.service ?? "", options.places ?? null,
+      options.model ?? null))
+    const settings = yield* session.load_settings
+    const current = py_or(field(settings, "provider"), providers.RESPONSES)
+    const same_service = current === provider &&
+      Object.entries(extra).every(([k, v]) => k === "model" || py_eq(field(settings, k), v))
+    if (options.default || (!same_service && !others)) {
+      const dropped = yield* orDieAll(session.set_default_provider(provider, extra))
+      said.push(`New sessions use ${label}` + (dropped.length
+        ? ` (removed the previous provider's ${dropped.join(", ")} from ${yield* session.settings_path}).`
+        : "."))
+      return [said, false]
+    }
+    return [said, !same_service]
+  })
+
+const ask_places = (
+  output: Output,
+  args: Namespace,
+  label: string
+): Effect.Effect<Record<string, string> | null | "interrupt", never, Stdio.Stdio> =>
+  Effect.gen(function*() {
+    const places: Record<string, string> = {}
+    const wanted = truthy(args.key_env) ? {} : yield* session.service_places(py_str(args.service))
+    for (const [place, offered] of Object.entries(wanted)) {
+      const given = args[place]
+      const typed = truthy(given) ? py_str(given) : yield* read_line(output, `${label} ${place}`, offered)
+      if (typed === "interrupt") return typed
+      places[place] = py_strip(typed)
+      const problem = session.place_problem(place, places[place]!)
+      if (problem) {
+        output.err(problem + (!places[place] ? ` Pass --${place}.` : "") + "\n")
+        return null
+      }
+    }
+    return places
+  })
+
+const login_google = (output: Output, args: Namespace): Cmd =>
+  Effect.gen(function*() {
+    const [label, provider] = GOOGLE_SERVICES[py_str(args.service)]!
+    const problem = yield* auth.google_problem
+    if (problem === auth.GOOGLE_INSTALL) {
+      output.err(problem + "\n")
+      return 1
+    }
+    const places = yield* ask_places(output, args, label)
+    if (places === "interrupt") {
+      output.out("\n")
+      return 1
+    }
+    if (places === null) return 1
+    const extra = yield* orDieAll(session.service_settings(py_str(args.service), places))
+    const dropped = yield* orDieAll(session.set_default_provider(provider, extra))
+    output.out(`New sessions use ${label} in the project ${places.project}` + (dropped.length
+      ? ` (removed the previous provider's ${dropped.join(", ")} from ${yield* session.settings_path}).`
+      : ".") + "\n")
+    if (problem) output.err(problem + "\n")
+    return 0
+  })
+
+const login_key = (output: Output, args: Namespace, label: string, provider: string | null, name: string): Cmd =>
+  Effect.gen(function*() {
+    const service = py_str(args.service)
+    const preset = truthy(args.key_env) ? {} : (Object.hasOwn(session.SERVICES, service)
+      ? session.SERVICES[service]!
+      : {})
+    let model: string | null = null
+    const places = yield* ask_places(output, args, label)
+    if (places === "interrupt") {
+      output.out("\n")
+      return 1
+    }
+    if (places === null) return 1
+    if (truthy(field(preset, "deployment"))) {
+      const typed = truthy(args.deployment)
+        ? py_str(args.deployment)
+        : yield* read_line(output, `${label} deployment name`, py_str(py_or(field(preset, "model"), "")))
+      if (typed === "interrupt") {
+        output.out("\n")
+        return 1
+      }
+      model = py_strip(typed)
+    }
+    const key = yield* read_secret(output, `${label} API key (not shown): `)
+    if (key === "eof" || key === "interrupt") {
+      output.out("\n")
+      return 1
+    }
+    if (!key) {
+      output.err("No key given; nothing was saved.\n")
+      return 1
+    }
+    const [said, other_default] = yield* save_key(label, provider, name, key, {
+      default: truthy(args.default),
+      service: truthy(args.service) ? service : null,
+      places,
+      model
+    })
+    output.out(said.join("\n") + "\n")
+    if (other_default) {
+      const extra = yield* orDieAll(session.service_settings(service, places, model))
+      const flags = `--provider ${provider}` +
+        (truthy(extra.api_base) ? ` --api-base ${py_str(extra.api_base)} --api-key-env ${name}` : "") +
+        (truthy(field(preset, "deployment")) ? ` --model ${py_str(extra.model)}` : "")
+      output.out(`Use it with \`freehand ${flags}\`, or make it the default: ` +
+        `\`freehand login ${service} --default\`.\n`)
+    }
+    return 0
+  })
+
+export const remote_sign_in = (
+  port: number = auth.DEFAULT_PORT
+): Effect.Effect<string | null, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    if ((yield* getenv("SSH_CONNECTION")) || (yield* getenv("SSH_TTY"))) {
+      return `This is a remote machine: the sign-in ends at 127.0.0.1:${port} here. Forward that port from ` +
+        `your own computer first (ssh -L ${port}:127.0.0.1:${port} <this host>), then open the link there.`
+    }
+    const fs = yield* FileSystem.FileSystem
+    const there = (path: string) => fs.exists(path).pipe(Effect.orElseSucceed(() => false))
+    if ((yield* there("/.dockerenv")) || (yield* there("/run/.containerenv"))) {
+      return `This is a container: the sign-in ends at 127.0.0.1:${port} inside it, which your browser cannot ` +
+        "reach. Sign in on your own machine instead (see docs/container.md), or publish the port."
+    }
+    return null
+  })
+
+const cmd_login = (output: Output, args: Namespace): Cmd =>
+  Effect.gen(function*() {
+    const service = py_str(args.service)
+    if (service === "copilot" && !truthy(args.key_env)) return unported(31, "the Copilot sign-in")
+    if (Object.hasOwn(GOOGLE_SERVICES, service) && !truthy(args.key_env)) return yield* login_google(output, args)
+    const target = key_target(args)
+    if (target) return yield* login_key(output, args, ...target)
+    const store = yield* auth.Store.make()
+    const port = args.port as number
+    const hint = yield* remote_sign_in(port)
+    if (hint) output.err(hint + "\n")
+    const quiet = truthy(args.no_browser) || hint !== null
+    const context = yield* Effect.context<session.Services>()
+    const signed = yield* Effect.result(auth.login(store, {
+      new_account: truthy(args.new_account),
+      port,
+      open_browser: (url) => quiet ? Effect.void : Effect.provide(open_browser(url), context),
+      notify: (text) => output.out(text + "\n")
+    }))
+    if (signed._tag === "Failure") {
+      output.err(`Sign-in failed: ${signed.failure.message}\n`)
+      return 1
+    }
+    const [acct, first] = signed.success
+    output.out(`Signed in with ChatGPT as ${py_str(py_or(field(acct, "email"), acct.subject))}.\n`)
+    if (!truthy(field(acct, "plan_usage"))) {
+      output.out("Plan usage was not granted, so Freehand cannot use your ChatGPT plan with this sign-in. Run " +
+        "`freehand login` again and allow it, or use your own API key (`freehand login openai`).\n")
+      return 1
+    }
+    if (first) {
+      output.out("\nYou're using your ChatGPT plan\n" +
+        "Freehand's requests count toward your ChatGPT plan usage. You can cap Freehand's weekly share or check " +
+        `your usage at ${auth.USAGE_URL}\n\n`)
+    }
+    output.out(plan_line() + "\n")
+    if (truthy(args.default)) yield* orDieAll(session.set_default_provider(providers.RESPONSES))
+    return 0
+  })
+
+const cmd_logout = (output: Output, args: Namespace): Cmd =>
+  Effect.gen(function*() {
+    if (py_str(args.service) === "copilot" && !truthy(args.key_env)) return unported(31, "the Copilot sign-out")
+    const store = yield* auth.Store.make()
+    const target = key_target(args)
+    if (target) {
+      output.out(((yield* orDieAll(store.set_api_key(target[2], null)))
+        ? `Removed the saved ${target[0]} API key.`
+        : `No ${target[0]} API key is saved.`) + "\n")
+      return 0
+    }
+    const active = yield* orDieAll(store.active())
+    if (!active || !truthy(field(active, "refresh_token"))) {
+      output.out("Not signed in.\n")
+      return 0
+    }
+    if (yield* auth.logout(store)) output.out("Signed out; the refresh token was revoked.\n")
+    else {
+      output.out("Signed out locally, but revocation could not be confirmed. To be sure, disconnect Freehand in " +
+        "ChatGPT Settings > Security and login > Sign in with ChatGPT.\n")
+    }
+    return 0
+  })
+
+const cmd_status = (output: Output): Cmd =>
+  Effect.gen(function*() {
+    const store = yield* auth.Store.make()
+    const acct = yield* orDieAll(store.active())
+    const signed_in = Boolean(acct && truthy(field(acct, "refresh_token")))
+    if (signed_in && acct) {
+      output.out(`Signed in with ChatGPT as ${py_str(py_or(field(acct, "email"), acct.subject))}\n`)
+      if (truthy(field(acct, "plan_usage"))) output.out(plan_line() + "\n")
+      else output.out("Plan usage is not enabled for this sign-in; run `freehand login` again and allow it.\n")
+      const left = py_float(py_or(field(acct, "expires_at"), 0)) - (yield* Clock.currentTimeMillis) / 1000
+      output.out(`Access token: ${left > 0 ? `valid for ${Math.floor(left / 60)} min` : "expired"} ` +
+        "(refreshed automatically)\n")
+    } else output.out("Not signed in with ChatGPT (`freehand login`).\n")
+    const saved = yield* store.api_keys()
+    const names = [...new Set([...Object.values(KEY_SERVICES).map((v) => v[2]), ...Object.keys(saved)])].sort()
+    const found: Array<readonly [string, string]> = []
+    for (const n of names) {
+      const env = yield* getenv(n)
+      if (env || Object.hasOwn(saved, n)) found.push([n, env ? "environment" : "saved"])
+    }
+    for (const [name, where] of found) output.out(`API key ${name}: ${where}\n`)
+    if (!found.length) {
+      output.out("No API keys (`freehand login openai`, `freehand login anthropic`, or the environment).\n")
+    }
+    const copilot_ready = yield* connections.copilot_ready
+    if (copilot_ready) output.out("GitHub Copilot: configured (official runtime verifies credentials when used).\n")
+    const settings = yield* session.load_settings
+    output.out(`Provider of new sessions: ${py_str(py_or(field(settings, "provider"), providers.RESPONSES))}` +
+      ((yield* session.gateway) ? " (through the gateway in config.json)" : "") + "\n")
+    output.out(`Credentials: ${store.path}\n`)
+    return signed_in || found.length || copilot_ready ? 0 : 1
+  })
+
+const cmd_models = (output: Output, args: Namespace): Cmd =>
+  Effect.gen(function*() {
+    if (truthy(args.sync)) {
+      const url = truthy(args.catalog_url) ? py_str(args.catalog_url) : null
+      const synced = yield* Effect.result(session.sync_catalog(url))
+      if (synced._tag === "Failure") {
+        output.err(`Could not sync model catalog: ${exception_str(synced.failure)}\n`)
+        return 1
+      }
+      if (synced.success) {
+        output.out(`Synced ${synced.success} model entries into ${path_join(yield* auth.home, "models.json")}.\n`)
+      } else output.out("Catalog sync is disabled (`model_catalog_url` is empty/null) or returned no entries.\n")
+      return 0
+    }
+    const settings = yield* session.load_settings
+    const gw = truthy(args.provider) ? null : yield* session.gateway
+    const name = py_str(py_or(args.provider, py_or(field(settings, "provider"), providers.RESPONSES)))
+    if (name === providers.COPILOT) return unported(31, "the Copilot model list")
+    const prov = providers.get(name)
+    const mine = py_or(field(settings, "provider"), providers.RESPONSES) === name
+    const base = py_str(py_or(py_or(gw ? field(gw, "api_base") : null, mine ? field(settings, "api_base") : false),
+      prov.api_base))
+    const env = py_str(py_or(providers.key_env({
+      api_base: base,
+      api_key_env: py_or(gw ? field(gw, "api_key_env") : null, mine ? field(settings, "api_key_env") : false)
+    }, prov), ""))
+    if (!base) {
+      output.err("This provider has no address of its own: set \"api_base\" in config.json.\n")
+      return 1
+    }
+    const store = yield* auth.Store.make()
+    const listed = yield* Effect.result(Effect.gen(function*() {
+      if (name === providers.RESPONSES && !gw && (yield* orDieAll(store.has_login()))) {
+        const token = yield* store.access_token()
+        const models = yield* auth.list_models(token, base)
+        yield* session.refresh_models(token, base, providers.RESPONSES, 5)
+        return models
+      }
+      const key = yield* providers.api_key(env)
+      if (!key && rstrip(base, "/") === rstrip(prov.api_base, "/")) return null
+      if (name === providers.ANTHROPIC) {
+        return (yield* session.refresh_models(key ?? "", base, name, 5)).map((m) => ({
+          slug: m.slug,
+          name: py_or(field(m, "display_name"), m.slug)
+        }))
+      }
+      return yield* auth.list_models(key ?? "", base)
+    }))
+    if (listed._tag === "Failure") {
+      output.err(connections.discovery_error(listed.failure)[1] + "\n")
+      return 1
+    }
+    if (listed.success === null) {
+      output.err((py_or(yield* session.credentials_problem({ provider: name }), `Set ${env}.`) as string) + "\n")
+      return 1
+    }
+    for (const m of listed.success) {
+      output.out((py_eq(m.name, m.slug) ? py_str(m.slug) : `${py_str(m.slug)}  (${py_str(m.name)})`) + "\n")
+    }
+    return 0
+  })
+
+const _tool_outputs = (items: ReadonlyArray<Dict>, prov_name: string): Array<string> => {
+  if (prov_name === providers.RESPONSES) {
+    return items.filter((i) => i.type === "function_call_output").map((i) => py_str(py_or(field(i, "output"), "")))
+  }
+  if (prov_name === providers.ANTHROPIC) {
+    return items.flatMap((i) =>
+      i.role === "user" && Array.isArray(i.content)
+        ? (i.content as Array<unknown>).filter((b) => isDict(b) && b.type === "tool_result")
+          .map((b) => py_str(py_or(field(b as Dict, "content"), "")))
+        : []
+    )
+  }
+  return items.filter((i) => i.role === "tool").map((i) => py_str(py_or(field(i, "content"), "")))
+}
+
+export const reasoning_round_trip = (
+  token: string,
+  model: string,
+  api_base: string
+): Effect.Effect<readonly [boolean, string], unknown, HttpClient.HttpClient> =>
+  Effect.gen(function*() {
+    const client = yield* HttpClient.HttpClient
+    const call = (items: Array<Dict>) =>
+      Effect.gen(function*() {
+        const body = {
+          model,
+          instructions: "You are a careful assistant.",
+          store: false,
+          stream: true,
+          reasoning: { effort: "high" },
+          include: ["reasoning.encrypted_content"],
+          input: items
+        }
+        const response = yield* client.execute(
+          HttpClientRequest.post(`${rstrip(api_base, "/")}/responses`).pipe(
+            HttpClientRequest.setHeaders({
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+              "User-Agent": `freehand/${agent.VERSION}`
+            }),
+            HttpClientRequest.bodyText(dumps(body), "application/json")
+          )
+        ).pipe(Effect.timeout(Duration.seconds(300)))
+        if (response.status < 200 || response.status >= 300) {
+          return yield* new auth.HTTPError({ code: response.status, body: yield* response.text })
+        }
+        return yield* providers.read_stream(response.stream)
+      })
+    const user = (text: string): Dict => ({ type: "message", role: "user", content: [{ type: "input_text", text }] })
+    const items = [user("A train leaves at 09:47 and arrives at 14:12; a second leg takes 2h55m after a 38-minute " +
+      "wait. At what time does the trip end? Answer with the time only.")]
+    const first = yield* call(items)
+    const output = Array.isArray(first.output) ? first.output as Array<Dict> : []
+    const kept = output.filter((it) => it.type === "reasoning" && truthy(it.encrypted_content))
+      .map((it) => Object.fromEntries(
+        ["type", "id", "summary", "encrypted_content"].filter((k) => Object.hasOwn(it, k)).map((k) => [k, it[k]])
+      ))
+    if (!kept.length) return [false, "no encrypted reasoning item was returned"] as const
+    const answer = output.filter((it) => it.type === "message")
+      .map((it) => ({ type: "message", role: "assistant", content: py_or(field(it, "content"), []) }))
+    const second = yield* call([...items, ...kept, ...answer, user("Add 1 hour 5 minutes to that. Time only.")])
+    return [second.status === "completed", `${kept.length} item(s) returned and accepted on the next request`] as const
+  })
+
+const cmd_check = (output: Output, args: Namespace): Cmd =>
+  Effect.scoped(Effect.gen(function*() {
+    let ok = true
+    const report = (passed: boolean, text: string) => {
+      ok = ok && passed
+      output.out(`  ${passed ? "✓" : "✗"} ${text}\n`)
+    }
+    const service = py_str(py_or(args.service, ""))
+    const known = Object.hasOwn(session.SERVICES, service) ? session.SERVICES[service]! : {}
+    const settings_of = yield* Effect.result(session.service_settings(service))
+    let preset: Dict
+    if (settings_of._tag === "Failure") {
+      if (!truthy(args.api_base)) {
+        output.err(`${settings_of.failure.message} Pass --api-base with the service's address.\n`)
+        return 2
+      }
+      preset = Object.fromEntries(Object.entries(known).filter(([k]) => k !== "api_base"))
+    } else preset = { ...known, ...settings_of.success }
+    const model_arg = py_or(args.model, args.session_model)
+    const overrides: Dict = {}
+    for (const [k, v] of [
+      ["provider", py_or(args.provider, field(preset, "provider"))],
+      ["api_base", py_or(args.api_base, field(preset, "api_base"))],
+      ["api_key_env", py_or(args.api_key_env, field(preset, "api_key_env"))],
+      ["model", py_or(model_arg, field(preset, "model"))]
+    ] as const) if (truthy(v)) overrides[k] = v
+    const cwd = yield* session.Cwd
+    const cfg = yield* session.new_config(cwd, { interactive: false, overrides })
+    const prov_name = py_str(py_or(field(cfg, "provider"), providers.RESPONSES))
+    const store = yield* auth.Store.make()
+    const acct = yield* orDieAll(store.active())
+    const default_base = py_str(agent.DEFAULT_CONFIG.api_base)
+    const use_chatgpt = prov_name === providers.RESPONSES &&
+      rstrip(py_str(py_or(field(cfg, "api_base"), "")), "/") === rstrip(default_base, "/") &&
+      Boolean(acct && truthy(field(acct, "refresh_token"))) && !truthy(field(overrides, "api_key_env"))
+    let model: string
+    let run_cfg: Dict
+    if (use_chatgpt && acct) {
+      output.out(`Freehand ${agent.VERSION} check: Sign in with ChatGPT as ` +
+        `${py_str(py_or(field(acct, "email"), acct.subject))}\n`)
+      output.out(`  ${plan_line()}\n`)
+      output.out("  This sends a few small requests on your ChatGPT plan.\n")
+      const listed = yield* Effect.result(Effect.flatMap(store.access_token(), (token) =>
+        auth.list_models(token, default_base)))
+      if (listed._tag === "Failure") {
+        report(false, `listing models failed: ${exception_str(listed.failure)}`)
+        return 1
+      }
+      const slugs = listed.success.map((m) => py_str(m.slug))
+      report(slugs.length > 0, `${slugs.length} models available: ${slugs.slice(0, 12).join(", ") || "none"}`)
+      const picked = truthy(model_arg)
+        ? py_str(model_arg)
+        : slugs.includes(CHECK_MODEL) ? CHECK_MODEL : slugs[0] ?? null
+      if (!picked) return 1
+      model = picked
+      run_cfg = { model, reasoning_effort: args.effort, auth: "chatgpt", max_turns: 6 }
+    } else {
+      const problem = yield* session.credentials_problem(cfg)
+      if (problem) {
+        output.err(problem + "\n")
+        return 1
+      }
+      const base = py_str(py_or(field(cfg, "api_base"), ""))
+      const env = py_str(py_or(field(cfg, "api_key_env"), ""))
+      const key = yield* providers.api_key(env)
+      output.out(`Freehand ${agent.VERSION} check: ${prov_name} at ${base}\n`)
+      let slugs: Array<string> = []
+      if (prov_name === providers.COPILOT) return unported(31, "the Copilot model list")
+      const listed = yield* Effect.result(session.refresh_models(key ?? "", base, prov_name))
+      if (listed._tag === "Success") {
+        slugs = listed.success.filter((m) => truthy(field(m, "slug"))).map((m) => py_str(m.slug))
+        report(slugs.length > 0, `${slugs.length} models listed (sample: ${slugs.slice(0, 6).join(", ") || "none"})`)
+      } else output.out(`  · model list skipped (${exception_str(listed.failure)})\n`)
+      model = py_str(py_or(field(cfg, "model"), slugs[0] ?? ""))
+      if (!model) {
+        output.err("Pass --model MODEL (none configured and model list returned none).\n")
+        return 1
+      }
+      run_cfg = { ...cfg, model, reasoning_effort: args.effort, max_turns: 6 }
+    }
+    output.out(`  model for the run: ${model} (reasoning effort ${py_str(args.effort)})\n`)
+    const events = new Map<string, number>()
+    const fs = yield* FileSystem.FileSystem
+    const td = yield* fs.makeTempDirectoryScoped({ prefix: "freehand-check-" }).pipe(Effect.orDie)
+    const sdir = path_join(td, "session")
+    const work = path_join(td, "work")
+    yield* fs.makeDirectory(sdir).pipe(Effect.orDie)
+    yield* fs.makeDirectory(work).pipe(Effect.orDie)
+    yield* fs.writeFileString(path_join(work, "check_token.txt"), "ok\n").pipe(Effect.orDie)
+    yield* fs.writeFileString(path_join(sdir, "prompt.md"), session.PROMPT).pipe(Effect.orDie)
+    yield* fs.writeFileString(path_join(sdir, "task.md"),
+      (yield* session.context_block(work, { project: false })) + CHECK_TASK + "\n").pipe(Effect.orDie)
+    yield* fs.writeFileString(path_join(sdir, "config.json"), dumps({ ...run_cfg, workdir: work })).pipe(Effect.orDie)
+    const runner = yield* agent.Agent.make(sdir)
+    runner.log_to_stderr = false
+    runner.stream_listener = (kind) => {
+      events.set(kind, (events.get(kind) ?? 0) + 1)
+    }
+    const rc = yield* runner.run().pipe(Effect.orDie)
+    const meta_text = yield* fs.readFileString(path_join(path_join(sdir, ".state"), "meta.json")).pipe(Effect.orDie)
+    const meta = loads(meta_text) as Dict
+    const items = (loads(yield* fs.readFileString(path_join(sdir, "transcript.json")).pipe(Effect.orDie)) as Dict)
+      .items as Array<Dict>
+    const done = meta.status === "done"
+    report(done, `agent run: status ${py_str(meta.status)} after ${py_str(meta.model_calls)} model calls` +
+      (done ? "" : ` — ${py_str(field(meta, "finish_summary")).slice(0, 600)}`))
+    const total = [...events.values()].reduce((a, b) => a + b, 0)
+    const completed = events.get("response.completed") ?? 0
+    report(completed >= 1 && (events.get("response.output_item.done") ?? 0) >= 1,
+      `streaming: ${completed} completed responses, ${total} events`)
+    const outputs = _tool_outputs(items, prov_name)
+    report(outputs.some((o) => o.includes("freehand-check")), "function tool call (bash) accepted and executed")
+    const calls = py_int(meta.model_calls)
+    if (use_chatgpt) {
+      const trip = yield* Effect.result(Effect.flatMap(store.access_token(), (token) =>
+        reasoning_round_trip(token, model, default_base)))
+      const [passed, detail] = trip._tag === "Success"
+        ? trip.success
+        : [false, `failed: ${exception_str(trip.failure)}`] as const
+      report(passed, `encrypted reasoning round trip: ${detail}`)
+      const developer = items.filter((i) => i.role === "developer")
+      report(developer.length > 0 && done && calls >= 2,
+        `developer-role status messages accepted (${developer.length} in the transcript)`)
+    } else {
+      report(done && calls >= 2, `multi-turn tool + status round trip accepted (${calls} model calls)`)
+    }
+    output.out(`  tokens: input ${group_thousands(py_int(meta.input_tokens))} (cached ` +
+      `${group_thousands(py_int(meta.cached_tokens))}), output ${group_thousands(py_int(meta.output_tokens))}\n`)
+    output.out(ok && rc === 0 ? "All checks passed.\n" : "Some checks failed.\n")
+    return ok && rc === 0 ? 0 : 1
+  }))
+
+const cmd_sessions = (output: Output, args: Namespace): Cmd =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const action = py_str(args.action)
+    if (action === "rm" || action === "export") {
+      const d = truthy(args.id) ? yield* session.find(py_str(args.id)) : null
+      if (d === null) {
+        output.err(`No single session matches ${py_repr(args.id)} (see \`freehand sessions\`).\n`)
+        return 1
+      }
+      if (action === "export") {
+        const target = truthy(args.output) ? py_str(args.output) : null
+        const lower = target?.toLowerCase() ?? ""
+        const html = truthy(args.html) || Boolean(target && (lower.endsWith(".html") || lower.endsWith(".htm")))
+        const text = html ? yield* export_.export_html(d) : yield* session.export_markdown(d)
+        if (target) {
+          yield* fs.writeFileString(target, text).pipe(Effect.orDie)
+          output.out(`Exported to ${target}\n`)
+        } else output.out(text + "\n")
+        return 0
+      }
+      const name = d.slice(d.lastIndexOf("/") + 1)
+      if (!truthy(args.yes)) {
+        const title = py_str(py_or(field(yield* session.info(d), "title"), "untitled"))
+        output.out(`Delete session ${name} (${title})? [y/N] `)
+        const line = yield* stdin_line
+        if (line === null) return yield* Effect.die(new Error("EOFError: EOF when reading a line"))
+        if (line.replace(/\n$/, "").toLowerCase() !== "y") return 1
+      }
+      yield* fs.remove(d, { recursive: true }).pipe(Effect.orDie)
+      yield* Effect.ignore(fs.remove(calltrace.trace_dir(d), { recursive: true }))
+      output.out(`Deleted ${name}\n`)
+      return 0
+    }
+    let rows = yield* session.all_sessions
+    const cwd = yield* session.Cwd
+    if (!truthy(args.all)) rows = rows.filter((r) => field(r, "cwd") === cwd)
+    const limit = args.limit as number
+    for (const r of limit >= 0 ? rows.slice(0, limit) : rows.slice(0, Math.max(0, rows.length + limit))) {
+      const m = isDict(r.meta) && truthy(r.meta) ? r.meta : {}
+      const when = session.strftime("%Y-%m-%d %H:%M", py_float(r.updated) * 1000)
+      const where = truthy(args.all) ? `  ${py_str(field(r, "cwd"))}` : ""
+      const calls = py_str(field(m, "model_calls", 0))
+      const input = format_fixed(py_float(field(m, "input_tokens", 0)) / 1e6, 2)
+      const title = [...py_str(py_or(field(r, "title"), "(untitled)"))].slice(0, 60).join("")
+      output.out(`${py_str(r.id)}  ${when}  ${calls.padStart(4)} calls  ${input.padStart(6)}M in  ${title}${where}\n`)
+    }
+    if (!rows.length) output.out(!truthy(args.all) ? "No sessions here yet.\n" : "No sessions yet.\n")
+    return 0
+  })
+
+const cmd_trace = (output: Output, args: Namespace): Cmd =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    let d: string | null
+    if (truthy(args.id)) d = yield* session.find(py_str(args.id))
+    else {
+      const here = yield* session.for_cwd(yield* session.Cwd, false)
+      d = here.length ? py_str(here[0]!.path) : null
+    }
+    if (d === null) {
+      output.err((truthy(args.id)
+        ? `No single session matches ${py_repr(args.id)} (see \`freehand sessions\`).`
+        : "No session here yet (pass a session ID).") + "\n")
+      return 1
+    }
+    const name = d.slice(d.lastIndexOf("/") + 1)
+    const directory = calltrace.trace_dir(d)
+    const r = yield* calltrace.Reader.open(directory)
+    if (!r.requests.size) {
+      output.err(`${name} has no call trace: sessions record one from this version of Freehand on.\n`)
+      return 1
+    }
+    if (args.request !== null && args.request !== undefined) {
+      const n = args.request as number
+      if (!r.requests.has(n)) {
+        output.err(`No request ${n}; this session has 1 to ${Math.max(...r.requests.keys())}.\n`)
+        return 1
+      }
+      const text = dumps(r.body(n), { indent: 1, ensure_ascii: false }) + "\n"
+      if (truthy(args.output)) {
+        yield* fs.writeFileString(py_str(args.output), text).pipe(Effect.orDie)
+        output.out(`Request ${n} written to ${py_str(args.output)}` +
+          ((yield* r.check(n)) ? "" : " (it does NOT match the recorded hash)") + "\n")
+      } else output.out(text)
+      return 0
+    }
+    if (truthy(args.verify)) {
+      const bad: Array<number> = []
+      for (const n of r.requests.keys()) if (!(yield* r.check(n))) bad.push(n)
+      output.out(`${r.requests.size - bad.length} of ${r.requests.size} requests rebuild exactly as sent` +
+        (bad.length ? `; these do not: ${bad.join(", ")}` : "") + "\n")
+      return bad.length ? 1 : 0
+    }
+    const edits = new Map<number, Array<Dict>>()
+    for (const ev of r.edits) {
+      const turn = py_int(ev.turn)
+      edits.set(turn, [...(edits.get(turn) ?? []), ev])
+    }
+    let bytes = 0
+    for (const entry of yield* fs.readDirectory(directory).pipe(Effect.orDie)) {
+      const info = yield* Effect.option(fs.stat(path_join(directory, entry)))
+      if (info._tag === "Some") bytes += Number(info.value.size)
+    }
+    const failed = [...r.responses.values()].flat().filter((x) => !truthy(field(x, "ok"))).length
+    const edit_count = [...edits.values()].reduce((n, list) => n + list.length, 0)
+    output.out(`${name} · ${r.requests.size} requests (${failed} failed) · ${edit_count} context edits · ` +
+      `trace ${format_fixed(bytes / 1e6, 1)} MB\n`)
+    output.out(`${"#".padStart(4)}  ${"turn".padStart(4)}  ${"items".padStart(5)}  ${"new".padStart(4)}  outcome\n`)
+    for (const [n, rec] of r.requests) {
+      const turn = py_int(rec.turn)
+      for (const ev of edits.get(turn - 1) ?? []) {
+        output.out(`      edit (${py_str(ev.when)}): ${(ev.removed as Array<unknown>).length} items removed, ` +
+          `${(ev.added as Array<unknown>).length} written, ${(ev.after as Array<unknown>).length} in the transcript ` +
+          "after it\n")
+      }
+      edits.delete(turn - 1)
+      const outs = r.responses.get(n) ?? [{}]
+      const o = outs.at(-1)!
+      const u = isDict(o.usage) ? o.usage : {}
+      const what = truthy(field(o, "ok"))
+        ? `ok · ${group_thousands(py_int(field(u, "input_tokens", 0)))} in, ` +
+          `${group_thousands(py_int(field(u, "output_tokens", 0)))} out`
+        : Object.keys(o).length
+        ? `failed: ${py_str(py_or(py_or(field(o, "status"), field(o, "error_type")), "no answer"))}`
+        : "no outcome (cut short)"
+      output.out(`${String(n).padStart(4)}  ${String(turn).padStart(4)}  ${py_str(rec.items).padStart(5)}  ` +
+        `${String((rec.add as Array<unknown>).length).padStart(4)}  ${what}\n`)
+    }
+    output.out("freehand trace ID --request N prints a request exactly as sent; --verify checks them all.\n")
+    return 0
+  })
+
+export const _dir_bytes = (path: string): Effect.Effect<number, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const info = yield* Effect.option(fs.stat(path))
+    if (info._tag === "None") return 0
+    if (info.value.type !== "Directory") return Number(info.value.size)
+    let total = 0
+    const walk = (dir: string): Effect.Effect<void, never, FileSystem.FileSystem> =>
+      Effect.gen(function*() {
+        for (const name of yield* fs.readDirectory(dir).pipe(Effect.orElseSucceed(() => [] as Array<string>))) {
+          const child = path_join(dir, name)
+          const link = yield* Effect.option(fs.readLink(child))
+          const stat = yield* Effect.option(fs.stat(child))
+          if (stat._tag === "None") continue
+          if (stat.value.type === "Directory") {
+            if (link._tag === "None") yield* walk(child)
+          } else total += Number(stat.value.size)
+        }
+      })
+    yield* walk(path)
+    return total
+  })
+
+export const _fmt_bytes = (n: number): string => {
+  let value = n
+  for (const unit of ["B", "KB", "MB", "GB"]) {
+    if (value < 1024 || unit === "GB") return unit !== "B" ? `${format_fixed(value, 1)} ${unit}` : `${value} B`
+    value /= 1024
+  }
+  return `${value} B`
+}
+
+export const _proxy_display = (value: string): string => {
+  const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.exec(value)
+  const start = scheme ? scheme[0].length : 0
+  const at = value.lastIndexOf("@")
+  return at >= start ? `${value.slice(0, start)}***${value.slice(at)}` : value
+}
+
+const cmd_doctor = (output: Output): Cmd =>
+  Effect.gen(function*() {
+    let ok = true
+    const row = (passed: boolean | null, label: string, detail: string) => {
+      if (passed === false) ok = false
+      const mark = passed === true ? "✓" : passed === null ? "!" : "✗"
+      output.out(`  ${mark} ${label.padEnd(16)} ${detail}\n`)
+    }
+    output.out(`Freehand ${agent.VERSION} doctor (${process.platform}, Bun ${Bun.version})\n`)
+    const git_bin = yield* which("git")
+    if (git_bin) {
+      const version = yield* Effect.tryPromise(async () => {
+        const proc = Bun.spawn([git_bin, "--version"], { stdin: "ignore", stdout: "pipe", stderr: "ignore" })
+        return (await new Response(proc.stdout).text()).trim()
+      }).pipe(Effect.orElseSucceed(() => ""))
+      row(true, "git", version)
+    } else row(null, "git", "not found (/undo snapshots disabled)")
+    const shell_bin = (yield* which("bash")) ?? (yield* which("sh"))
+    row(Boolean(shell_bin), "shell", shell_bin ?? "neither bash nor sh found on PATH")
+    const cfg = yield* session.new_config(yield* session.Cwd, { interactive: true })
+    const prob = yield* session.credentials_problem(cfg)
+    row(prob === null, "credentials",
+      prob === null ? "configured" : "not configured — run `freehand login` or set an API key")
+    const home = yield* auth.home
+    const fs = yield* FileSystem.FileSystem
+    for (const fname of ["auth.json", "web.json"]) {
+      const fp = path_join(home, fname)
+      const info = yield* Effect.option(fs.stat(fp))
+      if (info._tag === "Some") {
+        const mode = info.value.mode & 0o7777
+        const safe = (mode & 0o077) === 0
+        row(safe, fname, `mode 0o${mode.toString(8)}` + (safe ? "" : ` (too open; run \`chmod 600 ${fp}\`)`))
+      }
+    }
+    const proxies: Array<string> = []
+    for (const k of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]) {
+      const v = yield* getenv(k)
+      if (v) proxies.push(`${k}=${_proxy_display(v)}`)
+    }
+    row(true, "proxy", proxies.length ? proxies.join(", ") : "none")
+    const editor = (yield* getenv("VISUAL")) || (yield* getenv("EDITOR")) || "unset"
+    const clip = process.platform === "darwin"
+      ? "osascript"
+      : (yield* which("wl-paste")) ?? (yield* which("xclip")) ?? "none"
+    row(true, "tools", `editor=${editor}, clipboard=${clip}, node=${(yield* which("node")) ? "yes" : "no"}`)
+    const sizes: Array<readonly [string, number]> = []
+    for (const name of ["sessions", "trace", "snapshots", "trash", "web.log"]) {
+      sizes.push([name, yield* _dir_bytes(path_join(home, name))])
+    }
+    const total = sizes.reduce((n, [, v]) => n + v, 0)
+    const parts = sizes.filter(([, v]) => v).map(([k, v]) => `${k} ${_fmt_bytes(v)}`).join(", ")
+    const detail = parts ? `${_fmt_bytes(total)} (${parts})` : "0 B (empty)"
+    row(total > 1_000_000_000 ? null : true, "disk", detail + (total > 1e9 ? " — run `freehand gc`" : ""))
+    return ok ? 0 : 1
+  })
+
+const cmd_gc = (output: Output, args: Namespace): Cmd =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const home = yield* auth.home
+    const days = args.days as number
+    const cutoff = (yield* Clock.currentTimeMillis) / 1000 - Math.max(0.0, days) * 86400.0
+    const dry = truthy(args.dry_run)
+    let freed = 0
+    const actions: Array<string> = []
+    const stat = (path: string) => Effect.option(fs.stat(path))
+    const mtime = (info: FileSystem.File.Info) => (Option.getOrUndefined(info.mtime)?.getTime() ?? 0) / 1000
+    const list = (path: string) =>
+      fs.readDirectory(path).pipe(Effect.map((names) => names.sort()), Effect.orElseSucceed(() => [] as Array<string>))
+    const is_dir = (path: string) => Effect.map(stat(path), (i) => i._tag === "Some" && i.value.type === "Directory")
+    const is_link = (path: string) => Effect.map(Effect.option(fs.readLink(path)), (l) => l._tag === "Some")
+    const remove = (path: string, label: string) =>
+      Effect.gen(function*() {
+        const size = yield* _dir_bytes(path)
+        freed += size
+        actions.push(`  ${dry ? "would remove" : "removed"} ${label} (${_fmt_bytes(size)})`)
+        if (!dry) {
+          const tree = (yield* is_dir(path)) && !(yield* is_link(path))
+          yield* Effect.ignore(tree ? fs.remove(path, { recursive: true }) : fs.remove(path))
+        }
+      })
+    const trash = path_join(home, "trash")
+    const trashed_ids = new Set<string>()
+    if (yield* is_dir(trash)) {
+      for (const name of yield* list(trash)) {
+        const entry = path_join(trash, name)
+        const marked = yield* stat(path_join(entry, session.TRASHED_AT))
+        const own = marked._tag === "Some" ? marked : yield* stat(entry)
+        if (own._tag === "None") continue
+        if (mtime(own.value) < cutoff) yield* remove(entry, `trash/${name}`)
+        else {
+          trashed_ids.add(name)
+          const dash = name.lastIndexOf("-")
+          const head = dash < 0 ? "" : name.slice(0, dash)
+          const tail = dash < 0 ? name : name.slice(dash + 1)
+          if (head && /^[0-9]{10}$/.test(tail)) trashed_ids.add(head)
+        }
+      }
+    }
+    const sess_dir = yield* session.sessions_dir
+    const known_ids = new Set<string>()
+    if (yield* is_dir(sess_dir)) {
+      for (const name of yield* list(sess_dir)) if (yield* is_dir(path_join(sess_dir, name))) known_ids.add(name)
+    }
+    for (const id of trashed_ids) known_ids.add(id)
+    const trace_root = path_join(home, "trace")
+    if (yield* is_dir(trace_root)) {
+      for (const name of yield* list(trace_root)) {
+        const entry = path_join(trace_root, name)
+        if ((yield* is_dir(entry)) && !known_ids.has(name)) yield* remove(entry, `trace/${name} (orphaned)`)
+      }
+    }
+    if (yield* is_dir(sess_dir)) {
+      for (const name of yield* list(sess_dir)) {
+        const entry = path_join(sess_dir, name)
+        const out_dir = path_join(path_join(entry, "log"), "outputs")
+        if (!(yield* is_dir(out_dir))) continue
+        const meta = yield* stat(path_join(path_join(entry, ".state"), "meta.json"))
+        const own = meta._tag === "Some" ? meta : yield* stat(entry)
+        if (own._tag === "None") continue
+        if (mtime(own.value) < cutoff && (yield* list(out_dir)).length) {
+          yield* remove(out_dir, `sessions/${name}/log/outputs`)
+        }
+      }
+    }
+    const snaps = path_join(home, "snapshots")
+    if (yield* is_dir(snaps)) {
+      const git_bin = yield* which("git")
+      for (const name of yield* list(snaps)) {
+        const repo = path_join(snaps, name)
+        if (!(yield* is_dir(repo))) continue
+        const wf = path_join(repo, "workdir")
+        const wf_info = yield* stat(wf)
+        if (wf_info._tag === "Some" && wf_info.value.type === "File") {
+          const target = py_strip(utf8_decode(yield* fs.readFile(wf).pipe(Effect.orDie), "replace"))
+          const there = yield* fs.exists(target || ".").pipe(Effect.orElseSucceed(() => true))
+          const repo_info = yield* stat(repo)
+          if (!there && repo_info._tag === "Some" && mtime(repo_info.value) < cutoff) {
+            yield* remove(repo, `snapshots/${name} (missing workdir)`)
+            continue
+          }
+        }
+        if (!dry && git_bin && (yield* fs.exists(path_join(repo, "HEAD")).pipe(Effect.orElseSucceed(() => false)))) {
+          yield* Effect.tryPromise(async () => {
+            const proc = Bun.spawn(["git", `--git-dir=${repo}`, "gc", "--auto", "--quiet"], {
+              stdin: "ignore",
+              stdout: "ignore",
+              stderr: "ignore"
+            })
+            const timer = setTimeout(() => proc.kill(), 60_000)
+            await proc.exited
+            clearTimeout(timer)
+          }).pipe(Effect.ignore)
+        }
+      }
+    }
+    for (const name of yield* list(home)) {
+      if (name.startsWith("web.log.")) yield* remove(path_join(home, name), name)
+    }
+    if (actions.length) {
+      output.out(actions.join("\n") + "\n")
+      output.out(`${dry ? "Would free" : "Freed"} ${_fmt_bytes(freed)}.\n`)
+    } else output.out(`Nothing to clean (threshold: ${format_g(days)} days).\n`)
+    return 0
+  })
+
+const cmd_stats = (output: Output, args: Namespace): Cmd =>
+  Effect.gen(function*() {
+    const days = args.days as number
+    const by = yield* stats.collect(days)
+    output.out(`Token use in the last ${format_g(days)} days (Freehand sessions; Codex and Claude Code from their ` +
+      "local logs)\n")
+    for (const line of stats.report(by, truthy(args.by_model))) output.out(line + "\n")
+    if (!by.size) output.out("Nothing recorded in this period.\n")
+    return 0
+  })
+
+export const update_command = (
+  prefix: string,
+  package_file: string,
+  executable = process.execPath
+): Effect.Effect<Array<string> | null, never, FileSystem.FileSystem> =>
+  Effect.gen(function*() {
+    const fs = yield* FileSystem.FileSystem
+    const real = yield* fs.realPath(package_file).pipe(Effect.orElseSucceed(() => package_file))
+    if (!real.split("/").includes("site-packages")) return null
+    const there = (name: string) => fs.exists(path_join(prefix, name)).pipe(Effect.orElseSucceed(() => false))
+    if (yield* there("uv-receipt.toml")) return ["uv", "tool", "upgrade", DIST]
+    if (yield* there("pipx_metadata.json")) return ["pipx", "upgrade", DIST]
+    return [executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", SOURCE]
+  })
+
+const SOURCE_FILE = import.meta.path
+
+const cmd_update = (output: Output): Cmd =>
+  Effect.sync(() => {
+    if (!SOURCE_FILE.startsWith("/$bunfs/") && !SOURCE_FILE.startsWith("B:/~BUN/")) {
+      const root = SOURCE_FILE.split("/").slice(0, -3).join("/")
+      output.out(`Freehand ${agent.VERSION} runs from a source checkout at ${root}; update it with git pull.\n`)
+      return 0
+    }
+    output.out(`Freehand ${agent.VERSION} is the executable at ${process.execPath}. Install the new release over it ` +
+      "with the install script: curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh " +
+      "| sh\n")
+    return 0
+  })
+
+const run_command = (output: Output, command: string, args: Namespace): Cmd => {
+  switch (command) {
+    case "login":
+      return cmd_login(output, args)
+    case "logout":
+      return cmd_logout(output, args)
+    case "status":
+      return cmd_status(output)
+    case "models":
+      return cmd_models(output, args)
+    case "sessions":
+      return cmd_sessions(output, args)
+    case "trace":
+      return cmd_trace(output, args)
+    case "stats":
+      return cmd_stats(output, args)
+    case "doctor":
+      return cmd_doctor(output)
+    case "gc":
+      return cmd_gc(output, args)
+    case "update":
+      return cmd_update(output)
+    default:
+      return cmd_check(output, args)
+  }
+}
+
 export const main = (
   output: Output,
   argv: ReadonlyArray<string>
@@ -549,6 +2075,30 @@ export const main = (
       output.err(USAGE + `freehand: error: ${error.message}\n`)
       return 2
     }
+    let sub_args: Namespace | null = null
+    if (args.command !== null && Object.hasOwn(SUB_HELP, args.command) &&
+      args.rest.some((a) => a === "-h" || a === "--help") && !Object.hasOwn(SUBCOMMANDS, args.command)) {
+      output.out(SUB_HELP[args.command]!.join("\n") + "\n")
+      return 0
+    }
+    if (args.command !== null && Object.hasOwn(SUBCOMMANDS, args.command)) {
+      try {
+        const parsed = parse_sub(args.command, args.rest, args)
+        if (parsed === "help") {
+          output.out(SUB_HELP[args.command]!.join("\n") + "\n")
+          return 0
+        }
+        sub_args = parsed
+      } catch (error) {
+        if (error instanceof SubError) {
+          output.err(sub_usage(error.command) + `freehand ${error.command}: error: ${error.message}\n`)
+          return 2
+        }
+        if (!(error instanceof ArgumentError)) throw error
+        output.err(USAGE + `freehand: error: ${error.message}\n`)
+        return 2
+      }
+    }
     if (args.command !== "web") {
       const problem = yield* Effect.flip(session.read_settings).pipe(Effect.option)
       if (problem._tag === "Some") {
@@ -559,6 +2109,7 @@ export const main = (
     if (args.command === "web" && !args.rest.some((a) => a === "-h" || a === "--help")) {
       return yield* cmd_web(output, args.rest)
     }
+    if (sub_args !== null && args.command !== null) return yield* run_command(output, args.command, sub_args)
     if (args.command !== null) {
       if (args.rest.some((a) => a === "-h" || a === "--help") || COMMANDS[args.command] !== null) {
         return unported_command(args.command)
