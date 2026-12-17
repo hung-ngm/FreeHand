@@ -1,5 +1,4 @@
 import { expect, it } from "@effect/vitest"
-import { connect } from "node:net"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -9,6 +8,7 @@ import * as server from "../src/freehand/server.ts"
 import * as session from "../src/freehand/session.ts"
 import { FakeResponses, say } from "./fakes.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
+import { raw_status } from "./web.ts"
 
 interface Served {
   readonly hub: server.Hub
@@ -37,18 +37,6 @@ const call = (s: Served, path: string, options: CallOptions = {}) =>
     const text = await resp.text()
     const data = text.startsWith("{") ? JSON.parse(text) as Dict : { text }
     return { status: resp.status, headers: resp.headers, data }
-  })
-
-const raw_status = (port: number, request: string): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const socket = connect(port, "127.0.0.1", () => socket.write(request))
-    let got = ""
-    socket.on("data", (chunk) => {
-      got += chunk.toString("utf8")
-      socket.destroy()
-    })
-    socket.on("close", () => resolve(got.split("\r\n", 1)[0]!))
-    socket.on("error", reject)
   })
 
 const listen = (s: Served, sid: string, seen: Array<Dict>, until: (event: Dict) => boolean) =>

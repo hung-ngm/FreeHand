@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -9,18 +9,21 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as FileSystem from "effect/FileSystem"
 import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Layer from "effect/Layer"
 import * as Socket from "effect/socket/Socket"
+import * as hooks from "../src/freehand/hooks.ts"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import { type Dict, utf8_decode } from "../src/freehand/runtime/pycompat.ts"
 import * as shellenv from "../src/freehand/runtime/shellenv.ts"
 import * as wsclient from "../src/freehand/runtime/wsclient.ts"
 import * as server from "../src/freehand/server.ts"
 import * as session from "../src/freehand/session.ts"
+import * as stats from "../src/freehand/stats.ts"
 import { Snapshots } from "../src/freehand/snapshots.ts"
 import { FakeChat } from "./fake_providers.ts"
-import { agent_layer, FakeResponses, make_session, run_agent, say } from "./fakes.ts"
-import { cli_layer, in_tmp, run_cli } from "./headless.ts"
+import { agent_layer, call, FakeResponses, make_session, run_agent, say, transcript } from "./fakes.ts"
+import { cli_layer, freehand_home, in_tmp, run_cli } from "./headless.ts"
 
 const temporary = <A, E>(use: (tmp_path: string) => Effect.Effect<A, E>) =>
   Effect.acquireUseRelease(
@@ -310,3 +313,263 @@ describe("test_the_pages_markdown_reads_as_the_model_writes_it", () => {
     })
   }
 })
+
+const with_hooks = (tmp_path: string, value: Dict) =>
+  session.save_setting("hooks", value).pipe(Effect.provide(cli_layer(tmp_path)))
+
+const hook_event = (tmp_path: string, event: string, payload: Dict, blocking: boolean) =>
+  hooks.run_event(event, payload, null, blocking).pipe(Effect.provide(cli_layer(tmp_path)))
+
+const kill_recorded = (pid_file: string) =>
+  Effect.sync(() => {
+    if (!existsSync(pid_file)) return
+    try {
+      process.kill(Number(readFileSync(pid_file, "utf8").trim()), "SIGKILL")
+    } catch {
+      return
+    }
+  })
+
+it.live("test_pre_and_post_bash_hooks_block_and_record", () =>
+  in_tmp((tmp_path) => {
+    const log_file = join(tmp_path, "hook.log")
+    const pre = "grep -q forbidden && { echo 'blocked by policy' >&2; exit 2; }; exit 0"
+    const post = `cat >> '${log_file}'; echo >> '${log_file}'`
+    const srv = new FakeResponses([
+      [call("bash", 1, { command: "echo forbidden" })],
+      [call("bash", 2, { command: "echo allowed" })],
+      [say("done")]
+    ])
+    const h = make_session(tmp_path, srv.url)
+    return Effect.gen(function*() {
+      yield* session.save_setting("hooks", { pre_bash: [pre], post_bash: [post] })
+      const agent = yield* runtime.Agent.make(h)
+      yield* hooks.attach(agent, h, join(tmp_path, "work"))
+      expect(yield* agent.run()).toBe(0)
+      const outs = transcript(h).filter((i) => i.type === "function_call_output").map((i) => String(i.output))
+      expect(outs[0]).toContain("blocked by hook: blocked by policy")
+      expect(outs[1]!.startsWith("allowed\n[exit 0")).toBe(true)
+      const records = readFileSync(log_file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+      expect(records.some((r) => r.event === "post_bash" && r.command === "echo allowed")).toBe(true)
+    }).pipe(
+      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      Effect.provide(agent_layer(h, srv.client))
+    )
+  }))
+
+const background_hook_returns_at_once = (event: string, blocking: boolean) =>
+  in_tmp((tmp_path) => {
+    const pid_file = join(tmp_path, "hook.pid")
+    return Effect.gen(function*() {
+      yield* with_hooks(tmp_path, { [event]: [{ command: `sleep 30 & echo $! > '${pid_file}'`, timeout_s: 6.0 }] })
+      const started = performance.now()
+      expect(yield* hook_event(tmp_path, event, { command: "echo hi" }, blocking)).toBe(null)
+      expect(performance.now() - started).toBeLessThan(3000)
+    }).pipe(Effect.ensuring(kill_recorded(pid_file)))
+  })
+
+it.live(
+  "test_a_pre_bash_hook_that_starts_a_background_process_returns_at_once",
+  () => background_hook_returns_at_once("pre_bash", true)
+)
+
+it.live(
+  "test_an_observational_hook_that_starts_a_background_process_returns_at_once",
+  () => background_hook_returns_at_once("post_turn", false)
+)
+
+it.live("test_a_blocking_hook_reason_comes_from_stdout_when_stderr_is_silent", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      yield* with_hooks(tmp_path, { pre_bash: [{ command: "echo 'refused on stdout'; exit 1", timeout_s: 5.0 }] })
+      expect(yield* hook_event(tmp_path, "pre_bash", { command: "echo hi" }, true)).toBe("refused on stdout")
+    })
+  ))
+
+it.live("test_a_blocking_hook_that_never_reads_stdin_returns_promptly_with_a_large_event", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      yield* with_hooks(tmp_path, { pre_bash: [{ command: "exit 0", timeout_s: 5.0 }] })
+      const started = performance.now()
+      expect(yield* hook_event(tmp_path, "pre_bash", { command: "x".repeat(1_000_000) }, true)).toBe(null)
+      expect(performance.now() - started).toBeLessThan(3000)
+    })
+  ))
+
+const age = (path: string, days: number) => {
+  const then = new Date(Date.now() - days * 86400 * 1000)
+  utimesSync(path, then, then)
+}
+
+const doctor = (tmp_path: string, env: Record<string, string>) =>
+  run_cli(["doctor"], tmp_path).pipe(Effect.provide(cli_layer(tmp_path, undefined, env)))
+
+it.live("test_doctor_and_gc_run_offline_and_clean_expected_artifacts", () =>
+  in_tmp((tmp_path) => {
+    const home = freehand_home(tmp_path)
+    const old_trash = join(home, "trash", "old-session")
+    mkdirSync(old_trash, { recursive: true })
+    writeFileSync(join(old_trash, "a.txt"), "trash")
+    const orphan_trace = join(home, "trace", "deleted-session")
+    mkdirSync(orphan_trace, { recursive: true })
+    writeFileSync(join(orphan_trace, "blobs.jsonl"), "blob\n")
+    const rotated_log = join(home, "web.log.1")
+    writeFileSync(rotated_log, "old log\n")
+    const stale_snap = join(home, "snapshots", "gone-1234")
+    mkdirSync(stale_snap, { recursive: true })
+    writeFileSync(join(stale_snap, "workdir"), join(tmp_path, "does-not-exist") + "\n")
+    age(old_trash, 40)
+    age(stale_snap, 40)
+    return Effect.gen(function*() {
+      const doc = yield* run_cli(["doctor"], tmp_path)
+      for (const word of ["Freehand", "git", "disk"]) expect(doc.out).toContain(word)
+      const dry = yield* run_cli(["gc", "--dry-run"], tmp_path)
+      expect(dry.rc).toBe(0)
+      expect(dry.out).toContain("would remove")
+      expect([existsSync(old_trash), existsSync(orphan_trace)]).toEqual([true, true])
+      const gc = yield* run_cli(["gc", "--days", "30"], tmp_path)
+      expect(gc.rc).toBe(0)
+      expect(gc.out).toContain("Freed")
+      expect([old_trash, orphan_trace, rotated_log, stale_snap].map((p) => existsSync(p))).toEqual([
+        false,
+        false,
+        false,
+        false
+      ])
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  }))
+
+it.live("test_doctor_redacts_proxy_userinfo", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const { out } = yield* doctor(tmp_path, {
+        HTTPS_PROXY: "http://user:password@proxy.example:8080",
+        HTTP_PROXY: "user:password@plain-proxy.example:8080",
+        ALL_PROXY: "socks5://proxy.example:1080"
+      })
+      expect(out).toContain("HTTPS_PROXY=http://***@proxy.example:8080")
+      expect(out).toContain("HTTP_PROXY=***@plain-proxy.example:8080")
+      expect(out).toContain("ALL_PROXY=socks5://proxy.example:1080")
+      expect(out).not.toContain("user:password")
+    })
+  ))
+
+describe("test_doctor_redacts_a_proxy_password_that_is_not_percent_encoded", () => {
+  for (const secret of ["pa#ss", "pa?ss", "pa/ss", "p@ss", "pa://ss"]) {
+    it.live(secret, () =>
+      in_tmp((tmp_path) =>
+        Effect.gen(function*() {
+          const { out } = yield* doctor(tmp_path, { HTTPS_PROXY: `http://user:${secret}@proxy.example:8080` })
+          expect(out).toContain("HTTPS_PROXY=http://***@proxy.example:8080")
+          expect(out).not.toContain(secret)
+          expect(out).not.toContain("user:")
+        })
+      ))
+  }
+})
+
+it.live("test_doctor_shows_a_malformed_proxy_instead_of_failing", () =>
+  in_tmp((tmp_path) =>
+    Effect.gen(function*() {
+      const ran = yield* doctor(tmp_path, {
+        HTTPS_PROXY: "http://user:password@[::1:8080",
+        NO_PROXY: "localhost,127.0.0.1,.corp.example"
+      })
+      expect([0, 1]).toContain(ran.rc)
+      expect(ran.out).toContain("HTTPS_PROXY=http://***@[::1:8080")
+      expect(ran.out).toContain("NO_PROXY=localhost,127.0.0.1,.corp.example")
+      expect(ran.out).not.toContain("password")
+    })
+  ))
+
+describe("test_gc_retention_starts_when_session_moves_to_trash", () => {
+  it.live("cli", () =>
+    in_tmp((tmp_path) =>
+      Effect.gen(function*() {
+        const folder = yield* session.create(null, { interactive: true })
+        const dest = yield* session.trash(folder)
+        age(dest, 45)
+        expect((yield* run_cli(["gc"], tmp_path)).rc).toBe(0)
+        expect(statSync(dest).isDirectory()).toBe(true)
+        age(join(dest, session.TRASHED_AT), 45)
+        utimesSync(dest, new Date(), new Date())
+        expect((yield* run_cli(["gc"], tmp_path)).rc).toBe(0)
+        expect(existsSync(dest)).toBe(false)
+      }).pipe(Effect.provide(cli_layer(tmp_path)))
+    ))
+})
+
+it.live("test_gc_keeps_a_recent_snapshot_of_a_missing_workdir_and_the_trace_of_a_trashed_session", () =>
+  in_tmp((tmp_path) => {
+    const home = freehand_home(tmp_path)
+    const unmounted = join(home, "snapshots", "usb-1234")
+    mkdirSync(unmounted, { recursive: true })
+    writeFileSync(join(unmounted, "workdir"), join(tmp_path, "Volumes", "usb", "project") + "\n")
+    return Effect.gen(function*() {
+      const folder = yield* session.create(null, { interactive: true })
+      const trace = join(home, "trace", folder.slice(folder.lastIndexOf("/") + 1))
+      mkdirSync(trace, { recursive: true })
+      yield* session.trash(folder)
+      const clash = join(home, "trace", "20261201-000000-abcdef")
+      mkdirSync(clash, { recursive: true })
+      mkdirSync(join(home, "trash", "20261201-000000-abcdef-1764547200"), { recursive: true })
+      expect((yield* run_cli(["gc"], tmp_path)).rc).toBe(0)
+      expect([unmounted, trace, clash].map((p) => statSync(p).isDirectory())).toEqual([true, true, true])
+      age(unmounted, 45)
+      expect((yield* run_cli(["gc"], tmp_path)).rc).toBe(0)
+      expect(existsSync(unmounted)).toBe(false)
+    }).pipe(Effect.provide(cli_layer(tmp_path)))
+  }))
+
+describe("test_trash_keeps_the_session_lock_until_the_folder_has_moved", () => {
+  for (const [id, has_lock_file] of [["ran", true], ["never-ran", false]] as const) {
+    it.live(id, () =>
+      in_tmp((tmp_path) =>
+        Effect.gen(function*() {
+          const folder = yield* session.create(null, { interactive: true })
+          const lock = join(folder, ".state", "session.pid")
+          mkdirSync(join(folder, ".state"), { recursive: true })
+          rmSync(lock, { force: true })
+          if (has_lock_file) writeFileSync(lock, "999999999\n")
+          const held: Array<boolean> = []
+          const real = yield* FileSystem.FileSystem
+          const watched = FileSystem.makeNoop({
+            ...real,
+            rename: (from, to) =>
+              Effect.sync(() => {
+                held.push(existsSync(lock) && readFileSync(lock, "utf8").trim() === String(process.pid))
+              }).pipe(Effect.andThen(real.rename(from, to)))
+          })
+          const moved = yield* session.trash(folder).pipe(Effect.provideService(FileSystem.FileSystem, watched))
+          expect(statSync(moved).isDirectory()).toBe(true)
+          expect(held).toEqual([true])
+        }).pipe(Effect.provide(cli_layer(tmp_path)))
+      ))
+  }
+})
+
+it.live("test_models_catalog_sync_updates_context_window_and_pricing_and_stats", () =>
+  in_tmp((tmp_path) => {
+    const catalog = {
+      acme: {
+        models: {
+          "acme-coder-9": {
+            name: "Acme Coder 9",
+            limit: { context: 512000 },
+            cost: { input: 2.0, output: 8.0, cache_read: 0.2, cache_write: 2.5 }
+          }
+        }
+      }
+    }
+    const client = HttpClient.make((request) =>
+      Effect.sync(() => HttpClientResponse.fromWeb(request, Response.json(catalog)))
+    )
+    return Effect.gen(function*() {
+      const ran = yield* run_cli(["models", "--sync", "--catalog-url", "http://127.0.0.1:9/api.json"], tmp_path)
+      expect(ran.rc).toBe(0)
+      expect(ran.out).toContain("Synced 1")
+      expect(yield* session.context_window("acme-coder-9")).toBe(512000)
+      expect(yield* stats.estimate("acme-coder-9", 1_000_000, 0, 0, 1_000_000)).toBeCloseTo(10.0)
+      expect(yield* stats.estimate("gw-gpt-6-astra", 1_000_000, 0, 0, 0)).toBeCloseTo(10.0)
+    }).pipe(Effect.provide(cli_layer(tmp_path, client)))
+  }))
