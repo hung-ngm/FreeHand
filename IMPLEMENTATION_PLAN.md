@@ -393,7 +393,7 @@ and reports "sign in needed" with the same message.
 
 ### 14: Edited transcript, configuration reload and harness notes
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** an edit to the transcript file is adopted before the next call and reverted with the error shown if the
 service rejects it; invalid configuration produces a harness note instead of a crash; tool-call pairs are repaired.
@@ -409,8 +409,8 @@ service rejects it; invalid configuration produces a harness note instead of a c
 
 **Verify**
 
-- [ ] Passes conformance: an accepted edit; a rejected edit that is reverted; invalid configuration JSON.
-- [ ] Every harness note string is byte-identical to Python's (compare against strings extracted from the original).
+- [x] Passes conformance: an accepted edit; a rejected edit that is reverted; invalid configuration JSON.
+- [x] Every harness note string is byte-identical to Python's (compare against strings extracted from the original).
 
 ### 15: Resume, state and crash recording
 
@@ -432,6 +432,8 @@ recorded with the error status. A session written by either implementation resum
 - [ ] Passes conformance: resume Python to binary; resume binary to Python; a second run on a locked directory; a
       forced crash.
 - [ ] The state file written by the binary is accepted unchanged by the Python runtime.
+- [ ] The resumed-edit half of `test_api_rejected_transcript_edit_restores_last_accepted_context` passes (ticket 14
+      ported its same-run half).
 
 ### 16: Switching provider mid-session
 

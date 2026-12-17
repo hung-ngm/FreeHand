@@ -1,0 +1,90 @@
+{
+ "items": [
+  {
+   "type": "message",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "Summarise your work so far.\n"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "Earlier work, summarised: nothing left to do."
+    }
+   ]
+  },
+  {
+   "type": "reasoning",
+   "id": "rs1",
+   "summary": [],
+   "encrypted_content": "enc1"
+  },
+  {
+   "type": "function_call",
+   "id": "fc_bash_2",
+   "call_id": "call_bash_2",
+   "name": "bash",
+   "arguments": "{\"command\": \"cd \\\"$FREEHAND_SESSION\\\" && cp edited_transcript.json transcript.json\"}"
+  },
+  {
+   "type": "function_call_output",
+   "call_id": "call_bash_2",
+   "output": "[exit 0, <seconds>s]"
+  },
+  {
+   "type": "message",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "[harness] loaded your edited transcript.json (6 -> 2 items; the 3 items of the current turn were appended after them)."
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "[harness] turn 2 | context 1,001 tokens | total in 2,001 (cached 1,800) out 100 | $0.01 | <minutes> min elapsed"
+    }
+   ]
+  },
+  {
+   "type": "reasoning",
+   "id": "rs2",
+   "summary": [],
+   "encrypted_content": "enc2"
+  },
+  {
+   "type": "message",
+   "role": "assistant",
+   "id": "msg3",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "Done with the edited transcript.",
+     "annotations": []
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "[harness] turn 3 | context 1,002 tokens | total in 3,003 (cached 2,700) out 150 | $0.01 | <minutes> min elapsed"
+    }
+   ]
+  }
+ ]
+}

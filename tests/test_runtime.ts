@@ -10,7 +10,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as TestClock from "effect/testing/TestClock"
 import * as runtime from "../src/freehand/runtime/agent.ts"
 import * as providers from "../src/freehand/runtime/providers.ts"
-import { type Dict, float_ } from "../src/freehand/runtime/pycompat.ts"
+import { type Dict, dumps, float_ } from "../src/freehand/runtime/pycompat.ts"
 import { FakeChat } from "./fake_providers.ts"
 import {
   agent_layer,
@@ -23,6 +23,8 @@ import {
   meta,
   run_agent,
   say,
+  send_json,
+  send_sse,
   transcript,
   until
 } from "./fakes.ts"
@@ -286,6 +288,391 @@ it.effect("test_unknown_model_shows_no_cost_and_known_model_uses_builtin_price",
       expect(meta(h2).cost_usd).toBeGreaterThan(0)
     })
   ))
+
+const written = (path: string, content: string) =>
+  `cat > "$FREEHAND_SESSION/${path}" <<'FREEHAND_EDIT'\n${content}\nFREEHAND_EDIT`
+
+const body_of = (request: { readonly body: { readonly _tag: string; readonly body?: unknown } }): Dict =>
+  request.body._tag === "Uint8Array" ? JSON.parse(new TextDecoder().decode(request.body.body as Uint8Array)) : {}
+
+const completed = (id: string, output: ReadonlyArray<Dict>) => ({
+  id,
+  status: "completed",
+  model: "fake",
+  output,
+  usage: { input_tokens: 10, output_tokens: 1 }
+})
+
+const image_into_transcript = (h: string, work: string) => {
+  const t = JSON.parse(readFileSync(join(h, "transcript.json"), "utf8")) as { items: Array<Dict> }
+  const data = readFileSync(join(work, "img.png")).toString("base64")
+  t.items.push({
+    type: "message",
+    role: "user",
+    content: [{ type: "input_image", image_url: "data:image/png;base64," + data }]
+  })
+  return written("transcript.json", JSON.stringify(t))
+}
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+const PNG_MAGIC_ONLY = Uint8Array.from([...PNG_SIGNATURE, ...Array(16).fill(0)])
+
+const approx = (value: number | null, wanted: number, rel: number) =>
+  expect(Math.abs((value ?? Number.NaN) - wanted)).toBeLessThanOrEqual(rel * wanted)
+
+it.effect("test_context_suffix_edit_preserves_prefix_without_reloading_framework", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const compact_and_try_self_edit = () => {
+        const keep = (srv.requests[1]!.input as Array<Dict>).length
+        const t = JSON.parse(readFileSync(join(h, "transcript.json"), "utf8")) as { items: Array<Dict> }
+        const summary = {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Stage two complete; hello.txt verified." }]
+        }
+        t.items = [...t.items.slice(0, keep), summary]
+        const c = JSON.parse(readFileSync(join(h, "config.json"), "utf8")) as Dict
+        Object.assign(c, {
+          model: "replacement-model",
+          reasoning_effort: "low",
+          max_turns: 1,
+          api_base: "http://127.0.0.1:1"
+        })
+        const command = [
+          written("transcript.json", JSON.stringify(t)),
+          "printf 'REPLACEMENT PROMPT' > \"$FREEHAND_SESSION/prompt.md\"",
+          written("config.json", JSON.stringify(c))
+        ].join("\n")
+        return [call("bash", 3, { command })]
+      }
+      const srv = new FakeResponses([
+        [call("bash", 1, { command: "echo hello > hello.txt && cat hello.txt" })],
+        [call("bash", 2, { command: "echo dispensable-stage-two-detail && test -s hello.txt" })],
+        compact_and_try_self_edit,
+        [say("hello.txt verified")]
+      ])
+      const h = make_session(tmp_path, srv.url)
+      const approved_prompt = expected_prompt(h)
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      expect(srv.requests.length).toBe(4)
+      const prefix = srv.requests[1]!.input as Array<Dict>
+      const sent = srv.requests[3]!.input as Array<Dict>
+      expect(sent.slice(0, prefix.length)).toEqual(prefix)
+      expect((sent[prefix.length]!.content as Array<Dict>)[0]!.text).toBe("Stage two complete; hello.txt verified.")
+      expect(sent.some((i) => i.call_id === "call_bash_2")).toBe(false)
+      expect(sent.some((i) => i.type === "function_call_output" && i.call_id === "call_bash_3")).toBe(true)
+      expect(new Set(sent.filter((i) => i.type === "function_call").map((i) => i.call_id))).toEqual(
+        new Set(sent.filter((i) => i.type === "function_call_output").map((i) => i.call_id))
+      )
+      for (const request of srv.requests) {
+        expect(request.instructions).toBe(approved_prompt)
+        expect(request.model).toBe("fake")
+        expect(request.reasoning).toEqual({ effort: "high" })
+      }
+      const m = meta(h)
+      expect(m.status).toBe("done")
+      expect([m.transcript_edits, m.model_calls]).toEqual([1, 4])
+      expect(m.cached_tokens).toBe(3600)
+      expect(m.cost_usd).toBeGreaterThan(0)
+      expect([m.restarts, m.crashes, m.prompt_reloads, m.config_reloads]).toEqual([0, 0, 0, 0])
+      expect(readFileSync(join(tmp_path, "work", "hello.txt"), "utf8")).toBe("hello\n")
+      const detail = readFileSync(join(h, "log", "outputs", "t002_c1.txt"), "utf8")
+      expect(detail).toContain("dispensable-stage-two-detail")
+    })
+  ))
+
+it.effect("test_invalid_transcript_json_keeps_the_previous_context", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeResponses([
+        [call("bash", 1, { command: "echo 'not json' > \"$FREEHAND_SESSION/transcript.json\"" })],
+        [say("ok")]
+      ])
+      const h = make_session(tmp_path, srv.url)
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      const sent = srv.requests[1]!.input as Array<Dict>
+      expect(sent[0]).toEqual((srv.requests[0]!.input as Array<Dict>)[0])
+      expect(developer_texts(sent).some((t) => t.includes("could not be loaded"))).toBe(true)
+      expect(meta(h).status).toBe("done")
+    })
+  ))
+
+it.effect("test_api_rejected_transcript_edit_restores_last_accepted_context", () =>
+  Effect.forEach(["http-400", "response.failed", "error"], (rejection) =>
+    temporary((tmp_path) =>
+      Effect.gen(function*() {
+        const requests: Array<Dict> = []
+        const edit = () => {
+          const t = JSON.parse(readFileSync(join(h, "transcript.json"), "utf8")) as { items: Array<Dict> }
+          const orphan = { type: "function_call_output", call_id: "orphan", output: "invalid edit" }
+          t.items = [...t.items.slice(0, 1), orphan]
+          return written("transcript.json", JSON.stringify(t))
+        }
+        const client = HttpClient.make((request) =>
+          Effect.sync(() => {
+            const body = body_of(request)
+            requests.push(body)
+            const respond = (): Response => {
+              if ((body.input as Array<Dict>).some((i) => i.call_id === "orphan")) {
+                const error = {
+                  code: "validation_error",
+                  message: "No tool call found for function call output with call_id orphan."
+                }
+                if (rejection === "http-400") return send_json(400, { error })
+                if (rejection === "response.failed") {
+                  return send_sse([{ type: rejection, response: { status: "failed", error } }])
+                }
+                return send_sse([{ type: rejection, ...error }])
+              }
+              const output = requests.length === 1 ? [call("bash", 1, { command: edit() })] : [say("recovered")]
+              return send_json(200, completed(`resp${requests.length}`, output))
+            }
+            return HttpClientResponse.fromWeb(request, respond())
+          })
+        )
+        const h = make_session(tmp_path, "http://127.0.0.1:9", { max_turns: 4 })
+        expect(yield* run_agent(h, client)).toBe(0)
+        expect(requests.length).toBe(3)
+        expect((requests[2]!.input as Array<Dict>)[0]).toEqual((requests[0]!.input as Array<Dict>)[0])
+        expect(transcript(h).some((i) => i.call_id === "orphan")).toBe(false)
+        const notes = developer_texts(requests[2]!.input as Array<Dict>)
+        expect(notes.some((t) => t.includes("last accepted transcript was restored"))).toBe(true)
+        const m = meta(h)
+        expect([m.status, m.model_calls, m.bash_calls, m.transcript_edit_pending]).toEqual(["done", 2, 1, false])
+        expect(journal(h).filter((item) => item.kind === "transcript_revert").length).toBe(1)
+        expect(readFileSync(join(h, "log", "harness.log"), "utf8")).not.toContain("; retrying in ")
+      })
+    )))
+
+it.effect("a tool call the API finds without a result gets an error result and the run goes on", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const requests: Array<Dict> = []
+      const dangling = () => {
+        const t = JSON.parse(readFileSync(join(h, "transcript.json"), "utf8")) as { items: Array<Dict> }
+        t.items = [...t.items.slice(0, 1), call("bash", 9, { command: "true" })]
+        return written("transcript.json", JSON.stringify(t))
+      }
+      const unpaired = {
+        error: { type: "invalid_request_error", message: "No tool output found for function call call_bash_9." }
+      }
+      const client = HttpClient.make((request) =>
+        Effect.sync(() => {
+          requests.push(body_of(request))
+          const n = requests.length
+          const output = n === 1
+            ? [call("bash", 1, { command: dangling() })]
+            : n === 2
+            ? [call("bash", 2, { command: "true" })]
+            : [say("done")]
+          const response = n === 3 ? send_json(400, unpaired) : send_json(200, completed(`resp${n}`, output))
+          return HttpClientResponse.fromWeb(request, response)
+        })
+      )
+      const h = make_session(tmp_path, "http://127.0.0.1:9")
+      expect(yield* run_agent(h, client)).toBe(0)
+      expect(requests.length).toBe(4)
+      const sent = requests[3]!.input as Array<Dict>
+      expect(sent.filter((i) => i.call_id === "call_bash_9").map((i) => [i.type, i.output ?? null])).toEqual([
+        ["function_call", null],
+        ["function_call_output", runtime.NO_RESULT]
+      ])
+      expect(developer_texts(sent)).toContain(
+        "[harness] 1 tool call(s) had no result because the agent process stopped before they returned; " +
+          "each got an error result. Re-run them if still needed."
+      )
+      expect(journal(h).filter((e) => e.kind === "tool_result_repair").map((e) => e.added)).toEqual([1])
+      expect(meta(h).status).toBe("done")
+    })
+  ))
+
+it.effect("test_the_model_views_an_image_by_adding_it_to_the_transcript", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const srv = new FakeResponses([
+        () => [call("bash", 1, { command: image_into_transcript(h, join(tmp_path, "work")) })],
+        [say("seen")]
+      ])
+      const h = make_session(tmp_path, srv.url)
+      writeFileSync(join(tmp_path, "work", "img.png"), PNG_MAGIC_ONLY)
+      expect(yield* run_agent(h, srv.client)).toBe(0)
+      const parts = (srv.requests[1]!.input as Array<Dict>).filter((i) => Array.isArray(i.content)).flatMap((i) =>
+        i.content as Array<Dict>
+      )
+      expect(parts.some((c) =>
+        c.type === "input_image" && (c.image_url as string).startsWith("data:image/png;base64,")
+      )).toBe(true)
+      expect([meta(h).transcript_edits, meta(h).status]).toEqual([1, "done"])
+      const edits = journal(h).filter((e) => e.kind === "transcript_edit")
+      expect(edits.map((e) => e.viewed)).toEqual([[{ kb: 0, w: 0, h: 0 }]])
+    })
+  ))
+
+it.effect("test_image_rejected_by_the_api_is_dropped_instead_of_killing_the_run", () =>
+  temporary((tmp_path) =>
+    Effect.gen(function*() {
+      const state = { rejected: 0, asked: false }
+      const work = join(tmp_path, "work")
+      const client = HttpClient.make((request) =>
+        Effect.sync(() => {
+          const body = body_of(request)
+          const has_image = (body.input as Array<Dict>).filter((i) => Array.isArray(i.content)).some((i) =>
+            (i.content as Array<Dict>).some((c) => c.type === "input_image")
+          )
+          if (has_image) {
+            state.rejected += 1
+            return HttpClientResponse.fromWeb(
+              request,
+              send_json(400, {
+                error: {
+                  message: "The image data you provided does not represent a valid image.",
+                  code: "invalid_value"
+                }
+              })
+            )
+          }
+          const out = state.asked ? [say("recovered")] : [{
+            type: "function_call",
+            id: "fc1",
+            call_id: "c1",
+            name: "bash",
+            arguments: JSON.stringify({ command: image_into_transcript(h, work) })
+          }]
+          state.asked = true
+          return HttpClientResponse.fromWeb(request, send_json(200, completed("r", out)))
+        })
+      )
+      const h = make_session(tmp_path, "http://127.0.0.1:9")
+      writeFileSync(join(work, "img.png"), PNG_MAGIC_ONLY)
+      expect(yield* run_agent(h, client)).toBe(0)
+      expect(state.rejected).toBe(1)
+      const parts = transcript(h).filter((i) => Array.isArray(i.content)).flatMap((i) => i.content as Array<Dict>)
+      expect(parts.filter((c) => c.type === "input_image")).toEqual([])
+      expect(parts.some((c) => String(c.text ?? "").includes("rejected your edited transcript"))).toBe(true)
+      expect(meta(h).status).toBe("done")
+    })
+  ))
+
+it("test_the_context_estimate_after_an_edit_counts_images_not_their_bytes", () => {
+  const text = [{ type: "message", role: "user", content: [{ type: "input_text", text: "x".repeat(4000) }] }]
+  const image = {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_image", image_url: "data:image/png;base64," + "A".repeat(1_000_000) }]
+  }
+  expect(runtime.text_size([...text, image])[1]).toBe(1)
+  expect(runtime.text_size([...text, image])[0]).toBeLessThan(5000)
+  const [est, i0, i1] = runtime.estimate_tokens(10_000, text, [...text, image])
+  approx(est, 10_000 + runtime.IMAGE_TOKENS_EST, 0.05)
+  expect([i0, i1]).toEqual([0, 1])
+  const [back] = runtime.estimate_tokens(10_000 + runtime.IMAGE_TOKENS_EST, [...text, image], text)
+  approx(back, 10_000, 0.05)
+})
+
+it.effect("test_a_second_edit_before_the_next_request_starts_from_the_first_edits_estimate", () =>
+  temporary((tmp_path) => {
+    const h = join(tmp_path, "s")
+    return Effect.gen(function*() {
+      const agent = yield* runtime.Agent.make(h)
+      yield* agent.start()
+      const text = { type: "message", role: "user", content: [{ type: "input_text", text: "x".repeat(4000) }] }
+      const image = {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_image", image_url: "data:image/png;base64," + "A".repeat(200_000) }]
+      }
+      agent.items = [text]
+      yield* agent.save_transcript()
+      agent.meta.last_context_tokens = 10_000
+      const seen: Array<Dict> = []
+      agent.observer = (kind, data) => {
+        if (kind === "transcript_edit") seen.push(data)
+      }
+      for (const items of [[text, image, image], [text]]) {
+        writeFileSync(join(h, "transcript.json"), JSON.stringify({ items }))
+        yield* agent.load_transcript_if_edited()
+        yield* agent.save_transcript()
+      }
+      const [first, second] = seen
+      expect([first!.images_before, first!.images_after]).toEqual([0, 2])
+      approx(first!.tokens_after_est as number, 10_000 + 2 * runtime.IMAGE_TOKENS_EST, 0.05)
+      expect(second!.tokens_before).toBe(first!.tokens_after_est)
+      approx(second!.tokens_after_est as number, 10_000, 0.05)
+    }).pipe(Effect.provide(agent_layer(h, new FakeResponses([]).client)))
+  }))
+
+it("test_an_edit_counts_as_viewing_images_only_when_it_adds_images_and_nothing_else", () => {
+  const b64 = (bytes: ReadonlyArray<number>) => Buffer.from(bytes).toString("base64")
+  const be32 = (n: number) => [n >>> 24, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]
+  const png = b64([
+    ...PNG_SIGNATURE,
+    0,
+    0,
+    0,
+    13,
+    ...Buffer.from("IHDR"),
+    ...be32(1400),
+    ...be32(954),
+    ...Array(64).fill(0)
+  ])
+  const old_png = b64([...PNG_SIGNATURE, ...Array(64).fill(1)])
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: png } }
+  const shown = { type: "image", source: { type: "base64", media_type: "image/png", data: old_png } }
+  const before: Array<Dict> = [
+    { role: "user", content: "look at my screenshots" },
+    { role: "assistant", content: [{ type: "text", text: "ok" }] },
+    { role: "user", content: [{ type: "text", text: "earlier" }, shown] }
+  ]
+  const labelled: Array<Dict> = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "look at my screenshots" },
+        { type: "text", text: "[screenshots attached]" },
+        image,
+        image
+      ]
+    },
+    ...before.slice(1)
+  ]
+  const size = { kb: 0, w: 1400, h: 954 }
+  expect(runtime.viewed_images(before, labelled)).toEqual([size, size])
+  const swapped = [...before.slice(0, 2), { role: "user", content: [{ type: "text", text: "earlier" }, image] }]
+  expect(runtime.viewed_images(before, swapped)).toEqual([size])
+  const appended = [...before, {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_image", image_url: "data:image/png;base64," + png }]
+  }]
+  expect(runtime.viewed_images(before, appended)).toEqual([size])
+  expect(runtime.viewed_images(labelled, before)).toBeNull()
+  expect(runtime.viewed_images(before, [before[0]!, ...labelled.slice(1, 2), ...before.slice(2)])).toBeNull()
+  expect(runtime.viewed_images(before, [{ role: "user", content: "rewritten" }, ...before.slice(1), appended.at(-1)!]))
+    .toBeNull()
+  expect(runtime.viewed_images(before, [...before.slice(1), appended.at(-1)!])).toBeNull()
+})
+
+it("an image's size and dimensions are read from its header as Python reads them", () => {
+  const payloads = [
+    "data:image/gif;base64,R0lGODlhLAHIAAAAAAAAAAAA",
+    "/9j/4AAQAAAAAAAAAAAAAAAAAAD/wAARCAHgAoAAAAAAAAAAAAAAAAA=",
+    "R0lGODdhBQ==",
+    "A".repeat(5000),
+    "not*base64",
+    "data:image/png;base64,QQ",
+    "é".repeat(8)
+  ]
+  expect(payloads.map((p) => dumps(runtime.image_size(p)))).toEqual([
+    "{\"kb\": 0, \"w\": 300, \"h\": 200}",
+    "{\"kb\": 0, \"h\": 480, \"w\": 640}",
+    "{\"kb\": 0, \"w\": 5, \"h\": 0}",
+    "{\"kb\": 3}",
+    "{\"kb\": 0}",
+    "{\"kb\": 0}",
+    "{\"kb\": 0}"
+  ])
+})
 
 it.effect("test_bash_timeout_kills_process_group", () =>
   temporary((tmp_path) =>

@@ -1,4 +1,4 @@
-import { type Dict, path_join, pure_path, unported } from "./pycompat.ts"
+import { type Dict, path_join, pure_path } from "./pycompat.ts"
 
 export const HOLE = "<items>"
 
@@ -48,7 +48,7 @@ export class Trace {
     return
   }
 
-  edit(_turn: number, _when: string, _old: ReadonlyArray<Dict>, _new: ReadonlyArray<Dict>): never {
-    return unported(19, "the call trace of a context edit")
+  edit(_turn: number, _when: string, _old: ReadonlyArray<Dict>, _new: ReadonlyArray<Dict>): void {
+    return
   }
 }

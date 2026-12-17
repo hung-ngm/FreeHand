@@ -1,0 +1,24 @@
+{
+ "items": [
+  {
+   "type": "message",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "Say hello.\n"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "[harness] config.json is not valid JSON (Expecting ',' delimiter: line 3 column 2 (char 20)); the previous settings stay in effect."
+    }
+   ]
+  }
+ ]
+}

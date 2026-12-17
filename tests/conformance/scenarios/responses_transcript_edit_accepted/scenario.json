@@ -1,0 +1,11 @@
+{
+ "provider": "responses",
+ "script": [
+  [{"type": "function_call", "id": "fc_bash_1", "call_id": "call_bash_1", "name": "bash",
+    "arguments": "{\"command\": \"echo 'not json' > \\\"$FREEHAND_SESSION/transcript.json\\\"\"}"}],
+  [{"type": "function_call", "id": "fc_bash_2", "call_id": "call_bash_2", "name": "bash",
+    "arguments": "{\"command\": \"cd \\\"$FREEHAND_SESSION\\\" && cp edited_transcript.json transcript.json\"}"}],
+  [{"type": "message", "id": "msg3", "role": "assistant", "status": "completed",
+    "content": [{"type": "output_text", "text": "Done with the edited transcript.", "annotations": []}]}]
+ ]
+}

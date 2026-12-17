@@ -34,8 +34,10 @@ import * as _trace from "./calltrace.ts"
 import * as _compaction from "./compaction.ts"
 import * as _providers from "./providers.ts"
 import {
+  b64decode,
   type Dict,
   dict_of,
+  dict_set,
   dict_update,
   dumps,
   environ,
@@ -47,21 +49,25 @@ import {
   getenv,
   getpwuid,
   group_thousands,
+  int_from_bytes,
   is_number,
   isDict,
   json_error,
   json_prefix,
   loads,
+  loads_utf8,
   path_join,
   pure_path,
   py_eq,
   py_error,
   py_float,
   py_head,
+  py_in,
   py_int,
   py_iter,
   py_len,
   py_or,
+  py_repr,
   py_str,
   py_strip,
   py_tail,
@@ -381,6 +387,8 @@ export const write_json = (path: string, data: unknown): Effect.Effect<Uint8Arra
 
 const RUNTIME_DIR = import.meta.dirname
 
+const exception_str = (exc: unknown): string => (exc instanceof Error ? exc.message : py_str(exc))
+
 const by_parts = (a: ReadonlyArray<string>, b: ReadonlyArray<string>): number => {
   for (let i = 0; i < Math.min(a.length, b.length); i++) {
     if (a[i] !== b[i]) return a[i]! < b[i]! ? -1 : 1
@@ -465,6 +473,137 @@ export const invalid_arguments = (name: unknown, args: unknown): string | null =
     return "bash: timeout_s must be a number of seconds; nothing was run"
   }
   return null
+}
+
+export const IMAGE_TOKENS_EST = 1500
+
+const IMAGE_TYPES: ReadonlyArray<unknown> = ["input_image", "image", "image_url"]
+const TEXT_TYPES: ReadonlyArray<unknown> = [null, "text", "input_text", "output_text"]
+const VIEW_LABEL_CHARS = 400
+
+export const text_size = (value: unknown): readonly [number, number] => {
+  let images = 0
+  const strip = (v: unknown): unknown => {
+    if (isDict(v)) {
+      if (py_in(field(v, "type"), IMAGE_TYPES)) {
+        images += 1
+        return { type: field(v, "type") }
+      }
+      const out: Dict = {}
+      for (const [k, x] of Object.entries(v)) dict_set(out, k, strip(x))
+      return out
+    }
+    if (Array.isArray(v)) return v.map(strip)
+    return v
+  }
+  return [py_len(dumps(strip(value), { ensure_ascii: false })), images] as const
+}
+
+export const estimate_tokens = (
+  t0: number,
+  before: ReadonlyArray<unknown>,
+  after: ReadonlyArray<unknown>
+): readonly [number | null, number, number] => {
+  const [b, bi] = text_size(before)
+  const [a, ai] = text_size(after)
+  if (!t0 || !b) return [null, bi, ai] as const
+  const text = Math.max(t0 - bi * IMAGE_TOKENS_EST, 0)
+  return [round_(text * a / b + ai * IMAGE_TOKENS_EST, 0), bi, ai] as const
+}
+
+export const image_payload = (part: Dict): string => {
+  if (field(part, "type") === "image") {
+    const src = dict_of(py_or(field(part, "source"), {}))
+    return py_str(py_or(py_or(field(src, "data"), field(src, "url")), ""))
+  }
+  const url = field(part, "image_url")
+  return py_str(py_or(isDict(url) ? field(url, "url") : url, ""))
+}
+
+export const image_size = (payload: string): Dict => {
+  let b64 = payload
+  if (payload.startsWith("data:")) {
+    const at = payload.indexOf("base64,")
+    if (at < 0) throw py_error("IndexError", "list index out of range")
+    b64 = payload.slice(at + "base64,".length)
+  }
+  const out: Dict = { kb: Math.floor(Math.floor(py_len(b64) * 3 / 4) / 1024) }
+  const prefix = py_head(b64, 87_384)
+  const head = b64decode(prefix + "=".repeat((4 - (py_len(prefix) % 4)) % 4))
+  if (head === null) return out
+  const starts = (magic: ReadonlyArray<number>) => magic.every((byte, i) => head[i] === byte)
+  if (starts([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) && head.length >= 24) {
+    out.w = int_from_bytes(head.subarray(16, 20), "big")
+    out.h = int_from_bytes(head.subarray(20, 24), "big")
+  } else if (starts([...utf8_encode("GIF87a")]) || starts([...utf8_encode("GIF89a")])) {
+    out.w = int_from_bytes(head.subarray(6, 8), "little")
+    out.h = int_from_bytes(head.subarray(8, 10), "little")
+  } else if (starts([0xff, 0xd8, 0xff])) {
+    let i = 2
+    while (i + 9 < head.length && head[i] === 0xff) {
+      const marker = head[i + 1]!
+      const length = int_from_bytes(head.subarray(i + 2, i + 4), "big")
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        out.h = int_from_bytes(head.subarray(i + 5, i + 7), "big")
+        out.w = int_from_bytes(head.subarray(i + 7, i + 9), "big")
+        break
+      }
+      i += 2 + length
+    }
+  }
+  return out
+}
+
+type EditToken = readonly [string, string]
+
+const _edit_tokens = (value: unknown, out: Array<EditToken>): void => {
+  if (typeof value === "string") {
+    out.push(["t", value])
+  } else if (Array.isArray(value)) {
+    for (const v of value) _edit_tokens(v, out)
+  } else if (isDict(value)) {
+    if (py_in(field(value, "type"), IMAGE_TYPES)) {
+      out.push(["i", image_payload(value)])
+    } else if (
+      py_in(field(value, "type"), TEXT_TYPES) && typeof field(value, "text") === "string" &&
+      !Object.hasOwn(value, "content")
+    ) {
+      out.push(["t", value.text as string])
+    } else {
+      const own: Dict = {}
+      for (const [k, v] of Object.entries(value)) if (k !== "content") dict_set(own, k, v)
+      const user = field(own, "role") === "user" && py_in(field(own, "type"), [null, "message"])
+      out.push([user ? "u" : "o", dumps(own, { sort_keys: true, ensure_ascii: false })])
+      _edit_tokens(field(value, "content"), out)
+    }
+  } else if (value !== null && value !== undefined) {
+    out.push(["o", dumps(value)])
+  }
+}
+
+export const viewed_images = (before: ReadonlyArray<unknown>, after: ReadonlyArray<unknown>): Array<Dict> | null => {
+  const a: Array<EditToken> = []
+  const b: Array<EditToken> = []
+  _edit_tokens(before, a)
+  _edit_tokens(after, b)
+  const had = new Set(a.filter(([k]) => k === "i").map(([, d]) => d))
+  const added = b.filter(([k, d]) => k === "i" && !had.has(d)).map(([, d]) => d)
+  if (added.length === 0) return null
+  const rest_a = a.filter(([k]) => k !== "i")
+  const rest_b = b.filter(([k]) => k !== "i")
+  let i = 0
+  let label = 0
+  for (const t of rest_b) {
+    if (i < rest_a.length && t[0] === rest_a[i]![0] && t[1] === rest_a[i]![1]) {
+      i += 1
+    } else if (t[0] === "t") {
+      label += py_len(t[1])
+    } else if (t[0] !== "u") {
+      return null
+    }
+  }
+  if (i < rest_a.length || label > VIEW_LABEL_CHARS) return null
+  return added.map(image_size)
 }
 
 export const truncate_middle = (text: string, limit: number, full_path: string | null): string => {
@@ -945,7 +1084,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       const raw = (yield* read_optional(p)) ?? (yield* write_json(p, DEFAULT_CONFIG))
       let data: Dict
       try {
-        const parsed = loads(utf8_decode(raw))
+        const parsed = loads_utf8(raw)
         if (!isDict(parsed)) throw new Error("config.json must be a JSON object")
         _compaction.validate(field(parsed, "compaction"))
         if (Object.hasOwn(parsed, "progress_updates") && typeof parsed.progress_updates !== "boolean") {
@@ -953,7 +1092,10 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         }
         data = parsed
       } catch (exc) {
-        return unported(14, `a config.json that is not valid (${exc instanceof Error ? exc.message : String(exc)})`)
+        this.notes.push(
+          `[harness] config.json is not valid JSON (${exception_str(exc)}); the previous settings stay in effect.`
+        )
+        return
       }
       const cfg: Dict = { ...DEFAULT_CONFIG }
       dict_update(cfg, data)
@@ -990,23 +1132,49 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     }
   }
 
-  handle_refusal(resp: Dict): string | null {
-    let details = field(resp, "refusal")
-    const output = field(resp, "output")
-    if (details === null && Array.isArray(output)) {
-      for (const item of output) {
-        const entry = dict_of(item)
-        if (
-          field(entry, "type") === "message" &&
-          py_iter(py_or(field(entry, "content"), [])).some((part) => field(dict_of(part), "type") === "refusal")
-        ) {
-          details = { type: "refusal" }
-          break
+  repair_tool_pairs(): Effect.Effect<number, never, FileSystem.FileSystem | Digest.Digest> {
+    return Effect.gen({ self: this }, function*() {
+      const added = this.provider.pair_calls(this.items, NO_RESULT)
+      if (added) {
+        this.notes.push(
+          `[harness] ${added} tool call(s) had no result because the agent process stopped ` +
+            "before they returned; each got an error result. Re-run them if still needed."
+        )
+        yield* this.journal("tool_result_repair", { added })
+        yield* this.save_transcript()
+        yield* this.save_meta()
+      }
+      return added
+    })
+  }
+
+  handle_refusal(resp: Dict): Effect.Effect<string | null, never, FileSystem.FileSystem | Stdio.Stdio> {
+    return Effect.gen({ self: this }, function*() {
+      let details = field(resp, "refusal")
+      const output = field(resp, "output")
+      if (details === null && Array.isArray(output)) {
+        for (const item of output) {
+          const entry = dict_of(item)
+          if (
+            field(entry, "type") === "message" &&
+            py_iter(py_or(field(entry, "content"), [])).some((part) => field(dict_of(part), "type") === "refusal")
+          ) {
+            details = { type: "refusal" }
+            break
+          }
         }
       }
-    }
-    if (details === null) return null
-    return unported(14, "a response that the model's safety classifier refused")
+      if (details === null) return null
+      const category = isDict(details) ? field(details, "category") : null
+      const discarded_blocks = py_iter(py_or(output, [])).length
+      yield* this.journal("refusal", { details, discarded_blocks })
+      this.trace.note(this._req, "refusal", { category, discarded_blocks })
+      yield* this.log(
+        `classifier refusal [${py_str(py_or(category, "unknown"))}] on ${py_str(field(this.cfg, "model"))}: stopped`
+      )
+      return "the model's safety classifier declined this turn" + (truthy(category) ? ` (${py_str(category)})` : "") +
+        "; nothing from that response was kept or run"
+    })
   }
 
   save_transcript(good = true): Effect.Effect<void, never, FileSystem.FileSystem | Digest.Digest> {
@@ -1031,8 +1199,63 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
     return Effect.gen({ self: this }, function*() {
       const raw = yield* read_optional(path_join(this.h, "transcript.json"))
       if (raw === null) return
-      if ((yield* sha(raw)) === this.transcript_sha) return
-      return unported(14, `adopting an edited transcript.json (${when})`)
+      const digest = yield* sha(raw)
+      if (digest === this.transcript_sha) return
+      const tail = this.items.slice(this.saved_len)
+      let items: Array<Dict>
+      try {
+        const data = loads_utf8(raw)
+        if (isDict(data) && !Object.hasOwn(data, "items")) throw py_error("KeyError", py_repr("items"))
+        const loaded = isDict(data) ? data.items : data
+        if (!Array.isArray(loaded) || !loaded.every(isDict)) throw new Error("expected {\"items\": [ {...}, ... ]}")
+        items = loaded
+      } catch (exc) {
+        this.notes.push(
+          `[harness] transcript.json was edited but could not be loaded (${exception_str(exc)}); ` +
+            "the previous transcript is used."
+        )
+        this.transcript_sha = digest
+        return
+      }
+      const before = this.saved_len
+      const old = this.items.slice(0, before)
+      this.trace.edit(this.meta.turn as number, when, old, items)
+      this.items = [...items, ...tail]
+      this.transcript_sha = digest
+      this.edited_pending = true
+      this.meta.transcript_edits = (this.meta.transcript_edits as number) + 1
+      const kept = tail.length > 0 ? `; the ${tail.length} items of the current turn were appended after them` : ""
+      this.notes.push(`[harness] loaded your edited transcript.json (${before} -> ${items.length} items${kept}).`)
+      const t0 = this.context_est || py_int(py_or(field(this.meta, "last_context_tokens"), 0))
+      const [t1, i0, i1] = estimate_tokens(t0, old, items)
+      this.context_est = t1
+      const viewed = when !== "between turns" ? viewed_images(old, items) : null
+      const tokens_before = t0 || null
+      yield* this.journal("transcript_edit", {
+        when,
+        items_before: before,
+        items_after: items.length,
+        tail: tail.length,
+        bytes_before: this.saved_bytes,
+        bytes_after: raw.length,
+        tokens_before,
+        tokens_after_est: t1,
+        images_before: i0,
+        images_after: i1,
+        viewed
+      })
+      this.observe("transcript_edit", {
+        when,
+        before,
+        after: items.length,
+        bytes_before: this.saved_bytes,
+        bytes_after: raw.length,
+        tokens_before,
+        tokens_after_est: t1,
+        images_before: i0,
+        images_after: i1,
+        viewed
+      })
     })
   }
 
@@ -1542,6 +1765,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       this.meta.src_hash = yield* Bun.isStandaloneExecutable
         ? Effect.flatMap(fs.readFile(process.execPath).pipe(Effect.orDie), sha)
         : src_hash(RUNTIME_DIR)
+      if (resumed) yield* this.repair_tool_pairs()
       return resumed
     })
   }
@@ -1616,13 +1840,22 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
       const last_good = path_join(this.state_dir, "transcript.last_good.json")
       if (
         this.edited_pending && exc.rejects_transcript_edit() &&
-        (yield* fs.exists(last_good).pipe(Effect.orElseSucceed(() => false)))
+        Option.getOrUndefined(yield* Effect.option(fs.stat(last_good)))?.type === "File"
       ) {
-        return unported(14, "restoring the last accepted transcript after the API rejected an edit")
+        const raw = yield* fs.readFile(last_good).pipe(Effect.orDie)
+        this.items = dict_of(loads(read_text(raw))).items as Array<Dict>
+        const reason = exc.status === 400 || exc.status === 422 ? `HTTP ${exc.status}` : "stream validation"
+        this.append_note(
+          `[harness] the API rejected your edited transcript (${reason}); ` +
+            `the last accepted transcript was restored. Error: ${py_head(exc.body, 1500)}`
+        )
+        yield* this.journal("transcript_revert", { error: py_head(exc.body, 1500) })
+        this.edited_pending = false
+        yield* this.save_transcript()
+        yield* this.save_meta()
+        return null
       }
-      if (exc.status === 400 && UNPAIRED.test(exc.body) && this.provider.pair_calls(this.items, NO_RESULT)) {
-        return unported(14, "repairing tool calls left without a result")
-      }
+      if (exc.status === 400 && UNPAIRED.test(exc.body) && (yield* this.repair_tool_pairs())) return null
       const image_rejected = (
         (exc.status === 400 || exc.status === 422) &&
         (/\b(?:image|vision|multimodal)\b/i.test(exc.body) || image_input_error(exc.body))
@@ -1703,7 +1936,12 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         if (truthy(field(resp, "_steered"))) yield* this.steered([...(resp._steered as ReadonlyArray<string>)])
         yield* this.account(resp)
         if (checkpoint !== null) this.meta.compaction_usage = { ...checkpoint, tokens: m.last_context_tokens }
-        this.handle_refusal(resp)
+        const refused = yield* this.handle_refusal(resp)
+        if (refused) {
+          yield* this.save_transcript()
+          yield* this.save_meta()
+          return ["stopped_refusal", refused] as const
+        }
         const keep_reasoning = truthy(field(this.cfg, "keep_reasoning_items", true))
         const [new_items, calls, reply] = this.provider.digest(resp, keep_reasoning)
         if (calls.length === 0 && !py_strip(reply) && field(resp, "status") !== "incomplete") {

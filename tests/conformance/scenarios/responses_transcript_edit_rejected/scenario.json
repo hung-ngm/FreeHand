@@ -1,0 +1,11 @@
+{
+ "provider": "responses",
+ "script": [
+  [{"type": "function_call", "id": "fc_bash_1", "call_id": "call_bash_1", "name": "bash",
+    "arguments": "{\"command\": \"cd \\\"$FREEHAND_SESSION\\\" && cp orphan_transcript.json transcript.json\"}"}],
+  ["error", 400, {"error": {"code": "validation_error",
+                            "message": "No tool call found for function call output with call_id orphan."}}],
+  [{"type": "message", "id": "msg2", "role": "assistant", "status": "completed",
+    "content": [{"type": "output_text", "text": "Recovered from the rejected edit.", "annotations": []}]}]
+ ]
+}

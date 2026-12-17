@@ -3,14 +3,17 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { DEFAULT_CONFIG, tool_specs } from "../src/freehand/runtime/agent.ts"
 import {
+  b64decode,
   dumps,
   float_,
   format_fixed,
   group_thousands,
   loads,
+  loads_utf8,
   py_repr,
   read_text,
-  round_
+  round_,
+  utf8_error
 } from "../src/freehand/runtime/pycompat.ts"
 
 const python = JSON.parse(readFileSync(join(import.meta.dirname, "fixtures", "python_json.json"), "utf8"))
@@ -124,5 +127,60 @@ describe("text matches Python", () => {
   it("read_text translates newlines and keeps a byte order mark", () => {
     const raw = new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode("a\r\nb\rc\n")])
     expect(read_text(raw)).toBe("﻿a\nb\nc\n")
+  })
+})
+
+describe("decoding matches Python", () => {
+  it("names the first byte that is not UTF-8 the way UnicodeDecodeError does", () => {
+    const cases: ReadonlyArray<readonly [ReadonlyArray<number>, string | null]> = [
+      [[0x68, 0xc3, 0xa9, 0x6c, 0x6c, 0x6f], null],
+      [[0x61, 0x80], "'utf-8' codec can't decode byte 0x80 in position 1: invalid start byte"],
+      [[0xe2, 0x82], "'utf-8' codec can't decode bytes in position 0-1: unexpected end of data"],
+      [[0xe0, 0x80, 0x80], "'utf-8' codec can't decode byte 0xe0 in position 0: invalid continuation byte"],
+      [[0xf0, 0x9f, 0x98, 0x41], "'utf-8' codec can't decode bytes in position 0-2: invalid continuation byte"],
+      [[0xed, 0xa0, 0x80], "'utf-8' codec can't decode byte 0xed in position 0: invalid continuation byte"],
+      [[0xc3], "'utf-8' codec can't decode byte 0xc3 in position 0: unexpected end of data"],
+      [[0xf4, 0x90, 0x80, 0x80], "'utf-8' codec can't decode byte 0xf4 in position 0: invalid continuation byte"],
+      [[0x6f, 0x6b, 0xf5], "'utf-8' codec can't decode byte 0xf5 in position 2: invalid start byte"]
+    ]
+    expect(cases.map(([bytes]) => utf8_error(Uint8Array.from(bytes)))).toEqual(cases.map(([, message]) => message))
+  })
+
+  it("loads UTF-8 JSON with the error json.loads gives", () => {
+    const failure = (raw: Uint8Array) => {
+      try {
+        return loads_utf8(raw)
+      } catch (error) {
+        return [(error as Error).name, (error as Error).message]
+      }
+    }
+    const text = (value: string) => new TextEncoder().encode(value)
+    expect(failure(text("not json"))).toEqual(["JSONDecodeError", "Expecting value: line 1 column 1 (char 0)"])
+    expect(failure(text("﻿{}"))).toEqual([
+      "JSONDecodeError",
+      "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)"
+    ])
+    expect(failure(Uint8Array.from([0x5b, 0xff, 0x5d]))).toEqual([
+      "UnicodeDecodeError",
+      "'utf-8' codec can't decode byte 0xff in position 1: invalid start byte"
+    ])
+    expect(failure(text("[1, 2]"))).toEqual([1, 2])
+  })
+
+  it("decodes base64 as b64decode does, skipping what is not base64", () => {
+    const decoded = (text: string) => {
+      const bytes = b64decode(text)
+      return bytes === null ? null : [...bytes]
+    }
+    expect(["QUJD", "QU JD\n", "QQ==", "QQ==QQ==", "QQ", "Q", "QQ=", "é"].map(decoded)).toEqual([
+      [65, 66, 67],
+      [65, 66, 67],
+      [65],
+      [65, 4, 16],
+      null,
+      null,
+      null,
+      null
+    ])
   })
 })

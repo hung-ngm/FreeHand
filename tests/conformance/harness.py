@@ -51,7 +51,9 @@ def run(name: str, impl: str, tmp: Path) -> dict[str, str]:
     auth = FakeAuth() if "sign_in" in spec else None
     env = dict(spec.get("env", {}))
     if auth:
-        signed_in_store(tmp / "home" / ".freehand", **spec["sign_in"])
+        sign_in = dict(spec["sign_in"])
+        auth.refresh_error = sign_in.pop("refresh_error", None)
+        signed_in_store(tmp / "home" / ".freehand", **sign_in)
         env["FREEHAND_AUTH_BASE"] = auth.url
     try:
         session = prepare(scenario / "session", tmp, server.url)

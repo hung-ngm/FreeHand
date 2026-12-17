@@ -1,0 +1,7 @@
+{
+ "items": [
+  {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Summarise your work so far.\n"}]},
+  {"type": "message", "role": "assistant",
+   "content": [{"type": "output_text", "text": "Earlier work, summarised: nothing left to do."}]}
+ ]
+}

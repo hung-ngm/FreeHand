@@ -413,6 +413,74 @@ const lenient = new TextDecoder("utf-8", { ignoreBOM: true })
 export const utf8_decode = (bytes: Uint8Array, errors: "strict" | "replace" = "strict"): string =>
   (errors === "strict" ? strict : lenient).decode(bytes)
 
+export const utf8_error = (bytes: Uint8Array): string | null => {
+  const fail = (start: number, end: number, reason: string): string =>
+    end === start + 1
+      ? `'utf-8' codec can't decode byte 0x${bytes[start]!.toString(16).padStart(2, "0")} in position ${start}: ` +
+        reason
+      : `'utf-8' codec can't decode bytes in position ${start}-${end - 1}: ${reason}`
+  let i = 0
+  while (i < bytes.length) {
+    const lead = bytes[i]!
+    if (lead < 0x80) {
+      i += 1
+      continue
+    }
+    if (lead < 0xc2 || lead > 0xf4) return fail(i, i + 1, "invalid start byte")
+    const size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4
+    const low = lead === 0xe0 ? 0xa0 : lead === 0xf0 ? 0x90 : 0x80
+    const high = lead === 0xed ? 0x9f : lead === 0xf4 ? 0x8f : 0xbf
+    for (let k = 1; k < size; k++) {
+      if (i + k >= bytes.length) return fail(i, bytes.length, "unexpected end of data")
+      const byte = bytes[i + k]!
+      if (k === 1 ? byte < low || byte > high : (byte & 0xc0) !== 0x80) {
+        return fail(i, i + k, "invalid continuation byte")
+      }
+    }
+    i += size
+  }
+  return null
+}
+
+export const loads_utf8 = (raw: Uint8Array): unknown => {
+  const undecodable = utf8_error(raw)
+  if (undecodable !== null) throw py_error("UnicodeDecodeError", undecodable)
+  const text = utf8_decode(raw)
+  const invalid = json_error(text)
+  if (invalid !== null) throw py_error("JSONDecodeError", invalid)
+  return loads(text)
+}
+
+export const int_from_bytes = (bytes: Uint8Array, order: "big" | "little"): number => {
+  const digits = order === "big" ? [...bytes] : [...bytes].reverse()
+  return digits.reduce((n, byte) => n * 256 + byte, 0)
+}
+
+const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+export const b64decode = (text: string): Uint8Array | null => {
+  if (/[\u0080-\uffff]/.test(text)) return null
+  const out: Array<number> = []
+  let quad = 0
+  let left = 0
+  let pads = 0
+  for (const char of text) {
+    if (char === "=") {
+      pads += 1
+      continue
+    }
+    const value = BASE64.indexOf(char)
+    if (value < 0) continue
+    pads = 0
+    if (quad === 1) out.push(((left << 2) | (value >> 4)) & 0xff)
+    else if (quad === 2) out.push(((left << 4) | (value >> 2)) & 0xff)
+    else if (quad === 3) out.push(((left << 6) | value) & 0xff)
+    left = value & (quad === 0 ? 0x3f : quad === 1 ? 0x0f : 0x03)
+    quad = (quad + 1) % 4
+  }
+  return quad === 0 || (quad >= 2 && quad + pads >= 4) ? Uint8Array.from(out) : null
+}
+
 export const read_text = (bytes: Uint8Array): string => utf8_decode(bytes).replace(/\r\n?/g, "\n")
 
 export const utf8_encode = (text: string): Uint8Array => new TextEncoder().encode(text)

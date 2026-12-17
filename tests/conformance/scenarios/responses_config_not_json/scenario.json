@@ -1,0 +1,6 @@
+{
+ "provider": "responses",
+ "sign_in": {"access": "expired-token", "expires_in": -3600, "refresh_error": "invalid_grant"},
+ "env": {"HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9"},
+ "script": []
+}
