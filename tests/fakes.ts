@@ -56,7 +56,7 @@ export const send_sse = (events: ReadonlyArray<Dict>, content_type: string | nul
 type ResponsesEntry = ReadonlyArray<Dict> | ((body: Dict) => ReadonlyArray<Dict>)
 
 export class FakeResponses {
-  readonly url = "http://127.0.0.1:9"
+  readonly url: string = "http://127.0.0.1:9"
   readonly requests: Array<Dict> = []
   readonly raw_bodies: Array<Uint8Array> = []
   readonly paths: Array<string> = []

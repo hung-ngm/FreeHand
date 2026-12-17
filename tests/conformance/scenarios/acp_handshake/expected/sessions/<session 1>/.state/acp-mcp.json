@@ -1,0 +1,7 @@
+{
+ "socket": "/tmp/freehand-acp-<random>/mcp.sock",
+ "names": [],
+ "removed": [
+  "host"
+ ]
+}

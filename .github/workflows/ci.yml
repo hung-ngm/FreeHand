@@ -201,6 +201,8 @@ jobs:
         run: |
           uv run --no-sync pytest -q tests/conformance --impl=binary
           uv run --no-sync pytest -q tests/conformance --impl=compare
+      - name: The compiled command line passes the ACP SDK smoke check
+        run: uv run --no-sync --with agent-client-protocol==0.8.1 python tests/acp_sdk_smoke.py build/freehand
 
   delivery:
     name: Container delivery

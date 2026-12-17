@@ -11,9 +11,12 @@ import * as Option from "effect/Option"
 import * as ChildProcess from "effect/process/ChildProcess"
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner"
 import * as Queue from "effect/Queue"
+import * as Result from "effect/Result"
 import type * as Scope from "effect/Scope"
 import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
+import * as acp from "./acp.ts"
+import * as acp_mcp from "./acp_mcp.ts"
 import * as connections from "./connections.ts"
 import * as daemon from "./daemon.ts"
 import * as export_ from "./export.ts"
@@ -150,7 +153,7 @@ export const COMMANDS: Record<string, number | null> = {
   trace: null,
   skills: null,
   mcp: null,
-  acp: 30,
+  acp: null,
   web: null,
   stats: null,
   doctor: null,
@@ -807,6 +810,12 @@ const SUB_HELP: Record<string, ReadonlyArray<string>> = {
     "  --days DAYS  clean trash and outputs older than this many days (default 30)",
     "  --dry-run    show what would be removed without deleting anything"
   ],
+  acp: [
+    "usage: freehand acp [-h]",
+    "",
+    "options:",
+    "  -h, --help  show this help message and exit"
+  ],
   update: [
     "usage: freehand update [-h]",
     "",
@@ -967,6 +976,7 @@ const SUBCOMMANDS: Record<string, SubSpec> = {
     ],
     positionals: []
   },
+  acp: { options: [], positionals: [] },
   update: { options: [], positionals: [] },
   "mcp list": { options: [], positionals: [] },
   "mcp add": {
@@ -2205,36 +2215,26 @@ const first_line = (text: string): string => {
   return text.slice(0, end)
 }
 
-const acp_bound = (directory: string): Effect.Effect<boolean, never, FileSystem.FileSystem> =>
-  Effect.gen(function*() {
-    const fs = yield* FileSystem.FileSystem
-    if (yield* fs.exists(path_join(directory, ".state/acp-mcp.json")).pipe(Effect.orElseSucceed(() => false))) {
-      return true
-    }
-    const raw = yield* Effect.option(fs.readFileString(path_join(directory, "session.json")))
-    if (Option.isNone(raw)) return false
-    try {
-      const data = loads(raw.value)
-      return !isDict(data) || Object.hasOwn(data, "acp_mcp_names")
-    } catch {
-      return true
-    }
-  })
-
 const cmd_mcp = (output: Output, args: Namespace): Cmd =>
   Effect.gen(function*() {
     const settings = yield* session.read_settings.pipe(Effect.orElseSucceed((): Dict => ({})))
     const raw: Dict = isDict(settings.mcp_servers) ? settings.mcp_servers : {}
-    const known = mcp.servers(settings)
+    let known = mcp.servers(settings)
     const action = py_str(args.action ?? "list")
     const server_name = py_str(args.server ?? null)
     const within = yield* getenv("FREEHAND_SESSION")
-    if (["list", "tools", "call"].includes(action) && within && (yield* acp_bound(within))) {
-      return unported(30, "MCP servers supplied by an ACP client")
+    if (["list", "tools", "call"].includes(action) && within) {
+      const found = yield* Effect.result(acp_mcp.servers(settings, within))
+      if (Result.isFailure(found)) {
+        output.err(found.failure.message + "\n")
+        return 1
+      }
+      known = found.success
     }
     if (action === "list") {
       for (const [name, spec] of Object.entries(known)) {
-        output.out(`${name}  ${mcp.describe(spec)}${truthy(spec.persistent) ? " (persistent)" : ""}\n`)
+        const label = "_acp_socket" in spec ? "ACP session server" : mcp.describe(spec)
+        output.out(`${name}  ${label}${truthy(spec.persistent) ? " (persistent)" : ""}\n`)
       }
       if (!Object.keys(known).length) {
         output.out("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or " +
@@ -2352,6 +2352,17 @@ const cmd_mcp = (output: Output, args: Namespace): Cmd =>
     ))
   })
 
+const cmd_acp = (args: Namespace): Cmd =>
+  acp.run(Object.fromEntries(
+    ([
+      ["model", args.session_model],
+      ["reasoning_effort", args.session_effort],
+      ["provider", args.provider],
+      ["api_base", args.api_base],
+      ["api_key_env", args.api_key_env]
+    ] as const).filter(([, v]) => truthy(v))
+  ))
+
 const run_command = (output: Output, command: string, args: Namespace): Cmd => {
   switch (command) {
     case "login":
@@ -2376,6 +2387,8 @@ const run_command = (output: Output, command: string, args: Namespace): Cmd => {
       return cmd_update(output)
     case "mcp":
       return cmd_mcp(output, args)
+    case "acp":
+      return cmd_acp(args)
     default:
       return cmd_check(output, args)
   }
