@@ -227,7 +227,7 @@ export const models_scope = (cfg: Dict): string =>
 
 export const MODELS_FRESH_S = 600
 export const warming = { on: true }
-const _models_seen = new Map<string, readonly [number, Array<string>]>()
+export const _models_seen = new Map<string, readonly [number, Array<string>]>()
 const _models_warming = new Set<string>()
 
 export type ModelServices = FileSystem.FileSystem | HttpClient.HttpClient | session.Services
