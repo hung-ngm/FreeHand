@@ -1,0 +1,4 @@
+{"n":1,"kind":"request","ts":<time>,"turn":1,"frame":"<blob 3>","key":"messages","keep":0,"add":["<blob 1>","<blob 2>"],"items":2,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":1,"kind":"response","ts":<time>,"ok":false,"latency_s":<duration>,"error_type":"HTTPStatusError","status":500,"code":null,"error":"{\"error\": {\"message\": \"The server had an error while processing your request.\"}}"}
+{"n":2,"kind":"request","ts":<time>,"turn":1,"frame":"<blob 3>","key":"messages","keep":2,"add":[],"items":2,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":2,"kind":"response","ts":<time>,"ok":true,"latency_s":<duration>,"status":"completed","output":{"role":"assistant","content":"Done after a retry."},"usage":{"input_tokens":1001,"input_tokens_details":{"cached_tokens":800,"cache_write_tokens":0},"output_tokens":30,"output_tokens_details":{"reasoning_tokens":5}}}

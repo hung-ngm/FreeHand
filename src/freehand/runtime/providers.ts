@@ -383,7 +383,11 @@ export interface SendAgent extends BodyAgent, StreamAgent, SteerAgent {
   _last_transport: string | null
   _steer: Steer | null
   request_ends: Array<number>
-  sending(body: Dict, key: string, cache_points?: ReadonlyArray<number> | null): void
+  sending(
+    body: Dict,
+    key: string,
+    cache_points?: ReadonlyArray<number> | null
+  ): Effect.Effect<void, never, FileSystem.FileSystem | Digest.Digest>
   fallback_http(detail: string): Effect.Effect<void, never, FileSystem.FileSystem | Stdio.Stdio>
   account(resp: Dict): Effect.Effect<void, never, FileSystem.FileSystem>
 }
@@ -615,7 +619,7 @@ export class Responses implements Provider {
       if (token) headers.Authorization = `Bearer ${token}`
       if (truthy(field(cfg, "prompt_cache_key", true))) headers.session_id = uuid_text(field(agent.meta, "session_id"))
       const url = rstrip(py_str(field(cfg, "api_base")), "/") + "/responses"
-      agent.sending(body, "input")
+      yield* agent.sending(body, "input")
       if (this.steerable(agent)) {
         const sent = yield* this.send_ws(agent, url, headers, body).pipe(
           Effect.catchTags({
@@ -1287,7 +1291,11 @@ export class Chat implements Provider {
     return body
   }
 
-  send(agent: SendAgent, token: string | null, _kind: string): Effect.Effect<Dict, SendError, HttpClient.HttpClient> {
+  send(
+    agent: SendAgent,
+    token: string | null,
+    _kind: string
+  ): Effect.Effect<Dict, SendError, HttpClient.HttpClient | FileSystem.FileSystem | Digest.Digest> {
     return Effect.gen({ self: this }, function*() {
       const api_base = field(agent.cfg, "api_base")
       if (!truthy(api_base)) {
@@ -1301,7 +1309,7 @@ export class Chat implements Provider {
       }
       const url = rstrip(py_str(api_base), "/") + "/chat/completions"
       let body = this.body(agent)
-      agent.sending(body, "messages")
+      yield* agent.sending(body, "messages")
       const read = (lines: BodyLines) => this.read_stream(lines, agent)
       const out = yield* _post(agent, url, headers, body, read).pipe(
         Effect.catchTag("HTTPStatusError", (exc) => {
@@ -1310,8 +1318,7 @@ export class Chat implements Provider {
           }
           agent._no_stream_options = true
           body = this.body(agent)
-          agent.sending(body, "messages")
-          return _post(agent, url, headers, body, read)
+          return Effect.andThen(agent.sending(body, "messages"), _post(agent, url, headers, body, read))
         })
       )
       if (isDict(out) && Object.hasOwn(out, "output") && Object.hasOwn(out, "usage")) return out
@@ -2357,7 +2364,7 @@ export class Anthropic implements Provider {
     agent: SendAgent,
     token: string | null,
     _kind: string
-  ): Effect.Effect<Dict, SendError, HttpClient.HttpClient | FileSystem.FileSystem> {
+  ): Effect.Effect<Dict, SendError, HttpClient.HttpClient | FileSystem.FileSystem | Digest.Digest> {
     return Effect.gen({ self: this }, function*() {
       if (!token) {
         const env = key_env(agent.cfg, this)
@@ -2370,7 +2377,7 @@ export class Anthropic implements Provider {
       const params = yield* this.params(agent)
       const messages = params.messages as Array<Dict>
       const points = Anthropic.cache_points(agent.request_ends, messages)
-      agent.sending(params, "messages", points)
+      yield* agent.sending(params, "messages", points)
       const wire = points.length > 0 ? { ...params, messages: mark_cache_points(messages, points) } : params
       const data = yield* _messages_stream(agent, client, wire)
       if (!truthy(field(data, "stop_reason"))) {

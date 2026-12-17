@@ -1,3 +1,4 @@
+import type * as Digest from "effect/crypto/Digest"
 import type * as Effect from "effect/Effect"
 import type * as FileSystem from "effect/FileSystem"
 import type * as Stdio from "effect/Stdio"
@@ -115,8 +116,12 @@ export class SummaryRequest implements SendAgent {
     this.agent._steer = value
   }
 
-  sending(body: Dict, key: string, cache_points: ReadonlyArray<number> | null = null): void {
-    this.agent.sending(body, key, cache_points)
+  sending(
+    body: Dict,
+    key: string,
+    cache_points: ReadonlyArray<number> | null = null
+  ): Effect.Effect<void, never, FileSystem.FileSystem | Digest.Digest> {
+    return this.agent.sending(body, key, cache_points)
   }
 
   fallback_http(detail: string): Effect.Effect<void, never, FileSystem.FileSystem | Stdio.Stdio> {

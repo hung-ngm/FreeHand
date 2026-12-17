@@ -6,6 +6,7 @@ import { parseAst } from "rolldown/parseAst"
 import desktopLock from "../desktop/package-lock.json"
 import desktopManifest from "../desktop/package.json"
 import { version } from "../package.json"
+import { PROMPT } from "../src/freehand/runtime/progress.ts"
 
 const runOnFiles = (script: string, files: Record<string, string>, directory = "") => {
   const root = mkdtempSync(join(tmpdir(), "project-checks-"))
@@ -225,13 +226,6 @@ const python_strings = (): Array<string> => {
   return JSON.parse(python.stdout.toString()) as Array<string>
 }
 
-const NOT_YET_PORTED: Record<string, number> = {
-  ["[harness] The user hasn't heard from you in a while. As you continue, keep them updated when there's " +
-    "something to tell: a finding, a change of plan, or a blocker. One short sentence is enough; don't narrate " +
-    "internal deliberation or invent progress. If work remains, include the update with your next tool call in " +
-    "the same response."]: 19
-}
-
 const NOTE_PARTS = [
   "; the {} items of the current turn were appended after them",
   "HTTP {}",
@@ -254,10 +248,8 @@ describe("harness notes", () => {
     const typescript = typescript_strings()
     const notes = (strings: ReadonlyArray<string>) => new Set(strings.filter((s) => s.includes("[harness]")))
     const [from_python, from_typescript] = [notes(python), notes(typescript)]
-    const pending = new Set(Object.keys(NOT_YET_PORTED))
-    expect([...from_python].filter((s) => !pending.has(s) && !from_typescript.has(s))).toEqual([])
+    expect([...from_python].filter((s) => !from_typescript.has(s))).toEqual([])
     expect([...from_typescript].filter((s) => !from_python.has(s))).toEqual([])
-    expect([...pending].filter((s) => !from_python.has(s) || from_typescript.has(s))).toEqual([])
-    expect(NOTE_PARTS.filter((s) => !python.includes(s) || !typescript.includes(s))).toEqual([])
+    expect([...NOTE_PARTS, PROMPT].filter((s) => !python.includes(s) || !typescript.includes(s))).toEqual([])
   })
 })

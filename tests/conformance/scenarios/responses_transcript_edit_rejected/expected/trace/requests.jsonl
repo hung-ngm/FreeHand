@@ -1,0 +1,7 @@
+{"n":1,"kind":"request","ts":<time>,"turn":1,"frame":"<blob 2>","key":"input","keep":0,"add":["<blob 1>"],"items":1,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":1,"kind":"response","ts":<time>,"ok":true,"latency_s":<duration>,"status":"completed","output":["<blob 3>","<blob 4>"],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":900},"output_tokens":50,"output_tokens_details":{"reasoning_tokens":20}}}
+{"kind":"edit","ts":<time>,"turn":1,"when":"mid-turn","removed":[],"added":["<blob 5>"],"after":["<blob 1>","<blob 5>"]}
+{"n":2,"kind":"request","ts":<time>,"turn":2,"frame":"<blob 2>","key":"input","keep":1,"add":["<blob 5>","<blob 6>","<blob 7>","<blob 8>","<blob 9>","<blob 10>"],"items":7,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":2,"kind":"response","ts":<time>,"ok":false,"latency_s":<duration>,"error_type":"HTTPStatusError","status":400,"code":null,"error":"{\"error\": {\"code\": \"validation_error\", \"message\": \"No tool call found for function call output with call_id orphan.\"}}"}
+{"n":3,"kind":"request","ts":<time>,"turn":3,"frame":"<blob 2>","key":"input","keep":1,"add":["<blob 11>"],"items":2,"sha":"<sha256 of the request>","bytes":"<its length>"}
+{"n":3,"kind":"response","ts":<time>,"ok":true,"latency_s":<duration>,"status":"completed","output":["<blob 12>","<blob 13>"],"usage":{"input_tokens":1002,"input_tokens_details":{"cached_tokens":900},"output_tokens":50,"output_tokens_details":{"reasoning_tokens":20}}}

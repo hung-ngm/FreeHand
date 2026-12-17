@@ -1,0 +1,166 @@
+{
+ "items": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Count to five with one command per number.\n"
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "toolu_bash_1",
+     "input": {
+      "command": "printf one"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "toolu_bash_1",
+     "content": "one\n[exit 0, <seconds>s]"
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": "[harness] turn 1 | context 1,000 tokens | total in 1,000 (cached 850) out 40 | $0.00 | <minutes> min elapsed"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "toolu_bash_2",
+     "input": {
+      "command": "printf two"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "toolu_bash_2",
+     "content": "two\n[exit 0, <seconds>s]"
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": "[harness] turn 2 | context 1,000 tokens | total in 2,000 (cached 1,700) out 80 | $0.00 | <minutes> min elapsed"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "toolu_bash_3",
+     "input": {
+      "command": "printf three"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "toolu_bash_3",
+     "content": "three\n[exit 0, <seconds>s]"
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": "[harness] turn 3 | context 1,000 tokens | total in 3,000 (cached 2,550) out 120 | $0.00 | <minutes> min elapsed"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "toolu_bash_4",
+     "input": {
+      "command": "printf four"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "toolu_bash_4",
+     "content": "four\n[exit 0, <seconds>s]"
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": "[harness] turn 4 | context 1,000 tokens | total in 4,000 (cached 3,400) out 160 | $0.01 | <minutes> min elapsed"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "id": "toolu_bash_5",
+     "input": {
+      "command": "printf five"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "toolu_bash_5",
+     "content": "five\n[exit 0, <seconds>s]"
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": "[harness] turn 5 | context 1,000 tokens | total in 5,000 (cached 4,250) out 200 | $0.01 | <minutes> min elapsed\n[harness] The user hasn't heard from you in a while. As you continue, keep them updated when there's something to tell: a finding, a change of plan, or a blocker. One short sentence is enough; don't narrate internal deliberation or invent progress. If work remains, include the update with your next tool call in the same response."
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "text": "Counted to five.",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "[harness] turn 6 | context 1,000 tokens | total in 6,000 (cached 5,100) out 240 | $0.01 | <minutes> min elapsed"
+    }
+   ]
+  }
+ ]
+}
