@@ -576,7 +576,7 @@ approved by the maintainer.
 - [x] For each provider, the first request is byte-identical between implementations.
 - [x] `bun run check:deps` passes.
 - [x] The glibc and musl binaries each complete a Harbor task in an interpreter-free container.
-- [ ] The Python core suite still passes unchanged.
+- [x] The Python core suite still passes unchanged.
 
 ### 22a: Runtime tests left in test files that also test later modules
 

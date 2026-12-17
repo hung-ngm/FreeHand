@@ -13,7 +13,7 @@ Result: five items pass. One fails, and ticket 22a now covers it. The gate stays
 | The first request is byte-identical for each provider | passes, with the header differences below |
 | `bun run check:deps` | passes |
 | The glibc and musl binaries each complete a Harbor task with no interpreter | passes |
-| The Python core suite still passes | CI `Core` jobs on this branch (see the pull request) |
+| The Python core suite still passes | passes |
 
 ## check:tests
 
@@ -108,7 +108,9 @@ same tasks on this branch, and also runs the text-only scenario with each Linux 
 
 ## Python core suite
 
-The suite is unchanged by this branch, which edits only the plan and this file. Its evidence is the CI `Core` jobs
-on this branch, linked from the pull request. Locally,
-`tests/test_acp_mcp.py::test_stdio_processes_are_reaped_and_owner_cannot_be_stolen` fails in this container on the
-base too, so CI is the judge.
+The branch edits only the plan and this file, so the suite runs unchanged. CI run
+[50003419848](https://github.com/hung-ngm/FreeHand/actions/runs/50003419848) at `e60a993`:
+`Core (ubuntu-latest, Python 3.10)` and `Core (ubuntu-latest, Python 3.14)` both succeeded. In the same run,
+`Container delivery` succeeded: it ran the text-only scenario with each Linux binary in its minimal container, and
+both Harbor tasks. Locally, `tests/test_acp_mcp.py::test_stdio_processes_are_reaped_and_owner_cannot_be_stolen`
+fails in this container on the base too, so CI is the judge.
