@@ -102,11 +102,16 @@ it.effect("test_chatgpt_cli_bounds_signin_and_model_requests", () =>
   in_tmp((tmp_path) => {
     let hang: "token" | "list" | "metadata" | null = null
     let listed = 0
+    let cut = 0
+    const hung = Effect.onInterrupt(Effect.never, () =>
+      Effect.map(Clock.currentTimeMillis, (now) => {
+        cut = now
+      }))
     const client = HttpClient.make((request, url) => {
-      if (url.pathname.endsWith("/oauth/token")) return Effect.never
+      if (url.pathname.endsWith("/oauth/token")) return hung
       if (!url.pathname.endsWith("/models")) return Effect.die(new Error(`unexpected request to ${url.href}`))
       listed += 1
-      if ((hang === "list" && listed === 1) || (hang === "metadata" && listed === 2)) return Effect.never
+      if ((hang === "list" && listed === 1) || (hang === "metadata" && listed === 2)) return hung
       return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({ models: [] })))
     })
     return Effect.gen(function*() {
@@ -116,7 +121,9 @@ it.effect("test_chatgpt_cli_bounds_signin_and_model_requests", () =>
         hang = phase
         listed = 0
         yield* signed_in_store(freehand_home(tmp_path), { expires_in: phase === "token" ? -10 : 3600 })
-        const [ran, took] = yield* stepping(run_cli(["models"], tmp_path), 250)
+        const started = yield* Clock.currentTimeMillis
+        const [ran] = yield* stepping(run_cli(["models"], tmp_path), 250)
+        const took = cut - started
         bounds.push([phase, ran.rc === 1 && took >= limit && took <= limit + 1000])
       }
       expect(bounds).toEqual([["token", true], ["list", true], ["metadata", true]])
