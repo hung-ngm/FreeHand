@@ -437,7 +437,7 @@ recorded with the error status. A session written by either implementation resum
 
 ### 16: Switching provider mid-session
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** a session can change provider and the transcript is converted between formats as today.
 
@@ -450,8 +450,8 @@ recorded with the error status. A session written by either implementation resum
 
 **Verify**
 
-- [ ] Translated conversion tests pass.
-- [ ] A property test converts generated transcripts there and back and compares with Python's output captured for
+- [x] Translated conversion tests pass.
+- [x] A property test converts generated transcripts there and back and compares with Python's output captured for
       the same inputs.
 
 ### 17: Images in the runtime
@@ -774,6 +774,8 @@ through the daemon. Servers are still reached from bash and never become model t
    under `repos` first and read it.
 2. Keep the one-turn adapter contract: no tools execute in the SDK; pending tool calls are returned to FreeHand.
 3. Keep the sign-in, status cache and error messages.
+4. `Agent.switch_api` closes the provider it leaves when that provider has `close`, as Python does for Copilot;
+   ticket 16 ported the switch before Copilot had one, so add the call with it.
 
 **Verify**
 

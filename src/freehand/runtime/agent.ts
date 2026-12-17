@@ -744,6 +744,8 @@ export const connection_failure = (exc: _providers.NetworkError): boolean =>
 
 export class SessionBusy extends Data.TaggedError("SessionBusy")<{ readonly message: string }> {}
 
+export class SwitchRefused extends Data.TaggedError("SwitchRefused")<{ readonly message: string }> {}
+
 interface Retry {
   readonly attempt: number
   readonly wait: number
@@ -1129,6 +1131,51 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         .replaceAll("{transcript_path}", () => transcript)
         .replaceAll("{image_part}", () => this.provider.image_part)
       if (field(this.cfg, "progress_updates") === true) unported(19, "progress updates")
+    })
+  }
+
+  switch_api(
+    model: string,
+    provider: string,
+    settings: Dict = {}
+  ): Effect.Effect<void, SwitchRefused, FileSystem.FileSystem | Digest.Digest> {
+    return Effect.gen({ self: this }, function*() {
+      yield* this.load_transcript_if_edited("between turns")
+      const old = this.provider.name
+      const items = _providers.convert(this.items, old, provider)
+      if (items === null) {
+        return yield* new SwitchRefused({
+          message: `a session cannot move from ${old} to ${provider}; start a new one with /new`
+        })
+      }
+      const before = this.items.length
+      const previous = field(this.cfg, "model")
+      this.items = items
+      dict_set(this.cfg, "model", model)
+      dict_set(this.cfg, "provider", provider)
+      dict_update(this.cfg, settings)
+      this.provider = _providers.get(provider)
+      yield* this.load_prompt()
+      this.request_ends = []
+      this.edited_pending = false
+      if (before) {
+        const format = Object.hasOwn(_providers.FORMAT_NAMES, provider) ? _providers.FORMAT_NAMES[provider] : provider
+        this.notes.push(
+          `[harness] the person switched the model from ${py_str(previous)} to ${model}. ` +
+            `${path_join(this.h, "transcript.json")} was converted to the ` +
+            `${format} API format; earlier reasoning could ` +
+            "not be carried over."
+        )
+        yield* this.journal("api_switch", {
+          model,
+          before: old,
+          after: provider,
+          items_before: before,
+          items_after: items.length
+        })
+        yield* this.save_transcript()
+        yield* this.save_meta()
+      }
     })
   }
 

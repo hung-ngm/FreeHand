@@ -2380,6 +2380,29 @@ export const PROVIDERS: Record<string, new() => Provider> = {
   [COPILOT]: Copilot
 }
 
+export const FORMAT_NAMES: Record<string, string> = {
+  [RESPONSES]: "OpenAI Responses",
+  [ANTHROPIC]: "Anthropic Messages",
+  [CHAT]: "Chat Completions"
+}
+
+const _OTHER_URL_IMAGE = "[harness] an image that was not inline data was left out when the transcript changed format"
+const _ANTHROPIC_TOOL_ID = /^[a-zA-Z0-9_-]{1,64}\n?$/
+
+const _anthropic_id = (raw: unknown, mapping: Map<string, string>): string => {
+  const s = py_str(py_or(raw, ""))
+  const known = mapping.get(s)
+  if (known !== undefined) return known
+  if (_ANTHROPIC_TOOL_ID.test(s) && ![...mapping.values()].includes(s)) {
+    mapping.set(s, s)
+    return s
+  }
+  const stem = s.replace(/[^a-zA-Z0-9_-]/gu, "_").slice(0, 48).replace(/^_+|_+$/g, "") || "call"
+  const cand = `${stem}_${sha256_hex(utf8_encode(s)).slice(0, 12)}`.slice(0, 64)
+  mapping.set(s, cand)
+  return cand
+}
+
 const _plain = (content: unknown): string => {
   if (typeof content === "string") return content
   let out = ""
@@ -2389,6 +2412,267 @@ const _plain = (content: unknown): string => {
     }
   }
   return out
+}
+
+const _anthropic_parts = (content: unknown): Array<Dict> => {
+  if (typeof content === "string") return content ? [{ type: "text", text: content }] : []
+  const out: Array<Dict> = []
+  for (const p of truthy(content) ? py_iter(content) : []) {
+    if (!isDict(p)) continue
+    const t = field(p, "type")
+    if (py_in(t, ["input_text", "output_text", "text"]) && truthy(field(p, "text"))) {
+      out.push({ type: "text", text: p.text })
+    } else if (t === "refusal" && truthy(field(p, "refusal"))) {
+      out.push({ type: "text", text: p.refusal })
+    } else if (py_in(t, ["input_image", "image_url"])) {
+      const raw_url = field(p, "image_url")
+      const url = isDict(raw_url) ? field(raw_url, "url") : raw_url
+      const data = _data_url(py_str(py_or(url, "")))
+      out.push(
+        data
+          ? { type: "image", source: { type: "base64", media_type: data[0], data: data[1] } }
+          : { type: "text", text: _OTHER_URL_IMAGE }
+      )
+    }
+  }
+  return out
+}
+
+export const to_anthropic = (items: ReadonlyArray<Dict>): Array<Dict> => {
+  const out: Array<Dict> = []
+  const id_map = new Map<string, string>()
+  let assistant: Array<Dict> | null = null
+  const push = (role: string, blocks: Array<Dict>) => {
+    if (blocks.length === 0) return
+    if (role === "assistant" && assistant !== null) {
+      assistant.push(...blocks)
+      return
+    }
+    const content = [...blocks]
+    out.push({ role, content })
+    assistant = role === "assistant" ? content : null
+  }
+  for (const it of items) {
+    const t = field(it, "type")
+    const role = field(it, "role")
+    if (t === "function_call") {
+      const raw = py_or(field(it, "arguments"), "{}")
+      if (typeof raw !== "string") {
+        throw new TypeError(`the JSON object must be str, bytes or bytearray, not ${type_name(raw)}`)
+      }
+      let inp: unknown
+      try {
+        inp = loads(raw)
+      } catch {
+        inp = {}
+      }
+      push("assistant", [{
+        type: "tool_use",
+        id: _anthropic_id(field(it, "call_id"), id_map),
+        name: field(it, "name"),
+        input: isDict(inp) ? inp : {}
+      }])
+    } else if (t === "function_call_output") {
+      const o = field(it, "output")
+      push("user", [{
+        type: "tool_result",
+        tool_use_id: _anthropic_id(field(it, "call_id"), id_map),
+        content: typeof o === "string" ? o : py_or(_anthropic_parts(o), "")
+      }])
+    } else if (t === "reasoning") {
+      continue
+    } else if (py_in(role, ["developer", "system"])) {
+      out.push({ role: "system", content: _plain(field(it, "content")) })
+      assistant = null
+    } else if (role === "user" || role === "assistant") {
+      push(role, _anthropic_parts(field(it, "content")))
+    }
+  }
+  return out
+}
+
+const _responses_parts = (blocks: unknown): Array<Dict> => {
+  const out: Array<Dict> = []
+  for (const b of py_iter(blocks)) {
+    if (!isDict(b)) continue
+    const t = field(b, "type")
+    if (py_in(t, ["text", "input_text", "output_text"]) && truthy(field(b, "text"))) {
+      out.push({ type: "input_text", text: b.text })
+    } else if (t === "image") {
+      const src = dict_of(py_or(field(b, "source"), {}))
+      out.push(
+        field(src, "type") === "base64"
+          ? {
+            type: "input_image",
+            image_url: `data:${py_str(field(src, "media_type"))};base64,${py_str(field(src, "data"))}`
+          }
+          : { type: "input_text", text: _OTHER_URL_IMAGE }
+      )
+    } else if (t === "image_url") {
+      const raw_url = field(b, "image_url")
+      const url = isDict(raw_url) ? field(raw_url, "url") : raw_url
+      if (truthy(url)) out.push({ type: "input_image", image_url: py_str(url) })
+    } else if (t === "input_image" && truthy(field(b, "image_url"))) {
+      out.push({ type: "input_image", image_url: py_str(b.image_url) })
+    }
+  }
+  return out
+}
+
+export const to_responses = (items: ReadonlyArray<Dict>): Array<Dict> => {
+  const out: Array<Dict> = []
+  for (const it of items) {
+    const role = field(it, "role")
+    const c = field(it, "content")
+    if (role === "system") {
+      out.push({ type: "message", role: "developer", content: [{ type: "input_text", text: _plain(c) }] })
+      continue
+    }
+    const blocks = typeof c === "string" ? [{ type: "text", text: c }] : (truthy(c) ? py_iter(c) : []).filter(isDict)
+    if (role === "assistant") {
+      let texts: Array<Dict> = []
+      for (const b of blocks) {
+        if (field(b, "type") === "text" && truthy(field(b, "text"))) {
+          texts.push({ type: "output_text", text: b.text })
+        } else if (field(b, "type") === "tool_use") {
+          if (texts.length > 0) {
+            out.push({ type: "message", role: "assistant", content: texts })
+            texts = []
+          }
+          out.push({
+            type: "function_call",
+            call_id: field(b, "id"),
+            name: field(b, "name"),
+            arguments: dumps(py_or(field(b, "input"), {}))
+          })
+        }
+      }
+      if (texts.length > 0) out.push({ type: "message", role: "assistant", content: texts })
+    } else if (role === "user") {
+      const parts: Array<Dict> = []
+      for (const b of blocks) {
+        if (field(b, "type") === "tool_result") {
+          const rc = field(b, "content")
+          const sub = Array.isArray(rc) ? _responses_parts(rc) : []
+          const text = Array.isArray(rc) ? _plain(rc) : py_str(py_or(rc, ""))
+          out.push({ type: "function_call_output", call_id: field(b, "tool_use_id"), output: text })
+          const images = sub.filter((p) => p.type === "input_image")
+          if (images.length > 0) out.push({ type: "message", role: "user", content: images })
+        } else {
+          parts.push(..._responses_parts([b]))
+        }
+      }
+      if (parts.length > 0) out.push({ type: "message", role: "user", content: parts })
+    }
+  }
+  return out
+}
+
+type ChatAssistant = { role: "assistant"; content: string; tool_calls?: Array<Dict> }
+
+export const responses_to_chat = (items: ReadonlyArray<Dict>): Array<Dict> => {
+  const out: Array<Dict> = []
+  const chat = new Chat()
+  let assistant: ChatAssistant | null = null
+  const add = (message: Dict) => {
+    out.push(message)
+    assistant = null
+  }
+  for (const it of items) {
+    const t = field(it, "type")
+    const role = field(it, "role")
+    if (t === "reasoning") continue
+    if (t === "function_call") {
+      const call = {
+        id: field(it, "call_id"),
+        type: "function",
+        function: { name: py_or(field(it, "name"), ""), arguments: py_or(field(it, "arguments"), "{}") }
+      }
+      if (assistant === null) {
+        assistant = { role: "assistant", content: "", tool_calls: [call] }
+        out.push(assistant)
+      } else if (assistant.tool_calls === undefined) {
+        assistant.tool_calls = [call]
+      } else {
+        assistant.tool_calls.push(call)
+      }
+    } else if (t === "function_call_output") {
+      const o = field(it, "output")
+      add({ role: "tool", tool_call_id: field(it, "call_id"), content: typeof o === "string" ? o : _plain(o) })
+    } else if (py_in(role, ["developer", "system"])) {
+      add(chat.note(_plain(field(it, "content"))))
+    } else if (role === "user") {
+      const c = field(it, "content")
+      add(typeof c === "string" ? { role: "user", content: c } : chat.user(_responses_parts(py_or(c, []))))
+    } else if (role === "assistant") {
+      const text = _plain(field(it, "content"))
+      if (!text) continue
+      if (assistant !== null && assistant.tool_calls === undefined) {
+        assistant.content += text
+      } else {
+        assistant = { role: "assistant", content: text }
+        out.push(assistant)
+      }
+    }
+  }
+  return out
+}
+
+export const chat_to_responses = (items: ReadonlyArray<Dict>): Array<Dict> => {
+  const out: Array<Dict> = []
+  for (const it of items) {
+    const role = field(it, "role")
+    const c = field(it, "content")
+    if (py_in(role, ["system", "developer"])) {
+      out.push({ type: "message", role: "developer", content: [{ type: "input_text", text: _plain(c) }] })
+    } else if (role === "user") {
+      const parts = typeof c === "string" ? [{ type: "input_text", text: c }] : _responses_parts(py_or(c, []))
+      if (parts.length > 0) out.push({ type: "message", role: "user", content: parts })
+    } else if (role === "assistant") {
+      const text = _plain(c)
+      if (text) out.push({ type: "message", role: "assistant", content: [{ type: "output_text", text }] })
+      for (const tc of py_iter(py_or(field(it, "tool_calls"), []))) {
+        const call = dict_of(tc)
+        const fn = dict_of(py_or(field(call, "function"), {}))
+        out.push({
+          type: "function_call",
+          call_id: field(call, "id"),
+          name: field(fn, "name"),
+          arguments: py_or(field(fn, "arguments"), "{}")
+        })
+      }
+    } else if (role === "tool") {
+      out.push({
+        type: "function_call_output",
+        call_id: field(it, "tool_call_id"),
+        output: typeof c === "string" ? c : _plain(c)
+      })
+    }
+  }
+  return out
+}
+
+const _same = (items: Array<Dict>): Array<Dict> => items
+
+const _TO_RESPONSES: Record<string, (items: Array<Dict>) => Array<Dict>> = {
+  [RESPONSES]: _same,
+  [ANTHROPIC]: to_responses,
+  [CHAT]: chat_to_responses,
+  [COPILOT]: chat_to_responses
+}
+
+const _FROM_RESPONSES: Record<string, (items: Array<Dict>) => Array<Dict>> = {
+  [RESPONSES]: _same,
+  [ANTHROPIC]: to_anthropic,
+  [CHAT]: responses_to_chat,
+  [COPILOT]: responses_to_chat
+}
+
+export const convert = (items: Array<Dict>, src: string, dst: string): Array<Dict> | null => {
+  if (src === dst && Object.hasOwn(PROVIDERS, src)) return items
+  const to_resp = Object.hasOwn(_TO_RESPONSES, src) ? _TO_RESPONSES[src] : undefined
+  const from_resp = Object.hasOwn(_FROM_RESPONSES, dst) ? _FROM_RESPONSES[dst] : undefined
+  return to_resp && from_resp ? from_resp(to_resp(items)) : null
 }
 
 export const get = (name: unknown): Provider => {
