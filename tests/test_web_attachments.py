@@ -15,7 +15,7 @@ NAME = "考勤统计-1.xls"
 
 
 @pytest.fixture()
-def attachments(tmp_path, isolated_home, page):
+def attachments(tmp_path, isolated_home, page, request):
     model = FakeResponses([[say("Read the file reference.")]])
     stub = """
       window.previewCalls = 0;
@@ -23,7 +23,7 @@ def attachments(tmp_path, isolated_home, page):
       window.freehandDesktop = {platform: 'darwin', pathFor: f => PREFIX + f.name,
         thumbnailFor: f => { previewCalls++; return makePreview(f); }};
     """.replace("PREFIX", json.dumps(PREFIX))
-    httpd, hub = e2e.serve(tmp_path, model.url, page, before=stub)
+    httpd, hub = e2e.serve(tmp_path, model.url, page, before=stub, request=request)
     try:
         yield page, model
         assert not page.exceptions

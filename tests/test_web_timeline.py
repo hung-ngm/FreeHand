@@ -2,21 +2,18 @@
 from __future__ import annotations
 
 import json
-import threading
 
 import pytest
 
 import test_web_e2e as e2e
-from freehand import server
 
 
 @pytest.fixture()
-def page(tmp_path, isolated_home, chrome_binary):
+def page(tmp_path, isolated_home, chrome_binary, request):
     page = e2e.CDPPage(chrome_binary)
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    address, httpd = e2e._serve(tmp_path, request)
     try:
-        page.navigate(server.address(httpd, hub))
+        page.navigate(address)
         page.wait_for("Boolean(view.overview) && document.querySelector('#log .welcome') !== null")
         page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
         yield page
