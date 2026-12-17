@@ -2077,7 +2077,8 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
 
   submit(
     text: string,
-    images: ReadonlyArray<Dict> = []
+    images: ReadonlyArray<Dict> = [],
+    on_cancel: Effect.Effect<void, never, AgentServices> | null = null
   ): Effect.Effect<readonly [string, string], SessionBusy, AgentServices> {
     return Effect.scoped(Effect.gen({ self: this }, function*() {
       yield* this._session_lock()
@@ -2096,7 +2097,7 @@ export class Agent implements _providers.SendAgent, _compaction.CompactionAgent 
         if (status === "error") yield* this.journal("turn_end", { status, summary })
         yield* this.save_meta()
         return [status, summary] as const
-      }).pipe(Effect.onInterrupt(() => this.interrupted()))
+      }).pipe(Effect.onInterrupt(() => on_cancel ?? this.interrupted()))
     }))
   }
 

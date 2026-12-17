@@ -11,7 +11,7 @@
     "check:tests": "bun scripts/check-tests.ts",
     "build:runtime": "bun build --compile src/freehand/runtime/agent.ts --outfile build/freehand-runtime",
     "build:runtimes": "bun scripts/build-runtimes.ts",
-    "build": "bun build --compile src/freehand/runtime/placeholder.ts --outfile build/freehand"
+    "build": "bun build --compile src/freehand/cli.ts --outfile build/freehand"
   },
   "dependencies": {
     "@effect/platform-bun": "4.2.1",
