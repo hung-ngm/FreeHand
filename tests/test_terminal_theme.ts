@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import type { Dict } from "../src/freehand/runtime/pycompat.ts"
+import * as screen from "../src/freehand/screen.ts"
 import * as session from "../src/freehand/session.ts"
 import * as style from "../src/freehand/style.ts"
 import { TerminalTheme } from "../src/freehand/terminal_theme.ts"
@@ -351,3 +352,43 @@ describe("test_other_keyboard_mouse_and_cursor_input_is_unchanged", () => {
     })
   }
 })
+
+it.live("test_repainting_history_preserves_scroll_selection_search_and_partial_stream", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      yield* asked("dark")
+      const log = new tui.ScreenLog(100, 40)
+      const app = yield* ui.Interactive.make(yield* configure(tmp_path), tmp_path, { console: log, log })
+      yield* app.banner()
+      for (let n = 0; n < 40; n++) app.renderer.info(tui.text("dim", `history ${n}`))
+      app.renderer.reply("```python\nprint('hello')\n```\n[link](https://example.com)")
+      app.renderer.write("unfinished stream", "text")
+      app.area.buffer.set_document("unfinished draft", 4)
+      log.view(12)
+      log.scroll(20)
+      log.view(12)
+      log.sel = [[log.top, 0], [log.top, 5]]
+      log.query = "history"
+      log.found = [log.top, 2]
+      const old = log.text()
+      const state = () => [app.area.buffer.text, app.area.buffer.cursor, log.top, log.offset, log.sel, log.query,
+        log.found]
+      const before = state()
+      const drawn = () => log.lines().map((line) => screen.ansi(line, app.palette)).join("\n")
+      const dark = drawn()
+      for (const name of ["light", "dark", "light"]) {
+        app.terminal_appearance(name)
+        log.view(12)
+        expect(state()).toEqual(before)
+        expect(app.renderer.partial).toBe("unfinished stream")
+        expect(app.agent.items).toEqual([])
+      }
+      expect(log.text()).toEqual(old)
+      const rgb = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(";")
+      expect(drawn()).not.toBe(dark)
+      expect(drawn()).toContain(rgb(style.PALETTES.light!.dim!))
+      expect(drawn()).not.toContain(rgb(style.PALETTES.dark!.dim!))
+      log.repaint = () => expect.fail("a duplicate report must not repaint")
+      app.terminal_appearance("light")
+    })).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))

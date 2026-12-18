@@ -787,3 +787,152 @@ it.live("test_the_model_list_is_kept_and_fetched_again_behind_it_when_old", () =
         }
       }).pipe(Effect.provide(cli_layer(tmp_path, client)))
     }))
+
+const reversed = (line: tui.Line): string =>
+  line.filter(([st]) => st.split(" ").includes("reverse")).map(([, t]) => t).join("")
+
+it("test_a_copy_joins_what_was_wrapped_to_the_width_and_leaves_out_what_is_drawn_beside_it", () => {
+  const [r, log] = screen(40)
+  r.user("first line of a question long enough to wrap twice on a narrow screen\nsecond line")
+  r.reply("A reply paragraph that goes on long enough to wrap, ending in averyveryverylongwordthatisfolded.")
+  log.view(40)
+  const rows = log.text()
+  const asked = rows.findIndex((line) => line.includes("first line"))
+  const said = rows.findIndex((line) => line.includes("A reply"))
+  const last = rows.findLastIndex((line) => line.trim() !== "")
+  expect(said - asked).toBeGreaterThan(3)
+  expect(last - said).toBeGreaterThanOrEqual(2)
+  log.press(asked, 0)
+  log.drag(said - 2, 100)
+  expect(log.selected()).toBe("first line of a question long enough to wrap twice on a narrow screen\nsecond line")
+  log.press(said, 0)
+  log.drag(last, rows[last]!.trimEnd().length - 1)
+  expect(log.selected()).toBe(
+    "A reply paragraph that goes on long enough to wrap, ending in averyveryverylongwordthatisfolded.")
+  const shown = log.view(40)
+  for (let n = said; n <= last; n++) {
+    const lit = reversed(shown[n - log.top]!)
+    const row = rows[n]!
+    expect(lit).toBe(row.slice(row.indexOf(lit.slice(0, 3))).trimEnd().slice(0, lit.length))
+    expect(lit.trim()).toBe(lit)
+    expect(/[│├─]/.test(lit)).toBe(false)
+  }
+})
+
+it.live("test_a_drag_copies_the_text_not_the_thread_and_a_double_click_takes_a_word", () =>
+  Effect.gen(function*() {
+    const [r, log] = screen()
+    r.user("question")
+    log.print(r.threaded([["", "Some reply text\nover two lines"]]))
+    log.view(40)
+    const start = log.text().findIndex((line) => line.includes("Some reply"))
+    const copied: Array<string> = []
+    log.on_copy = (text) => copied.push(text)
+    log.press(start, 0)
+    log.drag(start + 1, 40)
+    expect(log.selected()).toBe("Some reply text\nover two lines")
+    log.release()
+    expect(copied).toEqual(["Some reply text\nover two lines"])
+    log.press(start, 9)
+    log.press(start, 9)
+    expect(log.selected()).toBe("reply")
+    yield* with_model([], (drv) =>
+      Effect.gen(function*() {
+        drv.send("/mouse\r")
+        yield* drv.said("Mouse off")
+        expect(tui.mouse_capture[0]).toBe(false)
+        expect((yield* session.load_settings).mouse).toBe(false)
+        drv.send("/mouse\r")
+        yield* drv.said("Mouse on")
+        expect(tui.mouse_capture[0]).toBe(true)
+        yield* drv.quit()
+      })).pipe(Effect.ensuring(Effect.sync(() => {
+        tui.mouse_capture[0] = true
+      })))
+  }))
+
+it("test_a_drag_takes_the_cell_it_ends_on_and_a_click_takes_nothing", () => {
+  const [r, log] = screen()
+  log.print(r.threaded([["", "words"]]))
+  log.view(40)
+  const n = log.text().findIndex((line) => line.includes("words"))
+  const at = log.plain(n).indexOf("words")
+  log.press(n, at)
+  log.drag(n, at + 4)
+  expect(log.selected()).toBe("words")
+  log.press(n, at + 4)
+  log.drag(n, at)
+  expect(log.selected()).toBe("words")
+  log.press(n, at + 2)
+  expect(log.selected()).toBe("")
+  expect(/[\u2062\u2063\u2064]/.test(log.plain(n))).toBe(false)
+})
+
+it("test_alt_up_and_down_move_between_your_messages_and_end_goes_to_the_newest", () => {
+  const [r, log] = screen(100, 10)
+  for (let i = 0; i < 4; i++) {
+    r.user(`question ${i}`)
+    for (let j = 0; j < 12; j++) log.print(new tui.Block(tui.text("", `answer ${i}.${j}`)))
+    r.close_turn([["", "done"]])
+  }
+  log.view(10)
+  expect(log.to_mark(-1)).toBe(true)
+  expect(log.plain(log.lines().length - log.offset - 10).trim()).toBe("› question 3")
+  log.view(10)
+  expect(log.to_mark(-1)).toBe(true)
+  log.view(10)
+  expect(log.plain(log.top).trim()).toBe("› question 2")
+  expect(log.to_mark(1)).toBe(true)
+  log.view(10)
+  expect(log.plain(log.top).trim()).toBe("› question 3")
+  const area = new tui.InputArea(host(), 80, { log })
+  area.press({ name: "end", ctrl: false, meta: false, shift: false, sequence: "\x1b[F" })
+  expect(log.offset).toBe(0)
+  log.view(10)
+  area.press({ name: "up", ctrl: false, meta: true, shift: false, sequence: "\x1b\x1b[A" })
+  log.view(10)
+  expect(log.plain(log.top).trim()).toBe("› question 3")
+})
+
+it("test_resizing_while_scrolled_back_keeps_the_place", () => {
+  const [, log] = screen(80, 20)
+  for (let i = 0; i < 60; i++) log.print(new tui.Block(tui.text("", `line ${i} ` + "word ".repeat(12))))
+  log.view(20)
+  log.scroll(40)
+  log.view(20)
+  const top = log.plain(log.top)
+  log.resize(60, 20)
+  log.view(20)
+  expect(log.offset).toBeGreaterThan(0)
+  expect(log.plain(log.top)).toContain(top.split(" ")[1]!)
+})
+
+it("test_search_marks_the_matches_and_moves_between_them", () => {
+  const [, log] = screen(100, 10)
+  for (let i = 0; i < 30; i++) {
+    log.print(new tui.Block(tui.text("", `row ${i}` + ([3, 12, 25].includes(i) ? " needle" : ""))))
+  }
+  log.view(10)
+  expect(log.search("needle")).toEqual([3, 3])
+  expect(log.found![0]).toBe(log.text().indexOf("row 25 needle"))
+  expect(log.search("needle", -1)).toEqual([2, 3])
+  expect(log.search("needle", -1)).toEqual([1, 3])
+  expect(log.search("needle", -1)).toEqual([3, 3])
+  expect(log.search("needle", 1)).toEqual([1, 3])
+  const shown = log.view(10)
+  expect(shown.some((line) => line.some(([st]) => st.includes("search")))).toBe(true)
+  log.end_search()
+  expect(log.query).toBe("")
+  expect(log.search("nothing here")).toEqual([0, 0])
+  log.end_search()
+  const area = new tui.InputArea(host(), 80, { log })
+  area.press({ name: "f", ctrl: true, meta: false, shift: false, sequence: "\x06" })
+  area.paste("needle")
+  expect(area.found).toEqual([3, 3])
+  expect(tui.plain(area.footer())).toContain("3 of 3")
+  area.step_find(-1)
+  expect(area.found).toEqual([2, 3])
+  area.press({ name: "escape", ctrl: false, meta: false, shift: false, sequence: "\x1b" })
+  expect(area.finding).toBe(null)
+  expect(log.query).toBe("")
+})

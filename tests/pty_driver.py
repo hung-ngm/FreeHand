@@ -6,6 +6,7 @@ import codecs
 import fcntl
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import unicodedata
 from pathlib import Path
 
 EXECUTABLE: list[str] | None = None
+PYTHON = [sys.executable, "-m", "freehand"]
 
 
 def _width(ch: str) -> int:
@@ -40,6 +42,16 @@ class Screen:
 
     def _blank(self) -> list[list[str]]:
         return [[" "] * self.cols for _ in range(self.rows)]
+
+    def resize(self, cols: int, rows: int) -> None:
+        for grid in (self.main, self.alt):
+            del grid[rows:]
+            grid.extend([" "] * cols for _ in range(rows - len(grid)))
+            for i, row in enumerate(grid):
+                grid[i] = (row + [" "] * cols)[:cols]
+        self.cols, self.rows = cols, rows
+        self.top, self.bottom = 0, rows - 1
+        self.x, self.y = min(self.x, cols - 1), min(self.y, rows - 1)
 
     def _scroll(self, n: int = 1) -> None:
         for _ in range(n):
@@ -224,13 +236,14 @@ class Screen:
 
 
 class Pty:
-    def __init__(self, args: list[str], cwd: Path, env: dict[str, str], cols: int = 100, rows: int = 30) -> None:
+    def __init__(self, args: list[str], cwd: Path, env: dict[str, str], cols: int = 100, rows: int = 30,
+                 command: list[str] | None = None) -> None:
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.master = master
         self.screen = Screen(cols, rows)
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        command = EXECUTABLE or [sys.executable, "-m", "freehand"]
+        command = command or EXECUTABLE or PYTHON
         self.proc = subprocess.Popen([*command, *args], cwd=cwd, env=env, stdin=slave,
                                      stdout=slave, stderr=slave, start_new_session=True, close_fds=True)
         os.close(slave)
@@ -281,6 +294,12 @@ class Pty:
 
     def send(self, keys: str) -> None:
         os.write(self.master, keys.encode())
+
+    def resize(self, cols: int, rows: int) -> None:
+        with self._lock:
+            fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            self.screen.resize(cols, rows)
+        os.killpg(self.proc.pid, signal.SIGWINCH)
 
     def wait_for(self, words: str, timeout: float = 20.0) -> None:
         end = time.time() + timeout

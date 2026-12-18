@@ -1012,7 +1012,7 @@ between the activity line and the input.
 
 ### 32d2: Terminal interface: the full screen
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** the full screen's scrolling, search, selection, copy, `/mouse`, Ctrl-O and resize.
 
@@ -1027,9 +1027,9 @@ between the activity line and the input.
 
 **Verify**
 
-- [ ] The interactive and pseudo-terminal conformance tests pass against the executable.
-- [ ] The full-screen tests pass, with pseudo-terminal checks of scrolling back, search, Ctrl-O and resize.
-- [ ] Screens captured from both implementations for the same scripted session match after normalisation.
+- [x] The interactive and pseudo-terminal conformance tests pass against the executable.
+- [x] The full-screen tests pass, with pseudo-terminal checks of scrolling back, search, Ctrl-O and resize.
+- [x] Screens captured from both implementations for the same scripted session match after normalisation.
 
 ---
 

@@ -1492,7 +1492,6 @@ export const session_rows = (
     return [title, `${tui.ago(py_float(s.updated))} · ${calls}${cost}`] as const
   })
 
-export const unported_note = (ticket: string): string => `is not ported to this version yet (ticket ${ticket})`
 export const GATEWAY_DOC = "https://github.com/microsoft/FreeHand/blob/main/docs/gateway.md"
 export const MCP_TIMEOUT_S = 30.0
 export const PERMISSION_KEYS = ["project_instructions"] as const
@@ -1672,7 +1671,7 @@ export interface Composed {
 
 export interface InteractiveOptions {
   readonly console: Console
-  readonly log?: LogMarks | null
+  readonly log?: tui.ScreenLog | null
   readonly first?: string | null
   readonly overrides?: Dict
   readonly key_names?: ReadonlyArray<string>
@@ -1687,7 +1686,7 @@ export class Interactive {
     "/quit", "/vim", "/mouse"])
   cwd: string
   readonly c: Console
-  readonly logc: LogMarks | null
+  readonly logc: tui.ScreenLog | null
   readonly overrides: Dict
   readonly key_names: ReadonlyArray<string>
   readonly sign_in: SignIn | null
@@ -1858,7 +1857,7 @@ export class Interactive {
   apply_theme(name: string): void {
     if (name === this.renderer.theme) return
     this.renderer.set_theme(name)
-    this.logc?.reflow()
+    this.logc?.repaint()
     this.refresh()
   }
 
@@ -1985,8 +1984,17 @@ export class Interactive {
         history,
         needs_arg: NEEDS_ARG,
         vim: field(settings, "editor_mode") === "vim",
-        rows: this.c.height
+        rows: this.c.height,
+        log: this.logc
       })
+      tui.mouse_capture[0] = field(settings, "mouse") !== false
+      area.on_expand = () => this.spawn(this.expand_last())
+      if (this.logc !== null) {
+        this.logc.on_copy = (text) => {
+          this.spawn(this.copier(text))
+          area.flash(`Copied ${text.length} characters`, 2.0)
+        }
+      }
       const kind = field(settings, "context_bar")
       area.bar_kind = (meter.KINDS as ReadonlyArray<unknown>).includes(kind) ? kind as string : "wide"
       area.fork = (effect) => {
@@ -2545,7 +2553,16 @@ export class Interactive {
       if (cmd === "/undo") yield* this.undo()
       else if (cmd === "/fork") yield* this.fork()
       else if (cmd === "/resume") yield* this.resume()
-      else if (cmd === "/mouse") this.say(`${cmd} ${unported_note("32d2")}.`, "warn")
+      else if (cmd === "/mouse") {
+        const on = arg === "on" || arg === "off" ? arg === "on" : !tui.mouse_capture[0]
+        tui.mouse_capture[0] = on
+        yield* session.save_setting("mouse", on)
+        this.refresh()
+        this.say(on
+          ? "Mouse on: the wheel scrolls the conversation and a drag copies (Option-drag selects as the " +
+            "terminal does). /mouse turns it off."
+          : "Mouse off: select and copy as the terminal does; PgUp and PgDn scroll. /mouse turns it on.", "dim")
+      }
       else if (cmd === "/help") this.help()
       else if (cmd === "/model") yield* this.model(arg)
       else if (cmd === "/effort") {

@@ -73,7 +73,8 @@ const theme = (p: Palette): Record<string, string> => ({
   "syntax.constant": p.num!, "syntax.function": p.code!, "syntax.tag": p.accent!, "syntax.attribute": p.code!,
   "syntax.pseudo": "italic", "syntax.string": p.str!, "syntax.number": p.num!, "syntax.error": p.err!,
   "syntax.inserted": p.add!, "syntax.deleted": p.del!, "syntax.heading": "bold", "syntax.subheading": p.accent!,
-  "syntax.emph": "italic", "syntax.strong": "bold", "syntax.prompt": p.shell!
+  "syntax.emph": "italic", "syntax.strong": "bold", "syntax.prompt": p.shell!,
+  search: `bg:${p.band} ${p.warn} underline`, "search.current": `bg:${p.accent} ${p.band} bold`
 })
 
 const SCOPES: Readonly<Record<string, string>> = {

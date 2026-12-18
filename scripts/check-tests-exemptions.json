@@ -11,12 +11,5 @@
   "tests/test_runtime.py::test_harbor_adapter_points_at_the_packaged_runtime": "the Harbor adapter stays a standalone Python file (SPEC), so its tests stay in Python",
   "tests/test_terminal_theme.py::test_explicit_theme_at_startup_never_subscribes": "a pseudo-terminal test of the real program; pty tests stay in Python. OpenTUI sends its own queries and owns mode 2031, so tests/test_terminal_pty.py::test_an_explicit_theme_keeps_its_palette_whatever_the_terminal_says checks the same behaviour against the executable",
   "tests/test_terminal_theme.py::test_fullscreen_cli_follows_or_rechecks_background_and_restores_terminal": "a pseudo-terminal test of the real program; pty tests stay in Python. OpenTUI sends its own queries and owns mode 2031, so tests/test_terminal_pty.py::test_the_palette_follows_the_terminals_background checks the same behaviour against the executable",
-  "tests/test_terminal_theme.py::test_repainting_history_preserves_scroll_selection_search_and_partial_stream": "repainting keeps the full screen's scroll position, selection and search, which belong to ticket 32d2",
-  "tests/test_tui_fixes.py::test_a_copy_joins_what_was_wrapped_to_the_width_and_leaves_out_what_is_drawn_beside_it": "selection and copy on the full screen belong to ticket 32d2",
-  "tests/test_tui_fixes.py::test_a_drag_copies_the_text_not_the_thread_and_a_double_click_takes_a_word": "selection, copy and /mouse on the full screen belong to ticket 32d2",
-  "tests/test_tui_fixes.py::test_a_drag_takes_the_cell_it_ends_on_and_a_click_takes_nothing": "selection on the full screen belongs to ticket 32d2",
-  "tests/test_tui_fixes.py::test_alt_up_and_down_move_between_your_messages_and_end_goes_to_the_newest": "scrolling the full screen belongs to ticket 32d2",
-  "tests/test_tui_fixes.py::test_resizing_while_scrolled_back_keeps_the_place": "scrolling and resizing the full screen belong to ticket 32d2",
-  "tests/test_tui_fixes.py::test_search_marks_the_matches_and_moves_between_them": "search on the full screen belongs to ticket 32d2",
   "tests/test_wrap.py::test_importing_freehand_style_is_what_teaches_rich": "patches rich's word splitter; the port has no rich, and tui.wrap calls its CJK-aware words() itself"
 }
