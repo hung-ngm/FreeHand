@@ -273,15 +273,76 @@ jobs:
               python .github/scripts/harbor_task.py --image $image
           done
 
-  install-script:
+  release-files:
+    name: Release files
     needs: [scope, quality]
     if: needs.scope.outputs.full == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - run: FREEHAND_INSTALL_SPEC="$PWD" sh install.sh
-      - run: ~/.local/bin/freehand --version
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - run: bun install --frozen-lockfile --os='*' --cpu='*' --libc='*'
+      - run: bun run build:release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  install-script:
+    name: Install script (${{ matrix.os }})
+    needs: [scope, quality, release-files]
+    if: needs.scope.outputs.full == 'true'
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    env:
+      FREEHAND_DOWNLOAD_BASE: http://127.0.0.1:8765
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: dist
+      - name: Serve the release files built in this run
+        run: |
+          (cd dist && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsS -o /dev/null "$FREEHAND_DOWNLOAD_BASE/SHA256SUMS" && break
+            sleep 1
+          done
+          echo "VERSION=$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')" >> "$GITHUB_ENV"
+      - name: The install script installs a working freehand on this runner
+        run: |
+          FREEHAND_INSTALL_DIR="$RUNNER_TEMP/bin" sh install.sh | tee "$RUNNER_TEMP/install.log"
+          test "$("$RUNNER_TEMP/bin/freehand" --version)" = "freehand $VERSION"
+      - name: Under Rosetta it installs the Apple silicon executable, and the Intel one starts
+        if: runner.os == 'macOS'
+        run: |
+          FREEHAND_INSTALL_DIR="$RUNNER_TEMP/rosetta" arch -x86_64 sh install.sh | tee "$RUNNER_TEMP/rosetta.log"
+          grep -q "Downloading freehand-darwin-arm64 " "$RUNNER_TEMP/rosetta.log"
+          test "$(arch -x86_64 sh -c 'chmod +x dist/freehand-darwin-x64 && dist/freehand-darwin-x64 --version')" = \
+            "freehand $VERSION"
+      - name: The install script installs a working freehand in clean glibc and musl containers
+        if: runner.os == 'Linux'
+        run: |
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+          check='sh /install.sh > /tmp/install.log && grep -q "Downloading $ASSET " /tmp/install.log &&
+            test "$(~/.local/bin/freehand --version)" = "freehand $VERSION"'
+          for target in amd64:x64 arm64:arm64; do
+            platform=${target%%:*} arch=${target##*:}
+            docker run --rm --network host --platform linux/$platform -v "$PWD/install.sh:/install.sh:ro" \
+              -e FREEHAND_DOWNLOAD_BASE -e VERSION -e ASSET=freehand-linux-$arch debian:bookworm-slim sh -ec \
+              "apt-get update -qq && apt-get install -y -qq curl > /dev/null && $check"
+            docker run --rm --network host --platform linux/$platform -v "$PWD/install.sh:/install.sh:ro" \
+              -e FREEHAND_DOWNLOAD_BASE -e VERSION -e ASSET=freehand-linux-$arch-musl alpine:3.22 sh -ec \
+              "apk add --no-cache libstdc++ libgcc > /dev/null && $check"
+          done
 
   desktop-dependencies:
     needs: [scope, quality]
@@ -313,7 +374,8 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [scope, quality, core, browser, runtime-python39, typescript, typescript-binary, delivery, install-script, desktop-dependencies]
+    needs: [scope, quality, core, browser, runtime-python39, typescript, typescript-binary, delivery, release-files,
+      install-script, desktop-dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
