@@ -845,14 +845,14 @@ through the daemon. Servers are still reached from bash and never become model t
 
 ### 32: Terminal interface
 
-Split into 32a, 32b, 32c, 32c2 and 32d along instruction 3 below, because it does not fit one context window.
-Ticket 32 is done when all five are done.
+Split into 32a, 32b, 32c, 32c2, 32d and 32d2 along instruction 3 below, because it does not fit one context window.
+Ticket 32 is done when all six are done.
 
 **Delivers:** running `freehand` with no arguments opens the terminal interface, which looks and behaves as today.
 
 **Blocked by:** 04, 25, 27.
 
-**Instructions** (shared by 32a to 32d and 32c2)
+**Instructions** (shared by 32a to 32d2)
 
 1. Build on the approach chosen in ticket 04.
 2. This is the one place the same-shape rule does not apply. Keep the module names; design the internals for the
@@ -978,28 +978,57 @@ session for `--resume` without an id, and the replay of a resumed session.
 - [x] A pseudo-terminal check of resuming a session (`freehand -c`, then `/resume`) passes against `build/freehand`
   and against Python.
 
-### 32d: Terminal interface: themes, styles and full-screen mode
+### 32d: Terminal interface: themes, styles and the context-edit slam
 
-- [ ] Done
+Split into 32d and 32d2 because themes and the full screen do not fit one context window: 32d has the palettes,
+the terminal's background, syntax colours and the slam; 32d2 has the full screen's scrolling, search, selection,
+copy, `/mouse`, Ctrl-O and resizing while scrolled back.
 
-**Delivers:** dark and light palettes, the terminal's background asked for and followed, syntax colours in code
-blocks, the context-edit slam, and the full screen's scrolling, search, selection, copy, Ctrl-O and resize.
+- [x] Done
+
+**Delivers:** dark and light palettes, the terminal's background asked for at every start and followed while
+`/theme` is auto (`/theme auto` asks again), syntax colours in code blocks, and the context-edit slam on its stage
+between the activity line and the input.
 
 **Blocked by:** 32c2.
 
 **Instructions**
 
-1. Port `style`, `terminal_theme`, the rest of `meter` (the slam and its stage) and the full screen of `tui`
-   (`ScreenLog`, `LogConsole`); 32a has the log, tail and resize parts of `ScreenLog` in `src/freehand/tui.ts`.
+1. Port `style` (the background reply, the start answer and the syntax colours), `terminal_theme` and the rest of
+   `meter` (the slam and its stage). OpenTUI already sets mode 2031 at start, resets it on exit and asks for the
+   background; `terminal_theme` reads the reports through OpenTUI's input handlers and asks again on `/theme auto`.
 2. Port `meter` and `brand` with `tests/test_meter.py`; ticket 27 left them because only the terminal draws them,
    and 32a ported only the parts the welcome and the footer draw.
-3. Port the tests of this part: `tests/test_terminal_theme.py`, `tests/test_meter.py`, and the tests of
-   `tests/test_terminal.ts` and `tests/test_tui_fixes.ts` exempted for 32d.
+3. Port the tests of this part: `tests/test_terminal_theme.py`, `tests/test_meter.py`, the code-block test of
+   `tests/test_terminal.ts` and the theme test of `tests/test_tui_fixes.ts`; rename the other 32d exemptions and
+   those of `tests/test_terminal_theme.py` that need the full screen to 32d2.
+
+**Verify**
+
+- [x] Translated tests of this part pass, and no ticket-32d exemption is left.
+- [x] A pseudo-terminal check of the terminal's background (a light terminal at start, then `/theme auto` after it
+  turns dark, and a mode-2031 report) passes against `build/freehand` and against Python.
+- [x] The existing pseudo-terminal checks still pass against `build/freehand`.
+
+### 32d2: Terminal interface: the full screen
+
+- [ ] Done
+
+**Delivers:** the full screen's scrolling, search, selection, copy, `/mouse`, Ctrl-O and resize.
+
+**Blocked by:** 32d.
+
+**Instructions**
+
+1. Port the full screen of `tui` (`ScreenLog`, `LogConsole`); 32a has the log, tail and resize parts of
+   `ScreenLog` in `src/freehand/tui.ts`. Wire Ctrl-O to `Interactive.expand_last()`, `Renderer.expand_last()` and
+   `ScreenLog.reflow()`, and replace the `/mouse` note.
+2. Port the tests of this part: the exemptions that name ticket 32d2.
 
 **Verify**
 
 - [ ] The interactive and pseudo-terminal conformance tests pass against the executable.
-- [ ] The full-screen tests pass.
+- [ ] The full-screen tests pass, with pseudo-terminal checks of scrolling back, search, Ctrl-O and resize.
 - [ ] Screens captured from both implementations for the same scripted session match after normalisation.
 
 ---
@@ -1033,7 +1062,7 @@ blocks, the context-edit slam, and the full screen's scrolling, search, selectio
 **Delivers:** a person installs FreeHand with one command and gets the right binary; the repository contains no
 Python harness.
 
-**Blocked by:** 26, 29, 30, 31, 32d, 33.
+**Blocked by:** 26, 29, 30, 31, 32d2, 33.
 
 **Instructions**
 
@@ -1100,9 +1129,10 @@ Python harness.
 | 32b | Terminal interface: interrupt, queued messages and shell commands | 32a |
 | 32c | Terminal interface: pickers, settings and commands | 32b |
 | 32c2 | Terminal interface: sessions, undo and rewind | 32c |
-| 32d | Terminal interface: themes, styles and full-screen mode | 32c2 |
+| 32d | Terminal interface: themes, styles and the context-edit slam | 32c2 |
+| 32d2 | Terminal interface: the full screen | 32d |
 | 33 | Desktop app bundles the executable | 28 |
-| 34 | Release pipeline, install script, and removal of the Python harness | 26, 29, 30, 31, 32d, 33 |
+| 34 | Release pipeline, install script, and removal of the Python harness | 26, 29, 30, 31, 32d2, 33 |
 
 Tickets that can start immediately: 01 and 02. After 06, up to seven runtime tickets can proceed in parallel.
 

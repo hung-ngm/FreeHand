@@ -1,10 +1,12 @@
 """The full screen as a person sees it: the first message, a reply in Markdown, a run of commands, stopping a turn,
 a message typed while the model works, shell commands, the first-start sign-in, the model picker, the question
-whether to trust a folder and resuming a session.
+whether to trust a folder, resuming a session and following the terminal's background.
 With --terminal-binary these run the compiled executable instead of `python -m freehand`."""
 from __future__ import annotations
 
 import json
+import os
+import re
 import time
 
 import pytest
@@ -14,12 +16,46 @@ from freehand import session
 from freehand.runtime import auth
 from pty_driver import Pty, environment
 
+LIGHT_DIM, DARK_DIM = "38;2;102;102;107", "38;2;156;156;161"
+
+
+class Answering(Pty):
+    def __init__(self, *args, background="dark", **kwargs):
+        self.background = background
+        super().__init__(*args, **kwargs)
+
+    def _read(self):
+        query = re.compile(rb"\x1b\[6n|\x1b\]11;\?(?:\x07|\x1b\\)|\x1b\[\?2031\$p|\x1b\[\?996n")
+        pending = b""
+        while True:
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            with self._lock:
+                self._buf += chunk
+                self.screen.feed(self._decoder.decode(chunk))
+            pending += chunk
+            end = 0
+            for match in query.finditer(pending):
+                end = match.end()
+                asked = match.group()
+                rgb = "ffff/ffff/ffff" if self.background == "light" else "0000/0000/0000"
+                answer = {b"\x1b[6n": "\x1b[1;1R", b"\x1b[?2031$p": "\x1b[?2031;2$y",
+                          b"\x1b[?996n": f"\x1b[?997;{2 if self.background == 'light' else 1}n"}.get(
+                    asked, f"\x1b]11;rgb:{rgb}\x1b\\")
+                os.write(self.master, answer.encode())
+            pending = pending[end:][-64:]
+
 
 @pytest.fixture
 def terminal(tmp_path, isolated_home):
     opened = []
 
-    def start(script, cols=100, rows=30, models=None, trusted=True, key="sk-test", local=True, args=()):
+    def start(script, cols=100, rows=30, models=None, trusted=True, key="sk-test", local=True, args=(),
+              theme="dark", background=None):
         work = tmp_path / "work"
         work.mkdir(exist_ok=True)
         (work / "a.txt").write_text("alpha\n")
@@ -27,11 +63,15 @@ def terminal(tmp_path, isolated_home):
         if local:
             session.save_setting("api_base", srv.url)
         session.save_setting("session_titles", "off")
-        session.save_setting("theme", "dark")
+        session.save_setting("theme", theme)
         if trusted:
             session.set_trust(work, True)
         keys = {"OPENAI_API_KEY": key} if key else {}
-        term = Pty(list(args), work, environment(tmp_path, isolated_home, **keys), cols=cols, rows=rows)
+        if background:
+            keys.update(COLORTERM="truecolor", PROMPT_TOOLKIT_COLOR_DEPTH="DEPTH_24_BIT")
+        env = environment(tmp_path, isolated_home, **keys)
+        term = (Answering(list(args), work, env, cols=cols, rows=rows, background=background) if background
+                else Pty(list(args), work, env, cols=cols, rows=rows))
         opened.append((term, srv))
         return term, srv
 
@@ -238,3 +278,48 @@ def test_continue_replays_the_last_session_and_resume_switches_to_an_earlier_one
     sent = json.dumps(servers["apples"].requests[1]["input"])
     assert "tell me about apples" in sent and "and now?" in sent and "pears" not in sent
     assert len(servers["pears"].requests) == 1
+
+
+def wait_raw(term, words, start, timeout=20.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if words in term.raw[start:]:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"{words!r} was not drawn; the screen shows:\n{term.shown}")
+
+
+def test_the_palette_follows_the_terminals_background(terminal):
+    term, srv = terminal([], theme="auto", background="light")
+    term.wait_shown("? for shortcuts")
+    wait_raw(term, LIGHT_DIM, 0)
+    assert DARK_DIM not in term.raw
+    term.background = "dark"
+    start = len(term.raw)
+    term.send("/theme auto\r")
+    term.wait_shown("Theme: auto")
+    wait_raw(term, DARK_DIM, start)
+    term.background = "light"
+    start = len(term.raw)
+    term.send("\x1b[?997;2n")
+    wait_raw(term, LIGHT_DIM, start)
+    term.send("draft stays")
+    term.wait_shown("› draft stays")
+    term.send("\x15")
+    quit_cleanly(term)
+    assert term.mode(2031) is not True
+    assert all(fragment not in term.text for fragment in ("997;", "2031;", "11;rgb:"))
+    assert srv.requests == []
+
+
+def test_an_explicit_theme_keeps_its_palette_whatever_the_terminal_says(terminal):
+    term, _ = terminal([], theme="dark", background="light")
+    term.wait_shown("? for shortcuts")
+    wait_raw(term, DARK_DIM, 0)
+    start = len(term.raw)
+    term.send("\x1b[?997;2n\x1b]11;rgb:ffff/ffff/ffff\x1b\\draft")
+    term.wait_shown("› draft")
+    assert LIGHT_DIM not in term.raw[start:]
+    term.send("\x15")
+    quit_cleanly(term)
+    assert "997;" not in term.text

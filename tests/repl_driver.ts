@@ -19,7 +19,8 @@ export const wait_until = (cond: () => boolean, what = "condition", timeout = 20
 
 const ESC = "\\u001b"
 const SEQUENCES = new RegExp(
-  `${ESC}\\[200~([\\s\\S]*?)${ESC}\\[201~|${ESC}\\[[0-9;?]*[ -/]*[@-~]|${ESC}O.|${ESC}(?!${ESC})[\\s\\S]|[\\s\\S]`,
+  `${ESC}\\[200~([\\s\\S]*?)${ESC}\\[201~|${ESC}\\][^\\u0007${ESC}]*(?:\\u0007|${ESC}\\\\)|` +
+    `${ESC}\\[[0-9;?]*[ -/]*[@-~]|${ESC}O.|${ESC}(?!${ESC})[\\s\\S]|[\\s\\S]`,
   "gu"
 )
 
@@ -28,12 +29,13 @@ export interface Keyed {
   paste(text: string): void
 }
 
-export const keys = (area: Keyed, raw: string): void => {
+export const keys = (area: Keyed, raw: string, report: (sequence: string) => boolean = () => false): void => {
   for (const m of raw.matchAll(SEQUENCES)) {
     if (m[1] !== undefined) {
       area.paste(m[1])
       continue
     }
+    if (report(m[0])) continue
     const k = parseKeypress(m[0])
     if (k) area.press({ name: k.name, ctrl: k.ctrl, meta: k.meta || k.option, shift: k.shift, sequence: k.sequence })
   }
@@ -53,14 +55,22 @@ export class Driver {
     session_dir: string,
     cwd: string,
     width = 120,
-    options: { readonly prompt?: boolean; readonly sign_in?: ui.SignIn } = {}
+    options: {
+      readonly prompt?: boolean
+      readonly sign_in?: ui.SignIn
+      readonly write?: (text: string) => void
+    } = {}
   ): Effect.Effect<Driver, never, ui.InteractiveServices | Scope.Scope> {
     return Effect.gen(function*() {
       const buffer = { text: "" }
       const console = new tui.TextConsole((text) => {
         buffer.text += text
       }, width)
-      const app = yield* ui.Interactive.make(session_dir, cwd, { console, sign_in: options.sign_in ?? cli.sign_in })
+      const app = yield* ui.Interactive.make(session_dir, cwd, {
+        console,
+        sign_in: options.sign_in ?? cli.sign_in,
+        write: options.write ?? null
+      })
       const drv = new Driver(app, buffer)
       drv.fiber = yield* Effect.forkScoped(app.run({ refresh: () => {} }))
       const fiber = drv.fiber
@@ -92,7 +102,7 @@ export class Driver {
   }
 
   send(raw: string): void {
-    keys(this.app.area, raw)
+    keys(this.app.area, raw, (sequence) => this.app.terminal_theme.report(sequence))
   }
 
   turn(text: string): Effect.Effect<void> {

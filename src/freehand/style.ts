@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect"
 import { getenv } from "./runtime/pycompat.ts"
+import { highlight } from "./syntax.js"
 
 export type Palette = Readonly<Record<string, string>>
 
@@ -21,11 +22,26 @@ export const PALETTES: Readonly<Record<string, Palette>> = {
   }, "#D49400 #E86A0C #EC3B3B #EC3A7C #C232BE #6B3FF2 #2F6BF0 #0FA3D6")
 }
 
+export const asked: Array<string | null> = []
+
+const ESC = "\\u001b"
+const BACKGROUND = new RegExp(
+  `^(?:${ESC}\\]11;)?rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})(?:\\u0007|${ESC}\\\\)?$`
+)
+
+export const background_theme = (reply: string): string | null => {
+  const m = BACKGROUND.exec(reply)
+  if (!m) return null
+  const [r, g, b] = m.slice(1).map((x) => Number.parseInt(x, 16) / (16 ** x.length - 1))
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b! > 0.5 ? "light" : "dark"
+}
+
 export const THEMES = ["auto", ...Object.keys(PALETTES)] as const
 
 export const detect = (setting: unknown): Effect.Effect<string> =>
   Effect.gen(function*() {
     if (typeof setting === "string" && Object.hasOwn(PALETTES, setting)) return setting
+    if (asked[0]) return asked[0]
     const fgbg = (yield* getenv("COLORFGBG")) ?? ""
     const background = Number.parseInt(fgbg.split(";").at(-1) ?? "", 10)
     if (Number.isNaN(background)) return "dark"
@@ -53,8 +69,42 @@ const theme = (p: Palette): Record<string, string> => ({
   "markdown.s": "strike", "table.header": "bold", placeholder: p.dim!, flash: p.warn!, key: p.accent!,
   "rule.shell": p.shell!, prompt: p.dim!, "prompt.shell": `bold ${p.shell}`, suggest: "",
   "suggest.selected": `bold ${p.accent}`, "suggest.desc": p.dim!, "suggest.desc.selected": p.accent!,
-  "suggest.mark": p.accent!
+  "suggest.mark": p.accent!, "syntax.comment": `italic ${p.dim}`, "syntax.keyword": p.accent!,
+  "syntax.constant": p.num!, "syntax.function": p.code!, "syntax.tag": p.accent!, "syntax.attribute": p.code!,
+  "syntax.pseudo": "italic", "syntax.string": p.str!, "syntax.number": p.num!, "syntax.error": p.err!,
+  "syntax.inserted": p.add!, "syntax.deleted": p.del!, "syntax.heading": "bold", "syntax.subheading": p.accent!,
+  "syntax.emph": "italic", "syntax.strong": "bold", "syntax.prompt": p.shell!
 })
+
+const SCOPES: Readonly<Record<string, string>> = {
+  comment: "syntax.comment", keyword: "syntax.keyword", literal: "syntax.constant", title: "syntax.function",
+  "title.function": "syntax.function", "title.class": "syntax.function", meta: "syntax.function",
+  name: "syntax.tag", attr: "syntax.attribute", attribute: "syntax.attribute", "variable.language": "syntax.pseudo",
+  string: "syntax.string", regexp: "syntax.string", number: "syntax.number", addition: "syntax.inserted",
+  deletion: "syntax.deleted", section: "syntax.heading", emphasis: "syntax.emph", strong: "syntax.strong",
+  "meta.prompt": "syntax.prompt"
+}
+
+const ENTITIES: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: "\"", "#x27": "'" }
+const MARKUP = /<span class="hljs-([^" ]+)((?: [^" ]+_)*)">|<\/span>|([^<]+)/g
+
+export const syntax = (code: string, lexer: string): Array<readonly [string, string]> => {
+  const html = highlight(code, lexer)
+  if (html === null) return [["", code]]
+  const stack: Array<string> = [""]
+  const out: Array<readonly [string, string]> = []
+  for (const m of html.matchAll(MARKUP)) {
+    if (m[3] !== undefined) {
+      out.push([stack.at(-1)!, m[3].replace(/&(amp|lt|gt|quot|#x27);/g, (_, e: string) => ENTITIES[e]!)])
+    } else if (m[1] !== undefined) {
+      const scope = [m[1], ...(m[2] ?? "").split(" ").filter(Boolean).map((s) => s.slice(0, -1))].join(".")
+      stack.push(SCOPES[scope] ?? stack.at(-1)!)
+    } else if (stack.length > 1) {
+      stack.pop()
+    }
+  }
+  return out
+}
 
 const ATTRIBUTES = new Set(["bold", "dim", "italic", "underline", "strike", "reverse"])
 

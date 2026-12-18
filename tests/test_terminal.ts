@@ -211,6 +211,21 @@ it("test_a_slash_command_is_echoed_without_starting_a_turn", () => {
   expect(out.text.split("\n").slice(0, -1).slice(-3)).toEqual([" │", " › /theme", " │  Theme: dark"])
 })
 
+it("test_code_blocks_use_the_palette_on_a_dark_and_on_a_light_terminal", () => {
+  for (const [theme, p] of Object.entries(style.PALETTES)) {
+    const log = new tui.ScreenLog(80, 24)
+    const r = new ui.Renderer(log, { theme })
+    r.write("```python\ndef f():\n    return 'x'  # why\n```\n", "text")
+    r.close_line()
+    const spans = log.lines().flat().map(([name, text]) => [style.look(name, p), text] as const)
+    const coloured = (word: string) => spans.find(([, text]) => text.includes(word))![0]
+    expect(coloured("def").fg).toBe(p.accent)
+    expect(coloured("x").fg).toBe(p.str)
+    expect(coloured("# why")).toEqual({ fg: p.dim, italic: true })
+    expect(spans.some(([look]) => look.bg)).toBe(false)
+  }
+})
+
 it.live("test_the_activity_line_names_the_running_command_and_times_it", () =>
   in_tmp((tmp_path) =>
     Effect.scoped(Effect.gen(function*() {
