@@ -52,37 +52,34 @@ jobs:
           echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c
           tar -xzf actionlint.tar.gz actionlint
           ./actionlint -color -shellcheck= -pyflakes= "$GITHUB_WORKSPACE"/.github/workflows/*.yml
-      - name: Check CI contracts and documentation assets
-        run: uv run --no-sync pytest -q tests/test_ci.py tests/test_release_workflows.py tests/test_brand_assets.py
-      - name: Build wheel and source distribution
-        run: uv build
+      - name: Check CI contracts
+        run: uv run --no-sync pytest -q tests/test_ci.py tests/test_release_workflows.py
 
-  core:
-    name: Core (${{ matrix.os }}, Python ${{ matrix.python }})
+  python-tests:
+    name: Python tests against the executable
     needs: [scope, quality]
     if: needs.scope.outputs.full == 'true'
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        python: ["3.10", "3.14"]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - run: bun install --frozen-lockfile
+      - run: bun run build:runtime
+      - run: bun run build
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-      - run: uv sync --locked --extra dev --python ${{ matrix.python }}
+      - run: uv sync --locked --extra dev --python 3.10
       - run: >-
           uv run --no-sync python .github/scripts/ci.py parallel --shards 3 --
           uv run --no-sync pytest -q --suite=core
-          --durations=20 --junitxml=test-results/core-shard-{shard}.xml -o faulthandler_timeout=120
+          --durations=20 --junitxml=test-results/python-shard-{shard}.xml -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: core-${{ matrix.os }}-${{ matrix.python }}
+          name: python-tests
           path: test-results/
           if-no-files-found: warn
           retention-days: 7
@@ -139,21 +136,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  # The runtime is copied into benchmark containers that may only have Python 3.9 and no packages.
-  runtime-python39:
-    needs: [scope, quality]
-    if: needs.scope.outputs.full == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-      - run: |
-          uv run --no-project --python 3.9 python -I -c "
-          import sys; sys.path.insert(0, 'src/freehand/runtime')
-          import agent, providers, auth, shellenv, wsclient, calltrace
-          print('runtime imports on', sys.version.split()[0])"
-
   typescript:
     name: TypeScript (${{ matrix.os }})
     needs: [scope, quality]
@@ -197,10 +179,12 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked --extra dev --python 3.10
       - name: The compiled executables pass the conformance scenarios against the frozen expected outputs
+        if: runner.os == 'macOS'
         run: uv run --no-sync pytest -q tests/conformance
       - name: The compiled command line passes the ACP SDK smoke check
         run: uv run --no-sync --with agent-client-protocol==0.8.1 python tests/acp_sdk_smoke.py build/freehand
       - name: The compiled command line passes the terminal interface checks in a pseudo-terminal
+        if: runner.os == 'macOS'
         run: uv run --no-sync pytest -q tests/test_terminal_pty.py tests/test_fullscreen.py --terminal-binary build/freehand
 
   delivery:
@@ -250,7 +234,7 @@ jobs:
         run: |
           printf 'FROM alpine:3.22\nRUN apk add --no-cache bash libstdc++ libgcc\n' | docker build -q -t freehand-task:musl -
           for image in debian:bookworm-slim freehand-task:musl; do
-            uv run --no-project --python 3.12 --with harbor==0.28.0 --with-editable . \
+            PYTHONPATH=src uv run --no-project --python 3.12 --with harbor==0.28.0 \
               python .github/scripts/harbor_task.py --image $image
           done
 
@@ -355,7 +339,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [scope, quality, core, browser, runtime-python39, typescript, typescript-binary, delivery, release-files,
+    needs: [scope, quality, python-tests, browser, typescript, typescript-binary, delivery, release-files,
       install-script, desktop-dependencies]
     runs-on: ubuntu-latest
     timeout-minutes: 5

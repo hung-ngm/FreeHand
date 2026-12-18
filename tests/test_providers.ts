@@ -1,7 +1,8 @@
 import { expect, it } from "@effect/vitest"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, sep } from "node:path"
 import * as Cause from "effect/Cause"
 import * as Digest from "effect/crypto/Digest"
 import * as Deferred from "effect/Deferred"
@@ -868,23 +869,24 @@ it.effect("test_chat_service_that_ignores_stream_still_works", () =>
     })
   ))
 
-it.effect("a run from source records the src_hash Python records for the runtime directory", () =>
+it.effect("a run from source records the sha256 of the runtime directory's sorted paths and contents", () =>
   temporary((tmp_path) =>
     Effect.gen(function*() {
       const srv = new FakeChat([{ content: "done" }])
       const h = chat_session(tmp_path, srv.url)
       expect(yield* run_agent(h, srv.client)).toBe(0)
       const runtime_dir = join(import.meta.dirname, "..", "src", "freehand", "runtime")
-      const python = Bun.spawnSync([
-        "python3",
-        "-I",
-        "-B",
-        "-c",
-        "import sys; sys.path.insert(0, sys.argv[1]); import agent; print(agent.src_hash(agent.RUNTIME_DIR))",
-        runtime_dir
-      ])
-      expect(python.exitCode).toBe(0)
-      expect(meta(h).src_hash).toBe(python.stdout.toString().trim())
+      const parts = (readdirSync(runtime_dir, { recursive: true }) as Array<string>).map((name) => name.split(sep))
+        .filter((p) => !p.includes("__pycache__") && statSync(join(runtime_dir, ...p)).isFile())
+        .sort((a, b) => {
+          for (let i = 0; i < Math.min(a.length, b.length); i++) {
+            if (a[i] !== b[i]) return a[i]! < b[i]! ? -1 : 1
+          }
+          return a.length - b.length
+        })
+      const hash = createHash("sha256")
+      for (const p of parts) hash.update(p.join("/")).update(readFileSync(join(runtime_dir, ...p)))
+      expect(meta(h).src_hash).toBe(hash.digest("hex"))
     })
   ))
 

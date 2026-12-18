@@ -8,7 +8,7 @@ do the same.
 ```bash
 uv sync --extra dev                                # set up
 uv run pyflakes src tests .github/scripts          # lint; must print nothing
-uv run pytest -q tests/test_runtime.py -k <name>   # targeted test (fast: run this while iterating)
+uv run pytest -q tests/test_harbor.py -k <name>    # targeted test (fast: run this while iterating)
 uv run pytest -q tests/test_web_e2e.py --require-browser  # targeted real-browser test file
 # Broad local core check (3 parallel shards, ~1.5-2 min); avoid single-threaded `pytest -q` (~15 min with Chrome):
 uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core
@@ -30,13 +30,6 @@ uv run pytest -q tests/conformance                # the executables against the 
 
 While iterating locally, run `pyflakes` and only the directly affected test file(s); leave the full cross-OS and full
 browser suite to GitHub CI rather than running single-threaded `uv run pytest -q` after every edit.
-
-When changing `src/freehand/runtime/`, verify stdlib-only Python 3.9 imports:
-
-```bash
-uv run --no-project --python 3.9 python -I -c \
-  "import sys; sys.path.insert(0, 'src/freehand/runtime'); import agent, providers, auth, shellenv, wsclient, calltrace"
-```
 
 When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm run test:build-deps`, and
 `npm run test:updates` inside `desktop/`.
@@ -65,8 +58,7 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
   compaction or approval prompt.
 - A change in behaviour comes with a test. Never call a real model API from a test.
 - The version is `version` in the root `package.json`; `desktop/package.json` and `desktop/package-lock.json` must
-  match it. `__version__` in `src/freehand/__init__.py` and `VERSION` in `src/freehand/runtime/agent.py` must match
-  each other and keep the Python release's number until the Python harness is removed.
+  match it.
 - Do not edit `CHANGELOG.md` in ordinary pull requests; maintainers update it at release time to avoid merge conflicts.
 - Lines are at most 120 characters. Comments say why, not what.
 - Never write credentials, tokens or the contents of `~/.freehand/auth.json` to a log, transcript or test fixture.

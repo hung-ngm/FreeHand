@@ -1,6 +1,6 @@
 """Independent ACP 0.8.1 SDK check; run with `uv run --with agent-client-protocol==0.8.1 python tests/acp_sdk_smoke.py`.
 
-Pass an executable such as `build/freehand` to check it instead of `python -m freehand`.
+It checks build/freehand, or the executable named as its argument.
 
 This is deliberately outside pytest collection: the SDK is not a Freehand production or test-suite dependency.
 All model requests are sent to the offline fixture in a temporary FREEHAND_HOME.
@@ -15,6 +15,7 @@ from pathlib import Path
 
 from acp import PROTOCOL_VERSION, Client, spawn_agent_process, text_block
 
+import home_files
 from fakes import FakeResponses, call, say
 
 
@@ -35,14 +36,14 @@ class DemoClient(Client):
 
 
 async def check(root: Path, command: list[str]):
-    from freehand import session
     os.environ["FREEHAND_HOME"] = str(root / "home")
     work = root / "work"
     work.mkdir()
     srv = FakeResponses([[say("SDK connected")],
                          [call("bash", 1, command="printf SDK-running; sleep 20; touch should-not-exist")],
                          [say("SDK resumed")]])
-    session.write_settings({"api_base": srv.url, "model": "offline", "auth": "none", "session_titles": "off"})
+    home_files.write_json(home_files.settings_path(),
+                          {"api_base": srv.url, "model": "offline", "auth": "none", "session_titles": "off"})
     env = {k: v for k, v in os.environ.items()
            if not any(s in k for s in ("TOKEN", "API_KEY", "SECRET", "FREEHAND_SESSION"))}
     client = DemoClient()
@@ -73,5 +74,7 @@ async def check(root: Path, command: list[str]):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="freehand-acp-sdk-") as temp:
-        command = [str(Path(sys.argv[1]).resolve())] if len(sys.argv) > 1 else [sys.executable, "-m", "freehand"]
+        default = Path(__file__).resolve().parents[1] / "build" / "freehand"
+        executable = Path(sys.argv[1]) if len(sys.argv) > 1 else default
+        command = [str(executable.resolve())]
         asyncio.run(asyncio.wait_for(check(Path(temp), command), 30))

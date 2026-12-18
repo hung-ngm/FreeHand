@@ -103,8 +103,8 @@ cache and built-in-table precedence, with the bundled snapshot as an additional 
 enable context compaction; that remains a separate setting.
 
 The snapshot ships with the Python package and desktop app; builds and normal use do not download it. Maintainers
-can update it with `uv run python scripts/model-metadata.py`, or generate it offline with
-`uv run python scripts/model-metadata.py --source /path/to/api.json`. The same input produces the same file.
+can update it with `bun scripts/model-metadata.ts`, or generate it offline with
+`bun scripts/model-metadata.ts --source /path/to/api.json`. The same input produces the same file.
 Custom request headers, capability declarations, pricing editors and named parameter variants are not implemented.
 
 Connection changes affect **new conversations only**; an existing conversation retains its connection snapshot,

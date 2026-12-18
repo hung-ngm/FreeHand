@@ -10,6 +10,7 @@ import * as auth from "../src/freehand/runtime/auth.ts"
 import { type Dict, float_ } from "../src/freehand/runtime/pycompat.ts"
 import * as session from "../src/freehand/session.ts"
 import { cli_layer, in_tmp } from "./headless.ts"
+import { generate } from "../scripts/model-metadata.ts"
 import { bench_get, bench_post, start } from "./web.ts"
 
 const ROOT = join(import.meta.dirname, "..")
@@ -189,4 +190,15 @@ it("test_bundle_lookup_returns_independent_values_and_missing_snapshot_is_option
   } finally {
     modelmetadata.tools.bundled = real
   }
+})
+
+it("test_generator_is_reproducible_offline_and_does_not_replace_snapshot_with_empty_catalog", () => {
+  const raw = new TextEncoder().encode(JSON.stringify({ p: { models: { coder: catalog_entry() } } }))
+  const first = generate(raw)
+  expect(generate(raw)).toBe(first)
+  const generated = JSON.parse(first!) as Dict
+  expect(generated.source).toBe(session.DEFAULT_CATALOG_URL)
+  expect(String(generated.sha256)).toHaveLength(64)
+  expect(((generated.models as Dict).coder as Dict).max_output_tokens).toBe(12000)
+  expect(generate(new TextEncoder().encode("{}"))).toBeNull()
 })

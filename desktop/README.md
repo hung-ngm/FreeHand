@@ -1,7 +1,7 @@
 # Freehand desktop
 
 A window around `freehand web`. The Electron shell has no agent logic: released builds include the CLI, while a
-development checkout prefers its own `.venv` CLI, then an installed `freehand`. It asks for the background server
+development checkout prefers its own `build/freehand`, then an installed `freehand`. It asks for the background server
 (`freehand web --background`, which starts one when there
 is none) and shows its page. Sessions, settings and credentials are the ones the terminal uses (`~/.freehand`), so
 a session started in one can be continued in the other.
@@ -66,7 +66,7 @@ npm run smoke      # loads the page in a hidden window, prints one JSON line abo
 `npm start` reads UI files from this checkout's `src/freehand/web/`, including when the background service is busy
 and still running an older build. Reopen or reload the window after UI edits. Authentication and API requests still
 go to the shared service, so running turns and terminals keep working. Packaged apps use their bundled UI snapshot;
-Python/backend edits take effect when the service can restart after its running work finishes.
+backend edits take effect after `bun run build`, when the service can restart after its running work finishes.
 
 `FREEHAND_DESKTOP_SHOT=/path/to/window.png npm run smoke` also saves a picture of the window.
 

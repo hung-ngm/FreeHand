@@ -39,13 +39,13 @@ def test_publishers_require_the_shared_checks_on_the_release_ref(workflow, publi
 def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dependencies():
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
-    tests = job(source, "core")
-    assert "os: [ubuntu-latest]" in tests
-    assert 'python: ["3.10", "3.14"]' in tests
-    assert "pytest -q --suite=core" in tests
+    tests = job(source, "python-tests")
+    assert "runs-on: ubuntu-latest" in tests
+    assert tests.index("bun run build") < tests.index("pytest -q --suite=core")
     quality = job(source, "quality")
-    for command in ("pyflakes src tests .github/scripts", "node --check", "uv build", "actionlint"):
+    for command in ("pyflakes src tests .github/scripts", "node --check", "actionlint"):
         assert command in quality
+    assert "uv build" not in source
     browser = job(source, "browser")
     assert "--suite=browser --require-browser" in browser
     assert "os: [ubuntu-latest]" in browser
@@ -59,7 +59,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "--impl" not in source
     for command in ("bun run build", "pytest -q tests/conformance\n", "--terminal-binary build/freehand"):
         assert command in executable
-    assert "--python 3.9" in job(source, "runtime-python39")
+    assert "runtime-python39" not in source and "--python 3.9" not in source
     installs = job(source, "install-script")
     assert "needs: [scope, quality, release-files]" in installs
     assert "os: [ubuntu-latest, macos-15]" in installs
@@ -163,7 +163,7 @@ def test_one_required_result_checks_skips_and_failures_without_skipping_the_work
         source_job = job(source, name)
         assert re.search(r"needs: \[scope, quality[],]", source_job)
         assert "if: needs.scope.outputs.full == 'true'" in source_job
-    for name in ("core", "browser"):
+    for name in ("python-tests", "browser"):
         source_job = job(source, name)
         assert "--durations=20" in source_job and "--junitxml=" in source_job
         assert "if: always()" in source_job and "actions/upload-artifact@" in source_job

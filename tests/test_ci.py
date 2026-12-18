@@ -27,7 +27,7 @@ def test_documentation_allowlist(path):
 
 
 @pytest.mark.parametrize('path', [
-    'src/freehand/ui.py', 'src/freehand/prompt.md', 'desktop/README.md', '.github/workflows/ci.yml',
+    'src/freehand/ui.ts', 'src/freehand/prompt.md', 'desktop/README.md', '.github/workflows/ci.yml',
     'tests/test_ci.py', 'pyproject.toml', 'uv.lock', 'AGENTS.md', 'docs/script.py', 'docs/site.js',
     'docs/package.json', 'README.py', 'new-file',
 ])
@@ -43,7 +43,7 @@ def route(paths, event_name='push', ref='refs/heads/main', workflow='CI', base=B
 @pytest.mark.parametrize('event', ['push', 'pull_request'])
 def test_docs_only_changes_skip_heavy_checks_but_mixed_changes_do_not(event):
     assert not route(['README.md', 'docs/releasing.md'], event_name=event)
-    assert route(['README.md', 'src/freehand/ui.py'], event_name=event)
+    assert route(['README.md', 'src/freehand/ui.ts'], event_name=event)
     assert route([], event_name=event)
 
 
@@ -150,9 +150,9 @@ def test_shard_numbers_are_one_based():
     assert conftest.shard('3/3') == (3, 3)
 
 
-def test_core_and_browser_jobs_dump_thread_stacks_when_a_test_stalls():
+def test_python_and_browser_jobs_dump_thread_stacks_when_a_test_stalls():
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-    for job, next_job in [('core', 'browser'), ('browser', 'runtime-python39')]:
+    for job, next_job in [('python-tests', 'browser'), ('browser', 'typescript')]:
         section = workflow.split(f'\n  {job}:', 1)[1].split(f'\n  {next_job}:', 1)[0]
         assert '-o faulthandler_timeout=120' in section
 
@@ -270,10 +270,10 @@ def test_parallel_shard_runner_passes_all_shards_and_reports_failures(tmp_path):
     assert 'Shard 3/3 (exit 0)' in fail.stdout
 
 
-def test_core_job_uses_in_runner_parallel_shards():
+def test_python_tests_job_uses_in_runner_parallel_shards():
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-    section = workflow.split('\n  core:', 1)[1].split('\n  browser:', 1)[0]
-    assert 'ci.py parallel --shards 3 --' in section
+    section = workflow.split('\n  python-tests:', 1)[1].split('\n  browser:', 1)[0]
+    assert 'ci.py parallel --shards 3 --' in section and 'bun run build' in section
 
 
 @pytest.mark.parametrize('failed', [False, True])

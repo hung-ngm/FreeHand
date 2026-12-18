@@ -142,7 +142,7 @@ add model tools, change messages, or introduce automatic agent workflows.
   the arrow keys and stars work across the groups; inside a conversation the picker stays limited to that
   conversation's connection.
 - A model's brand icon comes before its name in the composer and the picker. The icons and the index that says
-  whose model a name is ship with Freehand (`model-icons.json`, written by `scripts/model-icons.py` from the
+  whose model a name is ship with Freehand (`model-icons.json`, written by `scripts/model-icons.ts` from the
   [models.dev](https://models.dev) catalog and the [LobeHub icon set](https://github.com/lobehub/lobe-icons)), so
   nothing is fetched to draw them. A name the index does not know gets the icon of a brand word in it, or none.
 
