@@ -6,14 +6,12 @@ import json
 
 import pytest
 
-from freehand import session, ui
-import test_connections as conn
-import test_web_e2e as e2e
-import test_workbench as wb
-from test_web_workbench import start
+import home_files as session
+import web_models as conn
+import web_sessions as wb
+from web_sessions import model_calls, start
 
-client = wb.client
-chrome_page = e2e.chrome_page
+client, lists = wb.client, conn.lists
 ROWS = "[...document.querySelectorAll('.pop.models .model-list button')].map(b => b.title)"
 
 
@@ -21,11 +19,6 @@ ROWS = "[...document.querySelectorAll('.pop.models .model-list button')].map(b =
 def no_page_exceptions(chrome_page):
     yield chrome_page
     assert not chrome_page.exceptions, chrome_page.exceptions
-
-
-@pytest.fixture(autouse=True)
-def offline_discovery(monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [])
 
 
 def save_list(client, cid, names):
@@ -57,10 +50,10 @@ def click_tool(page, text):
               f".find(b => b.textContent === {json.dumps(text)}).click()")
 
 
-def test_typed_and_discovered_names_are_saved_together(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: ["svc-a", "svc-b"])
+def test_typed_and_discovered_names_are_saved_together(client, chrome_page, lists):
+    lists.answers["svc"] = ["svc-a", "svc-b"]
     cid = conn.add(client, name="Hand", config={"provider": "openai-chat", "auth": "none", "model": "hand-typed",
-                                                "api_base": "http://localhost:9000/v1"}, default=True)
+                                                "api_base": lists.base("svc")}, default=True)
     sid = wb.create(client)
     start(chrome_page, client, sid)
     chrome_page.wait_for("!view.modelsLoading")
@@ -88,13 +81,13 @@ def test_typed_and_discovered_names_are_saved_together(client, chrome_page, monk
     # with a list saved, removing it is on offer again
     assert not chrome_page.eval("[...document.querySelectorAll('.model-list-tools button')]"
                                 ".find(b => b.textContent === \"Use the service's list\").disabled")
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert model_calls(client, sid) == 0
 
 
-def test_saving_follows_the_checklists_display_order(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: ["d-a", "d-b", "d-c"])
+def test_saving_follows_the_checklists_display_order(client, chrome_page, lists):
+    lists.answers["svc"] = ["d-a", "d-b", "d-c"]
     cid = conn.add(client, name="Order", config={"provider": "openai-chat", "auth": "none", "model": "def",
-                                                 "api_base": "http://localhost:9000/v1"}, default=True)
+                                                 "api_base": lists.base("svc")}, default=True)
     start(chrome_page, client, wb.create(client))
     open_models(chrome_page)
     open_connection(chrome_page, cid)
@@ -110,10 +103,10 @@ def test_saving_follows_the_checklists_display_order(client, chrome_page, monkey
     assert session.read_settings()["connections"][cid]["models"] == ["def", "d-a", "d-c"]
 
 
-def test_a_big_discovery_is_not_preticked_and_save_explains_the_limit(client, chrome_page, monkeypatch):
-    names = [f"svc-{i:04d}" for i in range(1200)]
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: names)
-    cid = conn.add(client, name="Big", config={"provider": "openai-chat", "auth": "none"})
+def test_a_big_discovery_is_not_preticked_and_save_explains_the_limit(client, chrome_page, lists):
+    lists.answers["svc"] = [f"svc-{i:04d}" for i in range(1200)]
+    cid = conn.add(client, name="Big", config={"provider": "openai-chat", "auth": "none",
+                                               "api_base": lists.base("svc")})
     start(chrome_page, client, wb.create(client))
     open_models(chrome_page)
     open_connection(chrome_page, cid)
@@ -127,10 +120,10 @@ def test_a_big_discovery_is_not_preticked_and_save_explains_the_limit(client, ch
                                       ".find(b => b.textContent === 'Save list').title")
 
 
-def test_ticking_keeps_focus_and_scroll(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [f"svc-{i:02d}" for i in range(30)])
-    cid = conn.add(client, name="Scroll", config={"provider": "openai-chat", "auth": "none", "model": "svc-00"},
-                   default=True)
+def test_ticking_keeps_focus_and_scroll(client, chrome_page, lists):
+    lists.answers["svc"] = [f"svc-{i:02d}" for i in range(30)]
+    cid = conn.add(client, name="Scroll", config={"provider": "openai-chat", "auth": "none", "model": "svc-00",
+                                                  "api_base": lists.base("svc")}, default=True)
     start(chrome_page, client, wb.create(client))
     open_models(chrome_page)
     open_connection(chrome_page, cid)
@@ -165,11 +158,12 @@ def test_ticking_keeps_focus_and_scroll(client, chrome_page, monkeypatch):
                             "?.querySelector('.model-checklist-name')?.textContent === 'svc-05'")
 
 
-def test_opening_the_models_card_adds_no_connection_models_request(client, chrome_page):
+def test_opening_the_models_card_adds_no_connection_models_request(client, chrome_page, lists):
     cid = conn.add(client, name="Quiet", config={"provider": "openai-chat", "auth": "api_key"})
     save_list(client, cid, ["saved-a", "saved-b"])
     # a ready connection keeps the page on its rows; Quiet stays without a key, so opening its card checks nothing
-    conn.add(client, name="Ready", config={"provider": "openai-chat", "auth": "none", "model": "r"}, default=True)
+    conn.add(client, name="Ready", config={"provider": "openai-chat", "auth": "none", "model": "r",
+                                           "api_base": lists.base("svc")}, default=True)
     start(chrome_page, client, wb.create(client))
     open_models(chrome_page)
     chrome_page.eval("window.modelChecks = 0; (() => { const original = api; api = (path, body) => { "
@@ -183,12 +177,10 @@ def test_opening_the_models_card_adds_no_connection_models_request(client, chrom
                             ".includes('Saved list: 2 models')")
 
 
-def test_the_conversation_picker_offers_the_saved_list_and_the_edit(client, chrome_page, monkeypatch):
-    def unavailable(cfg):
-        raise RuntimeError("discovery must not run")
-    monkeypatch.setattr(ui, "_fetch_models", unavailable)
+def test_the_conversation_picker_offers_the_saved_list_and_the_edit(client, chrome_page, lists):
+    lists.answers["svc"] = 500
     cid = conn.add(client, name="Saved", config={"provider": "openai-chat", "auth": "none", "model": "one",
-                                                 "api_base": "http://localhost:9000/v1"}, default=True)
+                                                 "api_base": lists.base("svc")}, default=True)
     save_list(client, cid, ["one", "two"])
     sid = wb.create(client)
     start(chrome_page, client, sid)
@@ -215,13 +207,13 @@ def test_the_conversation_picker_offers_the_saved_list_and_the_edit(client, chro
     chrome_page.eval("pickModelAndEffort()")
     chrome_page.wait_for("document.querySelectorAll('.pop.models .model-list button').length === 3")
     assert chrome_page.eval(ROWS) == ["one", "two", "three"]
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert model_calls(client, sid) == 0
 
 
-def test_the_new_session_page_offers_the_saved_list(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: pytest.fail("discovery must not run"))
+def test_the_new_session_page_offers_the_saved_list(client, chrome_page, lists):
+    lists.answers["svc"] = 500
     cid = conn.add(client, name="Saved", config={"provider": "openai-chat", "auth": "none", "model": "one",
-                                                 "api_base": "http://localhost:9000/v1"}, default=True)
+                                                 "api_base": lists.base("svc")}, default=True)
     save_list(client, cid, ["one", "two"])
     start(chrome_page, client, wb.create(client))
     chrome_page.wait_for("!view.modelsLoading")
@@ -232,11 +224,10 @@ def test_the_new_session_page_offers_the_saved_list(client, chrome_page, monkeyp
     assert chrome_page.eval(ROWS) == ["one", "two"]
 
 
-def test_a_pending_pick_survives_a_list_edit(client, chrome_page, monkeypatch):
-    lists = {"now": ["one", "two"]}
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: list(lists["now"]))
+def test_a_pending_pick_survives_a_list_edit(client, chrome_page, lists):
+    lists.answers["svc"] = ["one", "two"]
     conn.add(client, name="A", config={"provider": "openai-chat", "auth": "none", "model": "one",
-                                       "api_base": "http://localhost:9000/v1"}, default=True)
+                                       "api_base": lists.base("svc")}, default=True)
     start(chrome_page, client, wb.create(client))
     chrome_page.wait_for("!view.modelsLoading")
     chrome_page.eval("closeMenus(); newConversation()")
@@ -257,10 +248,10 @@ def test_a_pending_pick_survives_a_list_edit(client, chrome_page, monkeypatch):
     assert chrome_page.eval(ROWS) == ["one", "two", "six"]
 
 
-def test_use_the_services_list_goes_back_to_discovery(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: ["live-a", "live-b"])
+def test_use_the_services_list_goes_back_to_discovery(client, chrome_page, lists):
+    lists.answers["svc"] = ["live-a", "live-b"]
     cid = conn.add(client, name="Reset", config={"provider": "openai-chat", "auth": "none", "model": "live-a",
-                                                 "api_base": "http://localhost:9000/v1"}, default=True)
+                                                 "api_base": lists.base("svc")}, default=True)
     save_list(client, cid, ["live-a", "saved-x"])
     sid = wb.create(client)
     start(chrome_page, client, sid)
@@ -281,9 +272,9 @@ def test_use_the_services_list_goes_back_to_discovery(client, chrome_page, monke
     assert chrome_page.eval(ROWS) == ["live-a", "live-b"]
 
 
-def test_the_models_card_speaks_chinese(client, chrome_page):
+def test_the_models_card_speaks_chinese(client, chrome_page, lists):
     cid = conn.add(client, name="中文", config={"provider": "openai-chat", "auth": "none", "model": "my-model",
-                                                "api_base": "http://localhost:9000/v1"}, default=True)
+                                                "api_base": lists.base("svc")}, default=True)
     save_list(client, cid, ["my-model", "extra"])
     start(chrome_page, client, wb.create(client))
     chrome_page.eval("keep('freehand.appearance', {...recall('freehand.appearance',{}), language:'zh'})")

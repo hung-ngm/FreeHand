@@ -5,26 +5,25 @@ import json
 
 import pytest
 
-from browser_ui import review_screenshots
-from freehand import modelmetadata, session, ui
-import test_web_e2e as e2e
+import home_files as session
 import test_web_model_settings as settings
-import test_workbench as wb
-from test_web_workbench import start
+import web_models
+import web_sessions as wb
+from browser_ui import review_screenshots
+from web_models import bundled, config, configure, new_config
+from web_sessions import model_calls, start
 
-client = wb.client
-chrome_page = e2e.chrome_page
+client, lists = wb.client, web_models.lists
 
 
 @pytest.fixture
-def catalog(monkeypatch):
+def catalog(lists):
     models = {"catalog-one": {"context_window": 96000, "max_output_tokens": 12000},
               "catalog-two": {"context_window": 48000, "max_output_tokens": 6000}}
-    monkeypatch.setattr(modelmetadata, "bundled", lambda: models)
-    monkeypatch.setattr(ui, "list_models", lambda cfg: [*models, "private-model"])
-    monkeypatch.setattr(ui, "models_now", ui.list_models)
-    session.write_settings({**session.read_settings(), "provider": "openai-chat",
-                            "api_base": "https://custom.example/v1", "auth": "none", "model": "private-model"})
+    web_models.catalog(models)
+    lists.answers["custom"] = [*models, "private-model"]
+    session.write_json(session.settings_path(), {**session.read_settings(), "provider": "openai-chat",
+                       "api_base": lists.base("custom"), "auth": "none", "model": "private-model"})
     return models
 
 
@@ -65,14 +64,13 @@ def test_selecting_and_typing_fill_limits_and_unknown_models_clear_only_automati
     settings.edit(chrome_page, "Default model", "catalog-two")
     limits(chrome_page, 32000, "")
     assert session.read_settings()["model"] == "private-model"
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
 def test_automatic_limits_save_per_model_and_existing_sessions_stay_unchanged(client, chrome_page, catalog):
     sid = wb.create(client)
-    controller = client.hub.controller(sid)
-    before = dict(controller.agent.cfg)
+    before = config(sid)
     start(chrome_page, client, sid)
     settings.open_models(chrome_page)
     settings.edit(chrome_page, "Default model", "catalog-one")
@@ -82,17 +80,18 @@ def test_automatic_limits_save_per_model_and_existing_sessions_stay_unchanged(cl
     saved = session.read_settings()
     assert not saved.get("context_window") and not saved.get("max_output_tokens")
     assert saved["model_options"] == {"catalog-one": catalog["catalog-one"]}
-    cfg = session.new_config(client.hub.cwd, interactive=True)
+    fresh = wb.create(client)
+    cfg = config(fresh)
     assert cfg["context_window"] == 96000 and cfg["max_output_tokens"] == 12000
-    assert session.model_changes(cfg, "catalog-two")["context_window"] == 48000
-    assert session.model_changes(cfg, "catalog-two")["max_output_tokens"] is None
-    assert controller.agent.cfg == before
+    configure(client, fresh, "model", "catalog-two")
+    assert config(fresh)["context_window"] == 48000 and config(fresh).get("max_output_tokens") is None
+    assert config(sid) == before
     settings.edit(chrome_page, "Default model", "catalog-two")
     limits(chrome_page, 48000, 6000)
     settings.save(chrome_page)
     settings.loaded(chrome_page)
     assert session.read_settings()["model_options"] == catalog
-    assert controller.agent.meta["model_calls"] == 0
+    assert model_calls(client, sid) == 0
 
 
 def test_editing_and_clearing_saved_suggestions_updates_the_same_model(client, chrome_page, catalog):
@@ -105,7 +104,7 @@ def test_editing_and_clearing_saved_suggestions_updates_the_same_model(client, c
     settings.edit(chrome_page, "Output token limit", "4000")
     settings.save(chrome_page)
     settings.loaded(chrome_page)
-    cfg = session.new_config(client.hub.cwd, interactive=True)
+    cfg = new_config(client)
     assert cfg["context_window"] == 32000 and cfg["max_output_tokens"] == 4000
     assert session.read_settings()["model_options"] == {
         "catalog-one": {"context_window": 32000, "max_output_tokens": 4000}}
@@ -115,7 +114,7 @@ def test_editing_and_clearing_saved_suggestions_updates_the_same_model(client, c
     settings.save(chrome_page)
     settings.loaded(chrome_page)
     assert session.read_settings()["model_options"] == {"catalog-one": {"context_window": 32000}}
-    assert session.new_config(client.hub.cwd, interactive=True)["max_output_tokens"] is None
+    assert new_config(client)["max_output_tokens"] is None
     limits(chrome_page, 32000, "")
     settings.edit(chrome_page, "Override context_window", "")
     settings.save(chrome_page)
@@ -125,7 +124,7 @@ def test_editing_and_clearing_saved_suggestions_updates_the_same_model(client, c
     chrome_page.wait_for("document.querySelector('.model-limit-note').textContent.includes('inherits')")
 
 
-def test_unsaved_custom_connection_can_fill_limits_without_loading_remote_models(client, chrome_page, catalog):
+def test_unsaved_custom_connection_can_fill_limits_without_loading_remote_models(client, chrome_page, catalog, lists):
     start(chrome_page, client, wb.create(client))
     before = session.read_settings()
     settings.open_models(chrome_page)
@@ -137,7 +136,7 @@ def test_unsaved_custom_connection_can_fill_limits_without_loading_remote_models
     limits(chrome_page, 96000, 12000)
     assert session.read_settings() == before
     settings.edit(chrome_page, "Connection name", "Offline suggestions")
-    settings.edit(chrome_page, "Endpoint", "https://example.test/v1")
+    settings.edit(chrome_page, "Endpoint", lists.base("offline"))
     settings.choose(chrome_page, "Authentication", "none")
     settings.click(chrome_page, "Save")
     chrome_page.wait_for("[...document.querySelectorAll('.toast')].some(n => n.textContent.includes('saved'))")
@@ -155,7 +154,7 @@ def test_existing_manual_connection_limits_are_not_replaced(client, chrome_page,
     limits(chrome_page, 20000, 1000)
     settings.save(chrome_page)
     settings.loaded(chrome_page)
-    cfg = session.new_config(client.hub.cwd, interactive=True)
+    cfg = new_config(client)
     assert cfg["context_window"] == 20000 and cfg["max_output_tokens"] == 1000
     assert not session.read_settings().get("model_options")
 
@@ -204,13 +203,12 @@ def test_lookup_failure_keeps_custom_model_usable(client, chrome_page, catalog):
     assert session.read_settings()["max_output_tokens"] == 2000
 
 
-def test_real_bundled_metadata_in_chinese_desktop_and_mobile(client, chrome_page, monkeypatch):
+def test_real_bundled_metadata_in_chinese_desktop_and_mobile(client, chrome_page, lists):
     chrome_page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
     # Only model discovery is scripted; the limits shown in the screenshot are from the shipped snapshot.
-    monkeypatch.setattr(ui, "list_models", lambda cfg: ["Qwen/Qwen3-32B"])
-    monkeypatch.setattr(ui, "models_now", ui.list_models)
+    lists.answers["gateway"] = ["Qwen/Qwen3-32B"]
     status, _ = wb.post(client, "connection", name="自定义模型连接", default=True, config={
-        "provider": "openai-chat", "api_base": "https://gateway.example/v1", "auth": "none", "model": "Qwen/Qwen3-32B"})
+        "provider": "openai-chat", "api_base": lists.base("gateway"), "auth": "none", "model": "Qwen/Qwen3-32B"})
     assert status == 200
     start(chrome_page, client, wb.create(client))
     chrome_page.eval("keep('freehand.appearance', {...recall('freehand.appearance',{}),language:'zh'})")
@@ -220,7 +218,7 @@ def test_real_bundled_metadata_in_chinese_desktop_and_mobile(client, chrome_page
     chrome_page.wait_for("document.documentElement?.lang === 'zh-CN' && Boolean(window.freehandWorkbench)")
     chrome_page.eval("void openSettings('account', 'advanced')")
     chrome_page.wait_for("Boolean(document.querySelector('[data-section=models] [aria-label=上下文窗口]'))")
-    expected = session.model_metadata("Qwen/Qwen3-32B")
+    expected = bundled("Qwen/Qwen3-32B")
     chrome_page.wait_for("document.querySelector('.model-limit-note')?.textContent.includes('已自动填入')")
     assert value(chrome_page, "上下文窗口") == str(expected["context_window"])
     assert value(chrome_page, "输出 Token 上限") == str(expected["max_output_tokens"])

@@ -3,22 +3,15 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
-from freehand import modelmetadata, session, ui
+import home_files as session
+import web_models
+import web_sessions as wb
 from test_web_model_settings import choose, click, edit, fill, loaded, open_models, save
-from test_web_workbench import start
-import test_web_e2e as e2e
-import test_workbench as wb
+from web_models import catalog, config, new_config
+from web_sessions import model_calls, start
 
-client = wb.client
-chrome_page = e2e.chrome_page
+client, lists = wb.client, web_models.lists
 TIER = '[data-section=models] select[aria-label="Processing tier"]'
-
-
-@pytest.fixture(autouse=True)
-def offline_models(monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: ["custom", "other"])
 
 
 def selected(page):
@@ -29,8 +22,7 @@ def test_tier_setting_round_trip_clear_and_existing_session_unchanged(client, ch
     session.save_setting("model", "custom")
     session.save_setting("reasoning_effort", "high")
     sid = wb.create(client)
-    agent = client.hub.controller(sid).agent
-    before = dict(agent.cfg)
+    before = config(sid)
     start(chrome_page, client, sid)
     open_models(chrome_page)
     assert selected(chrome_page) == ""
@@ -39,9 +31,9 @@ def test_tier_setting_round_trip_clear_and_existing_session_unchanged(client, ch
     loaded(chrome_page)
     assert selected(chrome_page) == "priority"
     assert session.read_settings()["service_tier"] == "priority"
-    assert session.new_config(client.hub.cwd, interactive=True)["service_tier"] == "priority"
+    assert new_config(client)["service_tier"] == "priority"
     assert session.read_settings()["model"] == "custom" and session.read_settings()["reasoning_effort"] == "high"
-    assert agent.cfg == before and agent.meta["model_calls"] == 0
+    assert config(sid) == before and model_calls(client, sid) == 0
     choose(chrome_page, "Processing tier", "default")
     save(chrome_page)
     loaded(chrome_page)
@@ -50,10 +42,10 @@ def test_tier_setting_round_trip_clear_and_existing_session_unchanged(client, ch
     save(chrome_page)
     loaded(chrome_page)
     assert "service_tier" not in session.read_settings() and selected(chrome_page) == ""
-    assert agent.cfg == before and not chrome_page.exceptions
+    assert config(sid) == before and not chrome_page.exceptions
 
 
-def test_model_override_inherits_and_protocol_switch_hides_and_clears_tiers(client, chrome_page):
+def test_model_override_inherits_and_protocol_switch_hides_and_clears_tiers(client, chrome_page, lists):
     session.save_setting("model", "custom")
     session.save_setting("service_tier", "priority")
     session.save_setting("model_options", {"custom": {"service_tier": "flex"}})
@@ -74,7 +66,8 @@ def test_model_override_inherits_and_protocol_switch_hides_and_clears_tiers(clie
         assert chrome_page.eval("document.querySelector('[aria-label=\"Override service_tier\"]')"
                                 ".closest('label').hidden")
     choose(chrome_page, "Authentication", "none")
-    fill(chrome_page, "Endpoint", "http://localhost:9000/v1")
+    lists.answers["svc"] = ["custom", "other"]
+    fill(chrome_page, "Endpoint", lists.base("svc"))
     fill(chrome_page, "Default model", "custom")
     save(chrome_page)
     loaded(chrome_page)
@@ -134,10 +127,10 @@ def test_tier_control_is_translated_and_can_save_in_chinese(client, chrome_page)
     assert session.read_settings()["service_tier"] == "priority" and not chrome_page.exceptions
 
 
-def test_model_limit_suggestions_do_not_infer_or_scope_the_connection_tier(client, chrome_page, monkeypatch):
-    catalog = {"catalog-one": {"context_window": 96000, "max_output_tokens": 12000},
-               "catalog-two": {"context_window": 48000, "max_output_tokens": 6000}}
-    monkeypatch.setattr(modelmetadata, "bundled", lambda: catalog)
+def test_model_limit_suggestions_do_not_infer_or_scope_the_connection_tier(client, chrome_page):
+    models = {"catalog-one": {"context_window": 96000, "max_output_tokens": 12000},
+              "catalog-two": {"context_window": 48000, "max_output_tokens": 6000}}
+    catalog(models)
     session.save_setting("model", "custom")
     start(chrome_page, client, wb.create(client))
     open_models(chrome_page)
@@ -145,13 +138,13 @@ def test_model_limit_suggestions_do_not_infer_or_scope_the_connection_tier(clien
     chrome_page.wait_for("document.querySelector('[aria-label=\"Context window\"]').value === '96000'")
     assert selected(chrome_page) == ""
     choose(chrome_page, "Processing tier", "priority")
-    for model in catalog:
+    for model in models:
         edit(chrome_page, "Default model", model)
         save(chrome_page)
         loaded(chrome_page)
         saved = session.read_settings()
         assert saved["service_tier"] == "priority" and selected(chrome_page) == "priority"
-        assert saved["model_options"][model] == catalog[model]
-        cfg = session.new_config(client.hub.cwd, interactive=True)
-        assert cfg["service_tier"] == "priority" and cfg["context_window"] == catalog[model]["context_window"]
-    assert session.read_settings()["model_options"] == catalog and not chrome_page.exceptions
+        assert saved["model_options"][model] == models[model]
+        cfg = new_config(client)
+        assert cfg["service_tier"] == "priority" and cfg["context_window"] == models[model]["context_window"]
+    assert session.read_settings()["model_options"] == models and not chrome_page.exceptions

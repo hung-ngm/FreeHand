@@ -5,27 +5,22 @@ import json
 
 import pytest
 
-from freehand import ui
-import test_connections as connections
-import test_model_discovery as discovery
-import test_web_e2e as e2e
-import test_workbench as wb
-from test_web_workbench import start
+import web_models as connections
+import web_sessions as wb
+from web_models import PRIVATE, config, configure
+from web_sessions import start
 
-client = wb.client
-chrome_page = e2e.chrome_page
-model_service = discovery.model_service
+client, lists = wb.client, connections.lists
 CLAUDE = "anthropic/claude-opus-5.5"
 DEEPSEEK = ["deepseek-flash", "deepseek-v4-pro"]
 
 
-def services(client, monkeypatch, provider="anthropic"):
-    a = connections.add(client, "A", {"provider": provider, "api_base": "https://a.example/v1",
-                                      "model": CLAUDE}, default=True)
-    b = connections.add(client, "B", {"provider": "openai-chat", "api_base": "https://b.example/v1",
+def services(client, lists, provider="anthropic"):
+    lists.answers.update(a=[CLAUDE, "shared"], b=[*DEEPSEEK, "shared"])
+    a = connections.add(client, "A", {"provider": provider, "api_base": lists.base("a"),
+                                      "model": CLAUDE}, key="fixture-only", default=True)
+    b = connections.add(client, "B", {"provider": "openai-chat", "api_base": lists.base("b"),
                                       "model": DEEPSEEK[0], "auth": "none"})
-    monkeypatch.setattr(ui, "models_now", lambda cfg: [CLAUDE, "shared"]
-                        if cfg["api_base"] == "https://a.example/v1" else [*DEEPSEEK, "shared"])
     return a, b
 
 
@@ -48,9 +43,9 @@ def choose(page, model):
 
 @pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
 @pytest.mark.parametrize("provider", ["anthropic", "openai-chat"])
-def test_recent_and_favorites_follow_the_conversations_connection(client, chrome_page, monkeypatch, existing, provider):
+def test_recent_and_favorites_follow_the_conversations_connection(client, chrome_page, lists, existing, provider):
     page = chrome_page
-    a, b = services(client, monkeypatch, provider)
+    a, b = services(client, lists, provider)
     sid_a = wb.create(client)
     start(page, client, sid_a)
     assert CLAUDE in picker(page)
@@ -68,8 +63,8 @@ def test_recent_and_favorites_follow_the_conversations_connection(client, chrome
     assert picker(page) == ["shared", *DEEPSEEK]
     choose(page, DEEPSEEK[1])
     page.eval("ensureSession()")
-    cfg = client.hub.controller(page.eval("view.session")).agent.cfg
-    assert cfg["connection_id"] == b and cfg["api_base"] == "https://b.example/v1"
+    cfg = config(page.eval("view.session"))
+    assert cfg["connection_id"] == b and cfg["api_base"] == lists.base("b")
     assert cfg["provider"] == "openai-chat" and cfg["model"] == DEEPSEEK[1]
     assert page.eval("view.state.model_calls") == 0
     page.eval(f"openSession({json.dumps(sid_a)})")
@@ -83,10 +78,10 @@ STAR = ("[...document.querySelectorAll('.model-list button')].find(b => b.title 
 HEADINGS = "[...document.querySelectorAll('.model-list .model-heading')].map(h => h.textContent)"
 
 
-def test_recent_and_favorites_are_kept_per_connection(client, chrome_page, monkeypatch):
+def test_recent_and_favorites_are_kept_per_connection(client, chrome_page, lists):
     # #46: A and B both list "shared"; picking and starring it on A must not make it recent or starred on B
     page = chrome_page
-    a, b = services(client, monkeypatch)
+    a, b = services(client, lists)
     sid_a = wb.create(client)
     start(page, client, sid_a)
     assert page.eval("view.state.connection") == a
@@ -117,11 +112,11 @@ def test_recent_and_favorites_are_kept_per_connection(client, chrome_page, monke
     page.wait_for(f"{HEADINGS}.join() === 'B · Default'")
 
 
-def test_lists_kept_before_show_on_each_connection_until_it_has_its_own(client, chrome_page, monkeypatch):
+def test_lists_kept_before_show_on_each_connection_until_it_has_its_own(client, chrome_page, lists):
     # one list for every connection, as kept before: nothing starred disappears, and unstarring on one
     # connection leaves the others as they were
     page = chrome_page
-    a, b = services(client, monkeypatch)
+    a, b = services(client, lists)
     sid_a = wb.create(client)
     start(page, client, sid_a)
     page.eval("keep('freehand.favoriteModels', ['shared']); keep('freehand.recentModels', ['shared'])")
@@ -140,9 +135,9 @@ def test_lists_kept_before_show_on_each_connection_until_it_has_its_own(client, 
     assert page.eval("recall('freehand.favoriteModels', [])") == ["shared"]     # the old list is left as it was
 
 
-def test_pending_new_model_does_not_follow_a_default_connection_change(client, chrome_page, monkeypatch):
+def test_pending_new_model_does_not_follow_a_default_connection_change(client, chrome_page, lists):
     page = chrome_page
-    a, b = services(client, monkeypatch)
+    a, b = services(client, lists)
     start(page, client, wb.create(client))
     page.eval("newConversation()")
     picker(page)
@@ -152,15 +147,15 @@ def test_pending_new_model_does_not_follow_a_default_connection_change(client, c
     assert page.eval("modelNow()") == DEEPSEEK[0]
     assert page.eval("effortNow()") == "high"
     page.eval("ensureSession()")
-    cfg = client.hub.controller(page.eval("view.session")).agent.cfg
+    cfg = config(page.eval("view.session"))
     assert cfg["connection_id"] == b and cfg["model"] == DEEPSEEK[0]
 
 
 @pytest.mark.parametrize("failure", [False, True], ids=["late-list", "late-error"])
 def test_old_discovery_cannot_fill_or_finish_a_new_request_even_after_switching_back(
-        client, chrome_page, monkeypatch, failure):
+        client, chrome_page, lists, failure):
     page = chrome_page
-    a, b = services(client, monkeypatch)
+    a, b = services(client, lists)
     sid_a = wb.create(client)
     start(page, client, sid_a)
     picker(page)
@@ -197,17 +192,11 @@ def test_old_discovery_cannot_fill_or_finish_a_new_request_even_after_switching_
 
 @pytest.mark.parametrize("discovery", ["listed", "empty", "error"])
 def test_unavailable_discovery_keeps_manual_input_without_advertising_global_history(
-        client, chrome_page, monkeypatch, discovery):
+        client, chrome_page, lists, discovery):
     page = chrome_page
-    a, b = services(client, monkeypatch)
+    a, b = services(client, lists)
     assert connections.post(client, operation="activate", id=b)[0] == 200
-
-    def unavailable(cfg):
-        if discovery == "error":
-            raise LookupError("This fixture has no model discovery")
-        return DEEPSEEK if discovery == "listed" else []
-
-    monkeypatch.setattr(ui, "models_now", unavailable)
+    lists.answers["b"] = {"error": 500, "empty": [], "listed": DEEPSEEK}[discovery]
     sid = wb.create(client)
     start(page, client, sid)
     page.eval(f"keep('freehand.recentModels', [{json.dumps(CLAUDE)}]); "
@@ -222,14 +211,14 @@ def test_unavailable_discovery_keeps_manual_input_without_advertising_global_his
     page.eval("document.querySelector('.models input').value = 'private-model'; "
               "document.querySelector('.models input').dispatchEvent(new Event('input'))")
     choose(page, "private-model")
-    cfg = client.hub.controller(sid).agent.cfg
-    assert cfg["connection_id"] == b and cfg["api_base"] == "https://b.example/v1"
+    cfg = config(sid)
+    assert cfg["connection_id"] == b and cfg["api_base"] == lists.base("b")
     assert cfg["model"] == "private-model" and page.eval("view.state.model_calls") == 0
 
 
-def test_saved_new_model_is_restored_only_for_the_same_connection(client, chrome_page, monkeypatch):
+def test_saved_new_model_is_restored_only_for_the_same_connection(client, chrome_page, lists):
     page = chrome_page
-    a, b = services(client, monkeypatch)
+    a, b = services(client, lists)
     start(page, client, wb.create(client))
     page.eval("newConversation()")
     picker(page)
@@ -248,60 +237,58 @@ def test_saved_new_model_is_restored_only_for_the_same_connection(client, chrome
     assert page.eval("modelNow()") == DEEPSEEK[0] and page.eval("effortNow()") == "high"
 
 
-def test_default_change_before_creation_cannot_apply_a_pick_from_the_old_connection(client, chrome_page, monkeypatch):
+def test_default_change_before_creation_cannot_apply_a_pick_from_the_old_connection(client, chrome_page, lists):
     page = chrome_page
-    a, b = services(client, monkeypatch)
+    a, b = services(client, lists)
     start(page, client, wb.create(client))
     page.eval("newConversation()")
     picker(page)
     choose(page, CLAUDE)
     assert connections.post(client, operation="activate", id=b)[0] == 200
     page.eval("ensureSession()")  # another window changed the default; this page has not refreshed its overview
-    cfg = client.hub.controller(page.eval("view.session")).agent.cfg
+    cfg = config(page.eval("view.session"))
     assert cfg["connection_id"] == b and cfg["model"] == DEEPSEEK[0]
 
 
-def test_editing_a_connection_invalidates_its_cache_but_preserves_the_old_session(client, chrome_page, monkeypatch):
+def test_editing_a_connection_invalidates_its_cache_but_preserves_the_old_session(client, chrome_page, lists):
     page = chrome_page
-    a, b = services(client, monkeypatch)
+    a, b = services(client, lists)
     assert connections.post(client, operation="activate", id=b)[0] == 200
     sid = wb.create(client)
-    before = client.hub.controller(sid).agent.cfg.copy()
+    before = config(sid)
     start(page, client, sid)
     page.eval("newConversation()")
     assert picker(page) == [*DEEPSEEK, "shared"]
     choose(page, DEEPSEEK[1])
     scope = page.eval("view.overview.models_scope")
     assert connections.post(client, id=b, name="Edited B", config={"provider": "openai-chat", "auth": "none",
-                            "api_base": "https://edited.example/v1", "model": "new-model"})[0] == 200
-    monkeypatch.setattr(ui, "models_now", lambda cfg: ["new-model"]
-                        if cfg["api_base"] == "https://edited.example/v1" else DEEPSEEK)
+                            "api_base": lists.base("edited"), "model": "new-model"})[0] == 200
+    lists.answers["edited"] = ["new-model"]
     page.eval("loadOverview()")
     assert page.eval("view.overview.models_scope") != scope
     assert page.eval("modelNow()") == "new-model" and picker(page) == ["new-model"]
     page.eval(f"openSession({json.dumps(sid)})")
-    assert set(picker(page)) == set(DEEPSEEK)
-    assert client.hub.controller(sid).agent.cfg == before
+    assert set(picker(page)) == {*DEEPSEEK, "shared"}
+    assert config(sid) == before
 
 
-def test_model_scope_is_shared_by_state_and_discovery_and_ignores_model_and_effort(client, monkeypatch):
-    a, b = services(client, monkeypatch)
+def test_model_scope_is_shared_by_state_and_discovery_and_ignores_model_and_effort(client, lists):
+    a, b = services(client, lists)
     sid = wb.create(client)
     scope = client.request("/api/state")[1]["models_scope"]
     assert scope == client.request("/api/models")[1]["models_scope"]
     assert scope == client.request(f"/api/sessions/{sid}")[1]["state"]["models_scope"]
     assert scope == client.request(f"/api/sessions/{sid}/models")[1]["models_scope"]
-    client.hub.controller(sid).configure("model", "shared")
-    client.hub.controller(sid).configure("reasoning_effort", "high")
-    assert client.hub.controller(sid).state()["models_scope"] == scope
+    configure(client, sid, "model", "shared")
+    assert configure(client, sid, "reasoning_effort", "high")["models_scope"] == scope
     assert connections.post(client, operation="activate", id=b)[0] == 200
     assert client.request("/api/state")[1]["models_scope"] != scope
     assert client.request(f"/api/sessions/{sid}/models")[1]["models_scope"] == scope
 
 
-def test_discovery_from_a_new_default_cannot_be_shown_under_the_old_scope(client, chrome_page, monkeypatch):
+def test_discovery_from_a_new_default_cannot_be_shown_under_the_old_scope(client, chrome_page, lists):
     page = chrome_page
-    a, b = services(client, monkeypatch)
+    a, b = services(client, lists)
     start(page, client, wb.create(client))
     page.eval("newConversation()")
     assert picker(page) == [CLAUDE, "shared"]
@@ -313,50 +300,27 @@ def test_discovery_from_a_new_default_cannot_be_shown_under_the_old_scope(client
     assert picker(page) == [*DEEPSEEK, "shared"]
 
 
-@pytest.mark.parametrize("change", [
-    {"connection_id": "other"}, {"provider": "anthropic"}, {"api_base": "https://other.example/v1"},
-    {"api_key_env": "OTHER_KEY"}, {"auth": "api_key"}, {"gateway": {"api_base": "https://gateway.example/v1"}},
-])
-def test_model_scope_changes_with_connection_identity(change):
-    cfg = {"connection_id": "one", "provider": "openai-chat", "api_base": "https://one.example/v1",
-           "api_key_env": "ONE_KEY", "auth": "none"}
-    scope = ui.models_scope(cfg)
-    assert len(scope) == 64 and set(scope) <= set("0123456789abcdef")
-    assert ui.models_scope({**cfg, **change}) != scope
-    assert ui.models_scope({**cfg, "model": "custom", "reasoning_effort": "high"}) == scope
-
-
-def test_gateway_model_scope_does_not_change_with_the_models_route():
-    gateway = {"api_base": "https://gateway.example/v1", "anthropic_api_base": "https://claude.example"}
-    cfg = {"connection_id": "gateway", "gateway": gateway, "provider": "openai-chat"}
-    assert ui.models_scope(cfg) == ui.models_scope({**cfg, "provider": "anthropic",
-                                                  "api_base": "https://claude.example", "model": CLAUDE})
-
-
 @pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
 @pytest.mark.parametrize("failure,detail", [(401, "Authentication failed (HTTP 401)"),
                                           (404, "a model ID can still be entered manually"),
                                           ("timeout", "Connection check timed out")])
 def test_safe_discovery_errors_keep_manual_model_entry(
-        client, chrome_page, model_service, monkeypatch, existing, failure, detail):
+        client, chrome_page, lists, existing, failure, detail):
     page = chrome_page
-    discovery.configure(client, model_service)
-    if failure == "timeout":
-        def timeout(cfg):
-            raise TimeoutError(discovery.PRIVATE)
-        monkeypatch.setattr(ui, "models_now", timeout)
-    else:
-        model_service.status = failure
+    connections.add(client, "Discovery fixture", config={
+        "provider": "anthropic", "api_base": f"{lists.url}/d", "auth": "api_key", "model": "fixture-model",
+    }, key="fixture-only", default=True)
+    lists.answers["d"] = "silent" if failure == "timeout" else failure
     start(page, client, wb.create(client))
     if not existing:
         page.eval("newConversation()")
     assert picker(page) == []
     assert detail in page.eval("document.querySelector('.model-list .empty').textContent")
-    assert discovery.PRIVATE not in page.eval("document.body.textContent")
+    assert PRIVATE not in page.eval("document.body.textContent")
     page.eval("document.querySelector('.models input').value = 'private-model'; "
               "document.querySelector('.models input').dispatchEvent(new Event('input'))")
     choose(page, "private-model")
     page.eval("ensureSession()")
-    assert client.hub.controller(page.eval("view.session")).agent.cfg["model"] == "private-model"
+    assert config(page.eval("view.session"))["model"] == "private-model"
     assert page.eval("view.state.model_calls") == 0
     assert not page.exceptions

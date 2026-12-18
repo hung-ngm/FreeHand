@@ -8,19 +8,19 @@ from pathlib import Path
 
 import pytest
 
-from freehand import session, ui
-from freehand.runtime import auth
-import test_web_e2e as e2e
-import test_workbench as wb
-from test_web_workbench import start
+import home_files as session
+import web_models
+import web_sessions as wb
+from web_models import config, new_config
+from web_sessions import model_calls, start
 
-client = wb.client
-chrome_page = e2e.chrome_page
+client, lists = wb.client, web_models.lists
 
 
-@pytest.fixture(autouse=True)
-def offline_discovery(monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [])
+def discovers(lists, *models):
+    session.save_setting("api_base", lists.base("svc"))
+    session.save_setting("auth", "none")
+    lists.answers["svc"] = list(models)
 
 
 def open_models(page):
@@ -45,22 +45,19 @@ def loaded(page):
                   "&& Boolean(document.querySelector('[data-section=models] input[aria-label=\"Default model\"]'))")
 
 
-def test_models_edits_defaults_without_changing_existing_session_or_other_settings(client, chrome_page, monkeypatch):
+def test_models_edits_defaults_without_changing_existing_session_or_other_settings(client, chrome_page, lists):
+    discovers(lists, "alpha", "beta")
     session.save_setting("image_max_bytes", 2_000_000)
     session.save_setting("model_options", {"smaller": {"image_max_bytes": 500_000}})
     session.save_setting("bash_timeout_s", 43)
     session.save_setting("shell_environment_policy", {"inherit": "none"})
     sid = wb.create(client)
-    c = client.hub.controller(sid)
-    before = dict(c.agent.cfg)
-    calls = []
-    monkeypatch.setattr(ui, "models_now", lambda cfg: calls.append(cfg.copy()) or ["alpha", "beta"])
-    monkeypatch.setattr(ui, "list_models", ui.models_now)
+    before = config(sid)
     start(chrome_page, client, sid)
     chrome_page.wait_for("!view.modelsLoading")
-    calls.clear()
+    calls = lists.count("svc")
     open_models(chrome_page)
-    assert calls == []
+    assert lists.count("svc") == calls
     assert chrome_page.eval("document.querySelector('[data-section=models] input[aria-label=\"Default model\"]'"
                             ").placeholder") == before["model"]
     assert chrome_page.eval("getComputedStyle(document.querySelector('[data-section=models] .card'))"
@@ -75,26 +72,24 @@ def test_models_edits_defaults_without_changing_existing_session_or_other_settin
     assert session.read_settings()["model_options"]["smaller"]["image_max_bytes"] == 500_000
     assert session.read_settings()["bash_timeout_s"] == 43
     assert session.read_settings()["shell_environment_policy"] == {"inherit": "none"}
-    assert c.agent.cfg == before
+    assert config(sid) == before
     assert client.request("/api/settings")[1]["model"] == "my-private-model"
     chrome_page.wait_for("document.querySelector('.svc-current')?.textContent.includes('my-private-model')")
-    assert calls == []
-    assert c.agent.meta["model_calls"] == 0
+    assert lists.count("svc") == calls
+    assert model_calls(client, sid) == 0
 
 
-def test_load_models_is_explicit_uses_saved_defaults_and_accepts_custom_ids(client, chrome_page, monkeypatch):
-    calls = []
-    monkeypatch.setattr(ui, "models_now", lambda cfg: calls.append(cfg.copy()) or ["alpha", "beta"])
-    monkeypatch.setattr(ui, "list_models", ui.models_now)
+def test_load_models_is_explicit_uses_saved_defaults_and_accepts_custom_ids(client, chrome_page, lists):
+    discovers(lists, "alpha", "beta")
     start(chrome_page, client, wb.create(client))
     chrome_page.wait_for("!view.modelsLoading")
-    calls.clear()
+    calls = lists.count("svc")
     open_models(chrome_page)
-    assert calls == []
+    assert lists.count("svc") == calls
     chrome_page.eval("[...document.querySelectorAll('[data-section=models] button')]"
                      ".find(b => b.textContent === 'Load models').click()")
     chrome_page.wait_for("document.querySelector('[aria-label=\"Available models\"]')?.options.length === 3")
-    assert len(calls) == 1
+    assert lists.count("svc") == calls + 1
     assert chrome_page.eval("[...document.querySelector('[aria-label=\"Available models\"]').options]"
                             ".map(o=>o.value)") \
         == ["", "alpha", "beta"]
@@ -102,12 +97,12 @@ def test_load_models_is_explicit_uses_saved_defaults_and_accepts_custom_ids(clie
                      "s.value='beta'; s.dispatchEvent(new Event('change'));})()")
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').value") == "beta"
     chrome_page.eval("document.querySelector('[data-section=models] details').open=true")
-    fill(chrome_page, "Endpoint", "http://localhost:9000/v1")
+    fill(chrome_page, "Endpoint", lists.base("other"))
     chrome_page.eval("[...document.querySelectorAll('[data-section=models] button')]"
                      ".find(b => b.textContent === 'Load models').click()")
     chrome_page.wait_for("[...document.querySelectorAll('.toast')]"
                          ".some(n => n.textContent.includes('Save connection'))")
-    assert len(calls) == 1
+    assert lists.count("svc") == calls + 1
     fill(chrome_page, "Default model", "not-in-catalog")
     fill(chrome_page, "Authentication", "none")
     fill(chrome_page, "Protocol", "openai-chat")
@@ -117,7 +112,7 @@ def test_load_models_is_explicit_uses_saved_defaults_and_accepts_custom_ids(clie
     assert session.read_settings()["auth"] == "none"
 
 
-def test_custom_connection_key_gateway_and_extra_parameters_round_trip(client, chrome_page):
+def test_custom_connection_key_gateway_and_extra_parameters_round_trip(client, chrome_page, lists):
     start(chrome_page, client, wb.create(client))
     open_models(chrome_page)
     # the default connection is the one being edited, its endpoint folded away until asked for
@@ -125,18 +120,18 @@ def test_custom_connection_key_gateway_and_extra_parameters_round_trip(client, c
     assert not chrome_page.eval("document.querySelector('[data-section=models] details').open")
     chrome_page.eval("document.querySelector('[data-section=models] details').open = true")
     for label, value in [("Protocol", "openai-chat"), ("Default model", "local-coder"),
-                         ("Endpoint", "http://localhost:9000/v1"), ("Key variable", "MY_MODEL_KEY"),
+                         ("Endpoint", lists.base("local")), ("Key variable", "MY_MODEL_KEY"),
                          ("Authentication", "api_key"), ("API key", "fixture-only-key"),
                          ("Extra request parameters (JSON)", '{"temperature":0.4,"top_p":0.9}')]:
         fill(chrome_page, label, value)
     save(chrome_page)
     loaded(chrome_page)
     saved = session.read_settings()
-    assert saved["api_base"] == "http://localhost:9000/v1"
+    assert saved["api_base"] == lists.base("local")
     assert saved["api_key_env"] == "MY_MODEL_KEY" and saved["auth"] == "api_key"
     assert saved["request_extra"] == {"temperature": 0.4, "top_p": 0.9}
     assert "fixture-only-key" not in json.dumps(saved)
-    assert auth.Store().api_keys()["MY_MODEL_KEY"] == "fixture-only-key"
+    assert session.api_keys()["MY_MODEL_KEY"] == "fixture-only-key"
     assert "fixture-only-key" not in json.dumps(client.request("/api/workbench/advanced")[1])
     assert chrome_page.eval("document.querySelector('[aria-label=\"API key\"]').value") == ""
     chrome_page.eval("document.querySelector('[data-section=models] details').open=true")
@@ -158,14 +153,14 @@ def test_invalid_json_and_failed_save_preserve_draft_and_do_not_change_settings(
     fill(chrome_page, "Extra request parameters (JSON)", '[1,2]')
     save(chrome_page)
     chrome_page.wait_for("$('notice').textContent.includes('must be a JSON object')")
-    assert session.read_settings() == before and not auth.Store().api_keys()
+    assert session.read_settings() == before and not session.api_keys()
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').value") == "unsaved-model"
     assert chrome_page.eval("document.querySelector('[aria-label=\"API key\"]').value") == "draft-fixture-key"
     fill(chrome_page, "Extra request parameters (JSON)", '{}')
     fill(chrome_page, "Endpoint", "https://user:password@example.invalid/v1")
     save(chrome_page)
-    chrome_page.wait_for("$('notice').textContent.includes('Invalid endpoint URL')")
-    assert session.read_settings() == before and not auth.Store().api_keys()
+    chrome_page.wait_for("$('notice').textContent.includes('without credentials')")
+    assert session.read_settings() == before and not session.api_keys()
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').value") == "unsaved-model"
 
 
@@ -208,7 +203,8 @@ def test_empty_model_and_effort_restore_defaults_and_custom_chatgpt_auth_is_reje
     save(chrome_page)
     loaded(chrome_page)
     assert "model" not in session.read_settings() and "reasoning_effort" not in session.read_settings()
-    assert client.request("/api/settings")[1]["model"] == session.DEFAULT_MODELS["openai-responses"]
+    assert client.request("/api/settings")[1]["model"] == \
+        wb.get(client, "advanced")[1]["defaults"]["models"]["openai-responses"]
     chrome_page.eval("document.querySelector('[data-section=models] details').open=true")
     before = session.read_settings()
     fill(chrome_page, "Authentication", "chatgpt")
@@ -218,12 +214,9 @@ def test_empty_model_and_effort_restore_defaults_and_custom_chatgpt_auth_is_reje
     assert session.read_settings() == before
 
 
-def test_model_discovery_failure_keeps_custom_input_and_mobile_layout_fits(client, chrome_page, monkeypatch):
-    def unavailable(cfg):
-        raise RuntimeError("Fixture endpoint does not list models")
-
-    monkeypatch.setattr(ui, "models_now", unavailable)
-    monkeypatch.setattr(ui, "list_models", ui.models_now)
+def test_model_discovery_failure_keeps_custom_input_and_mobile_layout_fits(client, chrome_page, lists):
+    discovers(lists)
+    lists.answers["svc"] = "Fixture endpoint does not list models"
     start(chrome_page, client, wb.create(client))
     chrome_page.wait_for("!view.modelsLoading")
     open_models(chrome_page)
@@ -292,28 +285,25 @@ def test_key_save_failure_is_explicit_and_unlocks_form_without_losing_key(client
                      "return originalApi(path, body); }")
     save(chrome_page)
     chrome_page.wait_for("$('notice').textContent.includes('fixture write failed')")
-    assert session.read_settings().get("model") != "saved-model" and not auth.Store().api_keys()
+    assert session.read_settings().get("model") != "saved-model" and not session.api_keys()
     assert chrome_page.eval("document.querySelector('[aria-label=\"API key\"]').value") == "unsaved-fixture-key"
     assert not chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').disabled")
     assert "unsaved-fixture-key" not in chrome_page.eval("$('notice').textContent")
 
 
-def test_advanced_can_load_new_connection_models_immediately_after_saving(client, chrome_page, monkeypatch):
-    requests = []
-    monkeypatch.setattr(ui, "models_now", lambda cfg: requests.append(cfg.copy()) or ["new-service-model"])
-    monkeypatch.setattr(ui, "list_models", ui.models_now)
+def test_advanced_can_load_new_connection_models_immediately_after_saving(client, chrome_page, lists):
+    discovers(lists, "old-service-model")
+    lists.answers["new"] = ["new-service-model"]
     start(chrome_page, client, wb.create(client))
     chrome_page.wait_for("!view.modelsLoading")
-    requests.clear()
     open_models(chrome_page)                          # the default connection's Advanced settings
-    chrome_page.eval("document.querySelector('[data-section=models] [aria-label=Endpoint]')"
-                     ".value='http://localhost:9001/v1'")
+    fill(chrome_page, "Endpoint", lists.base("new"))
     save(chrome_page)
     loaded(chrome_page)
     chrome_page.eval("[...document.querySelectorAll('[data-section=models] button')]"
                      ".find(b => b.textContent === 'Load models').click()")
     chrome_page.wait_for("document.querySelector('[aria-label=\"Available models\"]')?.options.length === 2")
-    assert len(requests) == 1 and requests[0]["api_base"] == "http://localhost:9001/v1"
+    assert lists.count("new") == 1
 
 
 def test_model_configuration_has_chinese_labels_without_translating_model_ids(client, chrome_page):
@@ -380,21 +370,19 @@ def wait_editor(page, name):
     page.wait_for(f"document.querySelector('[aria-label=\"Connection name\"]')?.value === {json.dumps(name)}")
 
 
-def test_add_edit_discover_and_switch_independent_connections(client, chrome_page, monkeypatch):
-    calls = []
-    monkeypatch.setattr(ui, "models_now", lambda cfg: calls.append(cfg.copy()) or ["local-a", "local-b"])
-    monkeypatch.setattr(ui, "list_models", ui.models_now)
+def test_add_edit_discover_and_switch_independent_connections(client, chrome_page, lists):
+    lists.answers.update(deepseek=["local-a", "local-b"], ollama=["local-a", "local-b"])
     sid = wb.create(client)
-    before = client.hub.controller(sid).agent.cfg.copy()
+    before = config(sid)
     start(chrome_page, client, sid)
     chrome_page.wait_for("!view.modelsLoading")
-    calls.clear()
     open_models(chrome_page)
     click(chrome_page, "Add connection")
     chrome_page.wait_for("Boolean(document.querySelector('[aria-label=\"Service preset\"]'))")
     choose(chrome_page, "Service preset", "deepseek")
     wait_editor(chrome_page, "DeepSeek")
     assert chrome_page.eval("document.querySelector('[aria-label=Endpoint]').value") == "https://api.deepseek.com/v1"
+    edit(chrome_page, "Endpoint", lists.base("deepseek"))
     edit(chrome_page, "Connection name", "Work DeepSeek")
     edit(chrome_page, "Default model", "work-model")
     edit(chrome_page, "API key", "fake-work-key")
@@ -410,15 +398,18 @@ def test_add_edit_discover_and_switch_independent_connections(client, chrome_pag
     chrome_page.wait_for("Boolean(document.querySelector('[aria-label=\"Service preset\"]'))")
     choose(chrome_page, "Service preset", "ollama")
     wait_editor(chrome_page, "Ollama (local)")
+    assert chrome_page.eval("document.querySelector('[aria-label=Endpoint]').value") == "http://localhost:11434/v1"
+    edit(chrome_page, "Endpoint", lists.base("ollama"))
     edit(chrome_page, "Default model", "local-a")
     click(chrome_page, "Save")
     chrome_page.wait_for("!document.querySelector('[aria-label=\"Service preset\"]')")
     chrome_page.wait_for("document.querySelector('.connection-check-status')?.textContent"
                          ".includes('2 models found')")
-    assert len(calls) == 2
     click(chrome_page, "Load models")
     chrome_page.wait_for("document.querySelector('[aria-label=\"Available models\"]')?.options.length === 3")
-    assert calls[-1]["api_base"] == "http://localhost:11434/v1" and calls[-1]["auth"] == "none"
+    assert lists.asked == ["deepseek", "ollama"]
+    ollama = next(p for p in session.read_settings()["connections"].values() if p["name"] == "Ollama (local)")
+    assert ollama["config"]["auth"] == "none"
     choose(chrome_page, "Available models", "local-b")
     click(chrome_page, "Save")
     chrome_page.wait_for("!document.querySelector('[aria-label=\"Available models\"]')")
@@ -431,7 +422,7 @@ def test_add_edit_discover_and_switch_independent_connections(client, chrome_pag
     click(chrome_page, "Make default", "[data-section=models] .connection-row.selected")
     chrome_page.wait_for("document.querySelector('.svc-current')?.textContent.includes('Work DeepSeek')")
     assert session.read_settings()["model"] == "work-model"
-    assert client.hub.controller(sid).agent.cfg == before
+    assert config(sid) == before
     assert not chrome_page.exceptions
 
 
@@ -447,7 +438,7 @@ def test_model_override_editor_roundtrips_and_removal_restores_connection_limits
     edit(chrome_page, "Override reasoning_effort", "low")
     save(chrome_page)
     loaded(chrome_page)
-    cfg = session.new_config(client.hub.cwd, interactive=True)
+    cfg = new_config(client)
     assert cfg["context_window"] == 96000 and cfg["max_output_tokens"] == 400
     assert cfg["reasoning_effort"] == "low"
     assert chrome_page.eval("document.querySelector('[aria-label=\"Override model ID\"]').value") == "private-model"
@@ -465,7 +456,7 @@ def test_model_override_editor_roundtrips_and_removal_restores_connection_limits
     save(chrome_page)
     loaded(chrome_page)
     assert not chrome_page.eval("Boolean(document.querySelector('[aria-label=\"Override model ID\"]'))")
-    assert session.new_config(client.hub.cwd, interactive=True)["max_output_tokens"] == 800
+    assert new_config(client)["max_output_tokens"] == 800
     assert not session.read_settings().get("model_options")
 
 
@@ -487,7 +478,7 @@ def test_dirty_switch_can_be_cancelled_without_losing_key_or_draft(client, chrom
     click(chrome_page, "Discard changes", "dialog.stacked")
     wait_editor(chrome_page, "Other")
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').value") == "other"
-    assert "fake-draft-key" not in auth.Store().api_keys().values()
+    assert "fake-draft-key" not in session.api_keys().values()
 
 
 def test_nondefault_delete_requires_confirmation_and_preserves_saved_key(client, chrome_page):
@@ -509,7 +500,7 @@ def test_nondefault_delete_requires_confirmation_and_preserves_saved_key(client,
     click(chrome_page, "Delete connection", "dialog.stacked")
     chrome_page.wait_for("document.querySelector('.connection-row.selected')?.dataset.connection === 'current'")
     assert created["id"] not in session.read_settings()["connections"]
-    assert "fake-kept-key" in auth.Store().api_keys().values()
+    assert "fake-kept-key" in session.api_keys().values()
     assert not chrome_page.exceptions
 
 
