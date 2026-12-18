@@ -28,30 +28,34 @@ Freehand has one design rule: **minimal for the model, complete for the human.**
 
 ## Pull requests
 
-```bash
-uv sync --extra dev
-uv run pyflakes src tests
-uv run pytest -q
-```
-
-Both checks must pass. For faster local feedback, run `uv run pytest -q --suite=core`; real-browser tests run with
-`uv run pytest -q --suite=browser --require-browser`. The default command still runs everything. See
-[CI checks and troubleshooting](docs/ci.md) for partitions, failure artifacts and the required PR check.
-
-The TypeScript port is checked with Bun:
+Freehand is TypeScript on [Bun](https://bun.sh), compiled into one executable. Check a change with Bun:
 
 ```bash
 bun install --frozen-lockfile
 bun run lint && bun run typecheck && bun run test && bun run check:deps && bun run check:tests
 bun run build:runtime && bun run build
-uv run pytest -q tests/conformance
 ```
 
-Both suites must pass before merging code changes. In addition:
+The Python tests run the two executables that the last line builds. They need [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv sync --extra dev
+uv run pyflakes src tests .github/scripts
+uv run pytest -q tests/conformance
+uv run pytest -q --suite=core
+```
+
+Real-browser tests run with `uv run pytest -q --suite=browser --require-browser`. See
+[CI checks and troubleshooting](docs/ci.md) for partitions, failure artifacts and the required PR check.
+
+All of these must pass before merging code changes. In addition:
 
 - Add or update a test for any change in behaviour. Tests run offline against the scripted fake model APIs in
   `tests/`.
-- `src/freehand/runtime/` uses only the standard library and must import on Python 3.9.
+- The modules in `src/freehand/runtime/` import only `effect` and `@effect/platform-bun`, because they compile into
+  the runtime that runs in benchmark containers. `bun run check:deps` checks this.
+- The version is `version` in the root `package.json`. `desktop/package.json` and `desktop/package-lock.json` must
+  match it.
 - Do not edit [CHANGELOG.md](CHANGELOG.md) in ordinary pull requests; maintainers update it at release time.
 - Keep a pull request to one change, and keep open pull requests to 2-3 at a time so reviews stay thorough.
 - For visual or interactive changes (CLI/TUI, web UI, desktop, HTML export), attach a before/after screenshot,
@@ -64,19 +68,21 @@ loads [AGENTS.md](AGENTS.md), and disclose AI assistance in the pull request tem
 ## Layout
 
 ```
-src/freehand/runtime/    stdlib-only agent loop (agent.py, providers.py, auth.py, run.sh); also runs in task containers
-src/freehand/cli.py      command line; ui.py the interactive session; tui.py the input area and pickers;
-                         session.py sessions and first-message context; export.py the HTML export
-src/freehand/control.py  a session driven by a program; server.py and web/ the browser interface on top of it
-src/freehand/mcp.py      MCP client behind `freehand mcp`
+src/freehand/runtime/    agent loop and providers (agent.ts, providers.ts, auth.ts, run.sh); compiled into
+                         build/freehand-runtime, which also runs in task containers
+src/freehand/cli.ts      command line; screen.ts, ui.ts and tui.ts the interactive session;
+                         session.ts sessions and first-message context; export.ts the HTML export
+src/freehand/control.ts  a session driven by a program; server.ts and web/ the browser interface on top of it
+src/freehand/mcp.ts      MCP client behind `freehand mcp`; acp.ts is `freehand acp`
 desktop/                 Electron shell around `freehand web`
 src/freehand/prompt.md   system prompt ({transcript_path} and {image_part} are filled in at startup)
 src/freehand/integrations/harbor.py   Harbor adapter for benchmark runs
-tests/                   offline tests against scripted fake model APIs
+tests/                   offline tests against scripted fake model APIs: test_*.ts under Vitest, and Python
+                         tests that run the compiled executables
 ```
 
-The runtime needs only Python 3.9+ and no packages, so the code that ships is the code that runs in benchmark
-containers.
+`bun run build` compiles everything in `src/freehand/` into `build/freehand`. The runtime is a separate, smaller
+executable with no interpreter, so the code that ships is the code that runs in benchmark containers.
 
 ## Reporting bugs
 

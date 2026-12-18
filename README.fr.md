@@ -8,8 +8,8 @@
 <p align="center">
   <a href="https://microsoft.github.io/FreeHand/"><img alt="Project Page" src="https://img.shields.io/badge/project_page-FreeHand-FF8A2A?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://arxiv.org/abs/2612.02442"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.02442-FF4A4A?style=for-the-badge&logo=arxiv&logoColor=white&labelColor=0B0B0C"></a>
-  <a href="https://pypi.org/project/freehand-ai/"><img alt="PyPI" src="https://img.shields.io/pypi/v/freehand-ai?style=for-the-badge&logo=pypi&logoColor=white&labelColor=0B0B0C&color=0E9FD8"></a>
-  <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10+-D43DD0?style=for-the-badge&logo=python&logoColor=white&labelColor=0B0B0C"></a>
+  <a href="https://github.com/microsoft/FreeHand/releases/latest"><img alt="Release"
+    src="https://img.shields.io/github/v/release/microsoft/FreeHand?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
 </p>
 
@@ -67,17 +67,12 @@ Sur macOS ou Linux :
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-Ou installez depuis [PyPI](https://pypi.org/project/freehand-ai/) (Python 3.10+) :
-
-```bash
-pip install freehand-ai
-# ou : uv tool install freehand-ai
-```
-
-Le script installe [uv](https://docs.astral.sh/uv/) s'il est absent, puis Freehand avec son propre Python 3.12. Si vous
-avez déjà uv, l'équivalent est `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`.
-`freehand update` met à jour l'une ou l'autre installation. Pour travailler sur Freehand lui-même, consultez
-[Développement](#développement).
+Le script télécharge l'exécutable `freehand` de votre plateforme (macOS sur Apple silicon ou Intel, Linux sur x64
+ou arm64 avec glibc ou musl) depuis la dernière [version GitHub](https://github.com/microsoft/FreeHand/releases), le
+vérifie avec le fichier `SHA256SUMS` de la version et le place dans `~/.local/bin`. Rien d'autre n'est à installer,
+pas même Python ; sur Alpine, installez d'abord la bibliothèque C++ avec `apk add libstdc++ libgcc`.
+`FREEHAND_VERSION=0.2.0` installe une version donnée et `FREEHAND_INSTALL_DIR` choisit un autre dossier. Relancez le
+script pour mettre à jour. Pour travailler sur Freehand lui-même, consultez [Développement](#développement).
 
 ## Démarrage rapide
 
@@ -225,15 +220,17 @@ dans [docs/security.md](docs/security.md). Pour signaler une vulnérabilité, co
 
 ## Développement
 
+Freehand est écrit en TypeScript pour [Bun](https://bun.sh) et compilé en un seul exécutable :
+
 ```bash
 git clone https://github.com/microsoft/FreeHand.git && cd FreeHand
-uv sync --extra dev
-uv run pyflakes src tests
-uv run pytest -q
+bun install --frozen-lockfile
+bun run lint && bun run typecheck && bun run test
+bun run build             # build/freehand
 ```
 
-L'organisation du code et les règles à suivre pour une modification se trouvent dans [CONTRIBUTING.md](CONTRIBUTING.md)
-et [AGENTS.md](AGENTS.md).
+Les tests Python qui lancent l'exécutable, l'organisation du code et les règles à suivre pour une modification
+se trouvent dans [CONTRIBUTING.md](CONTRIBUTING.md) et [AGENTS.md](AGENTS.md).
 
 <!-- agentopt-series:start -->
 ## 🧭 Série AgentOpt

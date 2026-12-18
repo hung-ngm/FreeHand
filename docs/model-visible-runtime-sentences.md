@@ -43,3 +43,10 @@ sentence can no longer reach the model and needs no replacement.
 No other sentence was presented or approved. `APPROVED_SENTENCES` in `tests/conformance/harness.py` records the
 `src/run.sh` change as the only permitted difference, and `tests/conformance/test_model_visible.py` fails if any
 other sentence in a container session's text differs or if a request sent to the model differs.
+
+## Since ticket 34
+
+The Python harness is gone. `tool_specs`, the status line and the harness notes are now in
+`src/freehand/runtime/agent.ts`, `providers.ts`, `compaction.ts` and `progress.ts`. `tests/conformance` still
+compares what the model sees with the frozen expected outputs. `{command}` in the MCP note is `freehand mcp`, or the
+executable's path followed by `mcp` when the `freehand` on `PATH` is another installation.

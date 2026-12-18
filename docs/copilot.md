@@ -3,32 +3,25 @@
 Freehand can use your GitHub Copilot subscription through the **official Copilot SDK**. It does not imitate an IDE,
 copy another application's OAuth client ID, or call undocumented Copilot inference endpoints directly.
 
-This integration uses the SDK's single-turn and history-import APIs. They are experimental, so the SDK is pinned to
-`microsoft-copilot-sdk==2.0.6`. Upgrade that pin only after running the native contract test described below.
+This integration uses the SDK's single-turn and history-import APIs. They are experimental, so `package.json` pins
+`@microsoft/copilot-sdk` to 2.0.6. Upgrade that pin only after running the native contract test described below.
 
 ## Install and sign in
 
-The optional adapter requires **Python 3.11 or newer**. The normal Freehand runtime remains standard-library-only
-and Python 3.9-compatible; the SDK runs in a separate process.
-
-From this checkout:
+The SDK is part of the `freehand` executable, and it runs in a separate `freehand` process. Nothing else needs to
+be installed:
 
 ```bash
-uv sync --extra dev --extra copilot
-uv run freehand login copilot --default
-uv run freehand models --provider copilot
-uv run freehand --provider copilot
-```
-
-For an installed release that includes this feature:
-
-```bash
-uv tool install --python 3.12 'freehand-ai[copilot]'
 freehand login copilot --default
+freehand models --provider copilot
+freehand --provider copilot
 ```
 
-First use downloads the SDK's pinned native runtime. To download it ahead of time, run
-`uv run --extra copilot python -m copilot download-runtime --in-process` from this checkout.
+The SDK drives GitHub's native Copilot runtime, version 1.0.119. First use downloads it from the
+[Copilot CLI releases](https://github.com/github/copilot-cli/releases), checks it against that release's
+`SHA256SUMS.txt` and keeps it in `$FREEHAND_HOME/copilot-runtime/1.0.119` (normally `~/.freehand/copilot-runtime`).
+`COPILOT_CLI_PATH` names a runtime you already have instead, and `COPILOT_SKIP_CLI_DOWNLOAD=1` turns the download
+off.
 
 The login command first asks whether the GitHub sign-in may be kept in a file under `$FREEHAND_HOME/copilot-sdk`:
 Freehand runs the official runtime with its system keychain turned off, so there is nowhere else for it to go (see
@@ -43,11 +36,7 @@ Reasoning effort is sent only to models whose Copilot capabilities support it; A
 
 In the terminal, `/login` also offers GitHub Copilot. In the browser or desktop interface, open **Models → Add
 connection → GitHub Copilot**. Both ask the same storage question before a device code is shown, and the device code
-stays visible until sign-in finishes. The backend running that
-interface must have the optional SDK installed; installing it into a different Python environment is not enough.
-
-For a separate adapter environment, `FREEHAND_COPILOT_PYTHON` can name its Python executable. That environment must
-contain both this version of Freehand and the pinned Copilot SDK.
+stays visible until sign-in finishes.
 
 ## Credentials and usage
 
@@ -97,18 +86,23 @@ If you need a provider's raw API controls, use Freehand's existing direct provid
 The normal tests are offline and do not call Copilot:
 
 ```bash
-uv run pytest -q tests/test_copilot.py tests/test_web_copilot.py
+bun run test tests/test_copilot.ts
+uv run pytest -q tests/test_web_copilot.py --require-browser
 ```
 
 An additional test runs the real pinned SDK and native runtime against a local fake Chat Completions server. It
 checks that the prompt and tools are unchanged, imported tool results reach the next request, and there is exactly
 one request per Freehand turn. It uses an isolated home, removes service credentials, and disables GitHub inference.
-Download the runtime **before** the test; set the variable to its version-specific bundle directory:
+Download the runtime **before** the test, for example with a first `freehand login copilot`, and set the variable
+to its executable:
 
 ```bash
-FREEHAND_TEST_COPILOT_RUNTIME=/path/to/copilot-sdk/cli/1.0.119 \
-  uv run --extra copilot pytest -q tests/test_copilot_sdk_contract.py
+FREEHAND_TEST_COPILOT_RUNTIME=~/.freehand/copilot-runtime/1.0.119/package/prebuilds/linux-x64/copilot-runtime \
+  bun run test tests/test_copilot_sdk_contract.ts
 ```
+
+Replace `linux-x64` with your platform: `linux-arm64`, `linuxmusl-x64`, `linuxmusl-arm64`, `darwin-arm64` or
+`darwin-x64`.
 
 The same file checks, without the runtime, that the pinned SDK still has the device-code sign-in API the adapter
 uses. That API is not part of the SDK's public interface, so run this file whenever the pin changes.

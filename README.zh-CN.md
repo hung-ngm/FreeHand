@@ -8,8 +8,8 @@
 <p align="center">
   <a href="https://microsoft.github.io/FreeHand/"><img alt="Project Page" src="https://img.shields.io/badge/project_page-FreeHand-FF8A2A?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://arxiv.org/abs/2612.02442"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.02442-FF4A4A?style=for-the-badge&logo=arxiv&logoColor=white&labelColor=0B0B0C"></a>
-  <a href="https://pypi.org/project/freehand-ai/"><img alt="PyPI" src="https://img.shields.io/pypi/v/freehand-ai?style=for-the-badge&logo=pypi&logoColor=white&labelColor=0B0B0C&color=0E9FD8"></a>
-  <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10+-D43DD0?style=for-the-badge&logo=python&logoColor=white&labelColor=0B0B0C"></a>
+  <a href="https://github.com/microsoft/FreeHand/releases/latest"><img alt="Release"
+    src="https://img.shields.io/github/v/release/microsoft/FreeHand?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
 </p>
 
@@ -63,15 +63,10 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-也可以直接从 [PyPI](https://pypi.org/project/freehand-ai/) 安装（需 Python 3.10+）：
-
-```bash
-pip install freehand-ai
-# 或：uv tool install freehand-ai
-```
-
-脚本会在缺少 [uv](https://docs.astral.sh/uv/) 时先安装它，再安装 Freehand 及其自带的 Python 3.12。已经装了 uv 的话，等价命令是
-`uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`。通过 uv tool 安装的版本可用 `freehand update` 升级。
+脚本会从最新的 [GitHub release](https://github.com/microsoft/FreeHand/releases) 下载适合你平台的 `freehand`
+可执行文件（Apple silicon 或 Intel 的 macOS，x64 或 arm64、glibc 或 musl 的 Linux），用该 release 的 `SHA256SUMS`
+校验后放进 `~/.local/bin`。不需要安装其他任何东西，包括 Python；在 Alpine 上请先用 `apk add libstdc++ libgcc`
+安装 C++ 运行库。`FREEHAND_VERSION=0.2.0` 安装指定版本，`FREEHAND_INSTALL_DIR` 指定其他目录。再次运行脚本即可升级。
 如果要参与开发，见[开发](#开发)。
 
 ## 快速开始
@@ -202,14 +197,16 @@ Freehand 是一个以你的权限运行的本地工具。它没有沙箱，也�
 
 ## 开发
 
+Freehand 用 TypeScript 编写，运行在 [Bun](https://bun.sh) 上，并编译成一个可执行文件：
+
 ```bash
 git clone https://github.com/microsoft/FreeHand.git && cd FreeHand
-uv sync --extra dev
-uv run pyflakes src tests
-uv run pytest -q
+bun install --frozen-lockfile
+bun run lint && bun run typecheck && bun run test
+bun run build             # build/freehand
 ```
 
-代码结构和提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [AGENTS.md](AGENTS.md)。
+运行该可执行文件的 Python 测试、代码结构和提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [AGENTS.md](AGENTS.md)。
 
 <!-- agentopt-series:start -->
 ## 🧭 AgentOpt 系列

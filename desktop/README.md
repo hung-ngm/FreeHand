@@ -54,7 +54,8 @@ sessions and credentials in `~/.freehand`.
 
 ## Run from source
 
-Needs Node 22.12 or later and `freehand` installed (`freehand --version` works in a terminal).
+Needs Node 22.12 or later, and either `build/freehand` (run `bun run build` in the repository root) or an
+installed `freehand` (`freehand --version` works in a terminal).
 
 ```bash
 cd desktop

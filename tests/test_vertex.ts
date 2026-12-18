@@ -160,7 +160,7 @@ it.effect("test_no_sign_in_or_a_revoked_one_asks_for_gcloud_and_an_unreachable_g
     expect(yield* signin.token(false)).toBe("token-1")
     expect(asked.length).toBe(2)
     const runtime_only = yield* Effect.flip(auth.google_token())
-    expect(runtime_only.message).toMatch(/freehand-ai\[vertex\]/)
+    expect(runtime_only.message).toMatch(/the freehand executable includes/)
   }))
 
 it.effect("test_the_sign_in_is_looked_for_where_gcloud_keeps_it", () =>
@@ -239,7 +239,7 @@ it.effect("test_without_the_library_or_with_a_project_that_cannot_be_nothing_cha
     Effect.gen(function*() {
       const missing = yield* login(tmp_path, {}, "vertex", "--project", "my-project").pipe(installed(false))
       expect(missing.rc).toBe(1)
-      expect(missing.err).toContain("pip install 'freehand-ai[vertex]'")
+      expect(missing.err).toContain("the freehand executable includes")
       for (const project of ["", "evil.com/x", "My_Project", "1project"]) {
         const ran = yield* login(tmp_path, {}, "vertex", ...(project ? [`--project=${project}`] : [])).pipe(installed())
         expect(ran.rc).toBe(1)

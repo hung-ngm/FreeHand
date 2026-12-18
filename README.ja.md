@@ -8,8 +8,8 @@
 <p align="center">
   <a href="https://microsoft.github.io/FreeHand/"><img alt="Project Page" src="https://img.shields.io/badge/project_page-FreeHand-FF8A2A?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://arxiv.org/abs/2612.02442"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.02442-FF4A4A?style=for-the-badge&logo=arxiv&logoColor=white&labelColor=0B0B0C"></a>
-  <a href="https://pypi.org/project/freehand-ai/"><img alt="PyPI" src="https://img.shields.io/pypi/v/freehand-ai?style=for-the-badge&logo=pypi&logoColor=white&labelColor=0B0B0C&color=0E9FD8"></a>
-  <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10+-D43DD0?style=for-the-badge&logo=python&logoColor=white&labelColor=0B0B0C"></a>
+  <a href="https://github.com/microsoft/FreeHand/releases/latest"><img alt="Release"
+    src="https://img.shields.io/github/v/release/microsoft/FreeHand?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
 </p>
 
@@ -63,16 +63,12 @@ macOS または Linux の場合：
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-または [PyPI](https://pypi.org/project/freehand-ai/) から直接インストール（Python 3.10+）：
-
-```bash
-pip install freehand-ai
-# または: uv tool install freehand-ai
-```
-
-このスクリプトは、[uv](https://docs.astral.sh/uv/) がなければ先にインストールし、続いて専用の Python 3.12 とともに
-Freehand をインストールします。uv がすでにある場合は、`uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand` で同じことができます。どちらの方法でも
-`freehand update` でアップグレードできます。Freehand 自体の開発については、[開発](#開発)を参照してください。
+このスクリプトは、お使いのプラットフォーム（Apple silicon または Intel の macOS、x64 または arm64 で glibc
+または musl の Linux）向けの `freehand` 実行ファイルを最新の [GitHub リリース](https://github.com/microsoft/FreeHand/releases)
+からダウンロードし、リリースの `SHA256SUMS` で検証してから `~/.local/bin` に置きます。Python を含め、ほかに何も
+インストールする必要はありません。Alpine では先に `apk add libstdc++ libgcc` で C++ ランタイムを入れてください。
+`FREEHAND_VERSION=0.2.0` で特定のリリースを、`FREEHAND_INSTALL_DIR` で別のディレクトリを指定できます。
+アップグレードするには、スクリプトをもう一度実行します。Freehand 自体の開発については、[開発](#開発)を参照してください。
 
 ## クイックスタート
 
@@ -202,14 +198,16 @@ Freehand は、ユーザーの権限で動作するローカルツールです�
 
 ## 開発
 
+Freehand は [Bun](https://bun.sh) 上の TypeScript で書かれ、1 つの実行ファイルにコンパイルされます。
+
 ```bash
 git clone https://github.com/microsoft/FreeHand.git && cd FreeHand
-uv sync --extra dev
-uv run pyflakes src tests
-uv run pytest -q
+bun install --frozen-lockfile
+bun run lint && bun run typecheck && bun run test
+bun run build             # build/freehand
 ```
 
-コードの構成と変更時のルールは、[CONTRIBUTING.md](CONTRIBUTING.md) と [AGENTS.md](AGENTS.md) に記載しています。
+実行ファイルを動かす Python テスト、コードの構成と変更時のルールは、[CONTRIBUTING.md](CONTRIBUTING.md) と [AGENTS.md](AGENTS.md) に記載しています。
 
 <!-- agentopt-series:start -->
 ## 🧭 AgentOpt シリーズ

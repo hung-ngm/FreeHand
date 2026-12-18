@@ -16,15 +16,16 @@ the model writes into the folder is there when you open it on your machine (revi
 Save this as `Dockerfile` in an empty folder:
 
 ```dockerfile
-FROM python:3.12-slim
+FROM debian:bookworm-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-# Built from the source on GitHub; --build-arg FREEHAND_SPEC=<path or URL> picks another
-ARG FREEHAND_SPEC=git+https://github.com/microsoft/FreeHand
-RUN pip install --no-cache-dir "$FREEHAND_SPEC"
+# The latest release; --build-arg FREEHAND_VERSION=<version> picks another
+ARG FREEHAND_VERSION=latest
+RUN curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh \
+  | FREEHAND_VERSION="$FREEHAND_VERSION" FREEHAND_INSTALL_DIR=/usr/local/bin sh
 
 # Freehand's own home (sign-in, sessions, settings) lives in a volume, not in your home directory.
 ENV FREEHAND_HOME=/freehand-home

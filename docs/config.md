@@ -102,7 +102,7 @@ Saved model overrides still take precedence and are not rewritten by a sync. Con
 cache and built-in-table precedence, with the bundled snapshot as an additional offline fallback. This does not
 enable context compaction; that remains a separate setting.
 
-The snapshot ships with the Python package and desktop app; builds and normal use do not download it. Maintainers
+The snapshot ships with the executable and the desktop app; builds and normal use do not download it. Maintainers
 can update it with `bun scripts/model-metadata.ts`, or generate it offline with
 `bun scripts/model-metadata.ts --source /path/to/api.json`. The same input produces the same file.
 Custom request headers, capability declarations, pricing editors and named parameter variants are not implemented.
@@ -380,7 +380,7 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 
 Each session directory has a `config.json` with the settings it runs with, copied from the above when it is
 created. Its keys, with one line each, are under `_doc` in `DEFAULT_CONFIG`
-([`runtime/agent.py`](../src/freehand/runtime/agent.py)): among them `max_turns`, `max_cost_usd`,
+([`runtime/agent.ts`](../src/freehand/runtime/agent.ts)): among them `max_turns`, `max_cost_usd`,
 `pricing_per_token`, `context_window`, `tool_output_max_chars` and `writable_roots`. Edit it between runs to change
 one session only.
 

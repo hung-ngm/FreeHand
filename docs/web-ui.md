@@ -157,9 +157,10 @@ uv run pytest --require-browser -q \
   tests/test_browser_harness.py tests/test_web_*.py tests/test_desktop_*.py
 ```
 
-Chrome/Chromium must be installed; `FREEHAND_CHROME` can name its executable. `--require-browser` fails early if
-none is available, so skipped browser tests cannot silently pass this gate. Tests use an isolated Freehand home,
-temporary projects and fake responses, never the person's chats, credentials or a real model API.
+The page comes from `build/freehand`, so run `bun run build` first. Chrome/Chromium must be installed;
+`FREEHAND_CHROME` can name its executable. `--require-browser` fails early if none is available, so skipped browser
+tests cannot silently pass this gate. Tests use an isolated Freehand home, temporary projects and fake responses,
+never the person's chats, credentials or a real model API.
 
 | Contract | Coverage |
 | --- | --- |
@@ -182,9 +183,10 @@ cannot pass just because calling its JavaScript `.click()` would work. New menus
 contracts instead of only getting a test of their action handler. Slow requests use controlled promises,
 not timing guesses.
 
-The dedicated `ui` CI job installs a browser, runs these suites and uploads its report, light/dark review images,
-and failure screenshots with operation/focus metadata. Screenshots contain test fixtures only. Startup failures stop
-the job; they are not retried until green. State failures are captured before closing the test browser when possible.
+The Browser CI jobs install a browser, run these suites in three shards and upload their reports, light/dark review
+images, and failure screenshots with operation/focus metadata. Screenshots contain test fixtures only. Startup
+failures stop the job; they are not retried until green. State failures are captured before closing the test browser
+when possible.
 
 Screenshots are review artifacts, not automatic pixel comparisons. Geometry and interaction assertions catch mechanical
 regressions; visual review still checks hierarchy, menu density, hover surprises, labels and empty/loading/error states.

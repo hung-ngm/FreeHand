@@ -8,7 +8,7 @@ import urllib.request
 from pathlib import PurePosixPath
 
 MARKER = "<!-- freehand-pr-hygiene -->"
-VISUAL_FILES = {"src/freehand/tui.py", "src/freehand/ui.py", "src/freehand/export.py"}
+VISUAL_FILES = {"src/freehand/screen.ts", "src/freehand/tui.ts", "src/freehand/ui.ts", "src/freehand/export.ts"}
 VISUAL_PREFIXES = ("src/freehand/web/", "desktop/")
 VISUAL_DOC_SUFFIXES = {".md", ".txt", ".json"}
 CORE_FILES = {"src/freehand/prompt.md", "src/freehand/integrations/harbor.py"}
@@ -51,9 +51,9 @@ def evaluate_pr(changed_files: list[str], body: str, head_ref: str) -> list[str]
     core = [path for path in changed_files if is_core_file(path)]
     if core:
         notes.append(
-            "**Model-facing / runtime core:** This PR touches benchmark-sensitive or Python 3.9 stdlib runtime files "
+            "**Model-facing / runtime core:** This PR touches benchmark-sensitive runtime files "
             f"(`{', '.join(core[:4])}`{' ...' if len(core) > 4 else ''}). "
-            "Please make sure Python 3.9 stdlib imports still pass and attach benchmark evidence if model-visible "
+            "Please make sure `bun run check:deps` still passes and attach benchmark evidence if model-visible "
             "behaviour changed."
         )
     return notes
