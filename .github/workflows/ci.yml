@@ -130,7 +130,7 @@ jobs:
           FREEHAND_UI_SCREENSHOTS: test-results/screenshots
         run: >-
           uv run --no-sync pytest -q --suite=browser --require-browser --shard=${{ matrix.shard }}/3
-          --web-binary build/freehand --durations=20 --junitxml=test-results/browser.xml -o faulthandler_timeout=120
+          --web-binary=build/freehand --durations=20 --junitxml=test-results/browser.xml -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
