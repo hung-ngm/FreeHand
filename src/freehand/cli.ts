@@ -852,8 +852,7 @@ const SUB_HELP: Record<string, ReadonlyArray<string>> = {
   ]
 }
 
-export const DIST = "freehand-ai"
-export const SOURCE = "git+https://github.com/microsoft/FreeHand"
+export const INSTALLER = "https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh"
 export const CHECK_MODEL = "gpt-6.1-sol"
 export const KEY_SERVICES: Record<string, readonly [string, string, string]> = {
   openai: ["OpenAI", providers.RESPONSES, "OPENAI_API_KEY"],
@@ -2245,34 +2244,26 @@ const cmd_stats = (output: Output, args: Namespace): Cmd =>
     return 0
   })
 
-export const update_command = (
-  prefix: string,
-  package_file: string,
-  executable = process.execPath
-): Effect.Effect<Array<string> | null, never, FileSystem.FileSystem> =>
-  Effect.gen(function*() {
-    const fs = yield* FileSystem.FileSystem
-    const real = yield* fs.realPath(package_file).pipe(Effect.orElseSucceed(() => package_file))
-    if (!real.split("/").includes("site-packages")) return null
-    const there = (name: string) => fs.exists(path_join(prefix, name)).pipe(Effect.orElseSucceed(() => false))
-    if (yield* there("uv-receipt.toml")) return ["uv", "tool", "upgrade", DIST]
-    if (yield* there("pipx_metadata.json")) return ["pipx", "upgrade", DIST]
-    return [executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", SOURCE]
-  })
+export const update_command = (executable: string): Array<string> =>
+  ["/bin/sh", "-c", `curl -LsSf ${INSTALLER} | FREEHAND_INSTALL_DIR="$1" sh`, "sh",
+    executable.slice(0, executable.lastIndexOf("/")) || "/"]
 
-const SOURCE_FILE = import.meta.path
+const SOURCE_FILE = import.meta.path ?? new URL(import.meta.url).pathname
 
 const cmd_update = (output: Output): Cmd =>
-  Effect.sync(() => {
+  Effect.gen(function*() {
     if (!SOURCE_FILE.startsWith("/$bunfs/") && !SOURCE_FILE.startsWith("B:/~BUN/")) {
       const root = SOURCE_FILE.split("/").slice(0, -3).join("/")
       output.out(`Freehand ${agent.VERSION} runs from a source checkout at ${root}; update it with git pull.\n`)
       return 0
     }
-    output.out(`Freehand ${agent.VERSION} is the executable at ${process.execPath}. Install the new release over it ` +
-      "with the install script: curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh " +
-      "| sh\n")
-    return 0
+    const [command, ...args] = update_command(process.execPath)
+    output.out(`Freehand ${agent.VERSION}: ${[command, ...args].join(" ")}\n`)
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+    return yield* Effect.scoped(Effect.flatMap(
+      spawner.spawn(ChildProcess.make(command!, args, { stdin: "inherit", stdout: "inherit", stderr: "inherit" })),
+      (handle) => handle.exitCode
+    )).pipe(Effect.map(Number), Effect.orElseSucceed(() => 1))
   })
 
 const LINE_BREAKS = new Set(["\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])

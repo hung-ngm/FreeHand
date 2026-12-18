@@ -1,13 +1,8 @@
-"""Test helpers: a scripted Responses API and a session directory laid out the way container mode uses it."""
+"""Test helpers: scripted Responses API and sign-in services."""
 from __future__ import annotations
 
 import base64
-import importlib.util
 import json
-import os
-import shutil
-import subprocess
-import sys
 import threading
 import time
 import urllib.parse
@@ -16,21 +11,6 @@ from pathlib import Path
 
 # shutdown() waits for this poll; idle fake servers must not add half a second to each test.
 SERVER_POLL_INTERVAL = 0.02
-
-PKG = Path(__file__).resolve().parents[1] / "src" / "freehand"
-RUNTIME = PKG / "runtime"
-PROMPT = PKG / "prompt.md"
-TEST_PRICING = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
-
-
-def load_runtime(session: Path):
-    os.environ["FREEHAND_SESSION"] = str(session)
-    spec = importlib.util.spec_from_file_location("freehand_runtime_under_test", RUNTIME / "agent.py")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["freehand_runtime_under_test"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
 
 def send_json(handler, status, payload, headers=None):
     data = json.dumps(payload).encode()
@@ -131,42 +111,6 @@ def call(name, k, **args):
 def say(text):
     return {"type": "message", "id": "msg1", "role": "assistant", "status": "completed",
             "content": [{"type": "output_text", "text": text, "annotations": []}]}
-
-
-def make_session(tmp_path: Path, url: str, **config) -> Path:
-    """A session dir as container mode lays it out: src/ (the runtime), prompt.md, task.md, config.json."""
-    h = tmp_path / "session"
-    work = tmp_path / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(RUNTIME, h / "src", ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copyfile(PROMPT, h / "prompt.md")
-    (h / "task.md").write_text("Create hello.txt containing hello.\n")
-    cfg = {"api_base": url, "model": "fake", "workdir": str(work), "bash_timeout_s": 20,
-           "api_key_env": None, "pricing_per_token": TEST_PRICING}
-    cfg.update(config)
-    (h / "config.json").write_text(json.dumps(cfg))
-    return h
-
-
-def run_runner(h: Path, timeout=120) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", str(h / "src" / "run.sh")], env={**os.environ, "FREEHAND_SESSION": str(h)},
-                          capture_output=True, text=True, timeout=timeout)
-
-
-def expected_prompt(h: Path, image_part: str = "an input_image part") -> str:
-    return PROMPT.read_text().replace("{transcript_path}", str(h / "transcript.json")).replace("{image_part}", image_part)
-
-
-def transcript(h: Path):
-    return json.loads((h / "transcript.json").read_text())["items"]
-
-
-def meta(h: Path):
-    return json.loads((h / ".state" / "meta.json").read_text())
-
-
-def developer_texts(items):
-    return [c.get("text", "") for i in items if i.get("role") == "developer" for c in i["content"]]
 
 
 def fake_jwt(claims):

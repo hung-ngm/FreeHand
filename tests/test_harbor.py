@@ -208,3 +208,8 @@ def test_the_adapter_reads_nothing_from_the_python_harness(adapter):
     source = Path(adapter.__file__).read_text()
     assert "import freehand" not in source and "agent.py" not in source
     assert adapter.VERSION == json.loads((adapter.PKG.parents[1] / "package.json").read_text())["version"]
+
+
+def test_harbor_adapter_points_at_the_packaged_runtime(adapter):
+    assert (adapter.RUNTIME / "run.sh").is_file() and adapter.PROMPT.is_file()
+    assert adapter.FreehandAgent.name() == "freehand"

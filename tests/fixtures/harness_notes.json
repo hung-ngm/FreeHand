@@ -1,0 +1,20 @@
+[
+ "[harness]",
+ "[harness] The user hasn't heard from you in a while. As you continue, keep them updated when there's something to tell: a finding, a change of plan, or a blocker. One short sentence is enough; don't narrate internal deliberation or invent progress. If work remains, include the update with your next tool call in the same response.",
+ "[harness] an attached image was removed because the API rejected it as invalid image data]",
+ "[harness] an image that was not inline data was left out when the transcript changed format",
+ "[harness] config.json is not valid JSON ({}); the previous settings stay in effect.",
+ "[harness] image not sent: missing or invalid image URL or source.",
+ "[harness] image not sent: {}",
+ "[harness] loaded your edited transcript.json ({} -> {} items{}).",
+ "[harness] the API rejected an attached image (HTTP {}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: {}",
+ "[harness] the API rejected earlier reasoning items (HTTP 400), so they were removed from your transcript. Error: {}",
+ "[harness] the API rejected your edited transcript ({}); the last accepted transcript was restored. Error: {}",
+ "[harness] the model response was cut off: {}",
+ "[harness] the person switched the model from {} to {}. {} was converted to the {} API format; earlier reasoning could not be carried over.",
+ "[harness] the user interrupted your previous turn.",
+ "[harness] this tool call has no result: the agent process stopped before it returned",
+ "[harness] transcript.json was edited but could not be loaded ({}); the previous transcript is used.",
+ "[harness] turn {} | context {}{} tokens | total in {} (cached {}) out {}{} | {} min elapsed",
+ "[harness] {} tool call(s) had no result because the agent process stopped before they returned; each got an error result. Re-run them if still needed."
+]

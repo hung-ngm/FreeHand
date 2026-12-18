@@ -1,15 +1,15 @@
 import { expect, it } from "@effect/vitest"
 import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import * as Arbitrary from "effect/Arbitrary"
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import * as providers from "../src/freehand/runtime/providers.ts"
-import { type Dict, dumps, float_, utf8_encode } from "../src/freehand/runtime/pycompat.ts"
+import { type Dict, dumps, float_ } from "../src/freehand/runtime/pycompat.ts"
 
 type Arb<A> = Arbitrary.Arbitrary<A>
 
-const RUNTIME = join(import.meta.dirname, "..", "src", "freehand", "runtime")
 const FORMATS = [providers.RESPONSES, providers.ANTHROPIC, providers.CHAT, providers.COPILOT, "unknown"] as const
 const RAISED = "raised"
 
@@ -267,46 +267,21 @@ const there_and_back = (items: Array<Dict>, src: string) =>
     }
   })
 
-const PYTHON_CONVERT = `
-import json, sys
-sys.path.insert(0, sys.argv[1])
-import providers
+const EXPECTED: ReadonlyArray<string> = JSON.parse(
+  readFileSync(join(import.meta.dirname, "fixtures", "transcript_conversion.json"), "utf8")
+)
 
-def there_and_back(items, src):
-    row = []
-    for dst in json.loads(sys.argv[2]):
-        try:
-            there = providers.convert(items, src, dst)
-        except Exception:
-            row.append([${JSON.stringify(RAISED)}, None])
-            continue
-        try:
-            row.append([there, None if there is None else providers.convert(there, dst, src)])
-        except Exception:
-            row.append([there, ${JSON.stringify(RAISED)}])
-    return row
+const digest = (line: string) => createHash("sha256").update(line).digest("hex").slice(0, 16)
 
-for case in json.load(sys.stdin):
-    print(json.dumps(there_and_back(case["items"], case["src"])))
-`
-
-const python_there_and_back = (cases: ReadonlyArray<{ readonly src: string; readonly items: Array<Dict> }>) => {
-  const python = Bun.spawnSync(["python3", "-I", "-B", "-c", PYTHON_CONVERT, RUNTIME, dumps(FORMATS)], {
-    stdin: utf8_encode(dumps(cases))
-  })
-  if (python.exitCode !== 0) throw new Error(python.stderr.toString())
-  return python.stdout.toString().trimEnd().split("\n")
-}
-
-it.effect("generated transcripts convert there and back exactly as the Python runtime converts them", () =>
+it.effect("generated transcripts convert there and back exactly as the frozen Python runtime conversions", () =>
   Effect.gen(function*() {
     const cases = yield* Arbitrary.sampleEffect(TRANSCRIPT, { count: 1500, seed: 16, size: 10 })
-    const expected = python_there_and_back(cases)
-    expect(expected.length).toBe(cases.length)
+    expect(EXPECTED.length).toBe(cases.length)
     const results = cases.map(({ src, items }) => there_and_back(items, src))
     const converted = results.flat().filter(([there]) => Array.isArray(there) && there.length > 0).length
     expect(converted).toBeGreaterThan(results.flat().length / 3)
-    const mismatches = cases.map((c, i) => ({ input: dumps(c), typescript: dumps(results[i]), python: expected[i] }))
+    const mismatches = cases
+      .map((c, i) => ({ input: dumps(c), typescript: digest(dumps(results[i])), python: EXPECTED[i] }))
       .filter((m) => m.typescript !== m.python)
       .sort((a, b) => a.input.length - b.input.length)
     expect(mismatches.length, mismatches[0]?.input).toBe(0)

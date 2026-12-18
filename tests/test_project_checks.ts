@@ -102,27 +102,53 @@ const partlyPorted = {
 }
 
 describe("check:tests", () => {
-  it("passes and reports every Python test file as not yet ported while none has a TypeScript twin", () => {
+  it("fails and names every Python test file with neither a TypeScript twin nor an exemption", () => {
     expect(checkTests({
       "tests/test_alpha.py": "def test_one():\n    pass\n",
       "tests/conformance/test_beta.py": "def test_one():\n    pass\n",
       "tests/test_gamma.ts": "it(\"test_one\", () => {})\n"
     })).toEqual({
+      exitCode: 1,
+      stdout: "Files with a twin: 0, tests matched: 0, exempt: 0, missing: 2\n",
+      stderr: [
+        "Missing: tests/conformance/test_beta.py has no tests/conformance/test_beta.ts and no exemption",
+        "Missing: tests/test_alpha.py has no tests/test_alpha.ts and no exemption",
+        ""
+      ].join("\n")
+    })
+  })
+
+  it("passes when a whole Python test file is exempt with its reason", () => {
+    expect(checkTests({
+      "tests/test_alpha.py": "def test_one():\n    pass\n",
+      "scripts/check-tests-exemptions.json": JSON.stringify({ "tests/test_alpha.py": "drives the executable" })
+    })).toEqual({
       exitCode: 0,
       stdout: [
-        "Not yet ported: tests/conformance/test_beta.py",
-        "Not yet ported: tests/test_alpha.py",
-        "Files in scope: 0, not yet ported: 2, tests matched: 0, exempt: 0, missing: 0",
+        "Exempt: tests/test_alpha.py (drives the executable)",
+        "Files with a twin: 0, tests matched: 0, exempt: 1, missing: 0",
         ""
       ].join("\n"),
       stderr: ""
     })
   })
 
+  it("fails for an exemption that exempts nothing", () => {
+    const result = checkTests({
+      "tests/test_alpha.py": "def test_one():\n    pass\n",
+      "scripts/check-tests-exemptions.json": JSON.stringify({
+        "tests/test_alpha.py": "drives the executable",
+        "tests/test_gone.py::test_one": "went with the Python harness"
+      })
+    })
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain("tests/test_gone.py::test_one exempts nothing; remove it")
+  })
+
   it("fails and names the Python test its TypeScript twin lacks", () => {
     expect(checkTests(partlyPorted)).toEqual({
       exitCode: 1,
-      stdout: "Files in scope: 1, not yet ported: 0, tests matched: 3, exempt: 0, missing: 1\n",
+      stdout: "Files with a twin: 1, tests matched: 3, exempt: 0, missing: 1\n",
       stderr: "Missing: tests/test_alpha.py::test_missing has no it(\"test_missing\", ...) in tests/test_alpha.ts\n"
     })
   })
@@ -137,7 +163,7 @@ describe("check:tests", () => {
       exitCode: 0,
       stdout: [
         "Exempt: tests/test_alpha.py::test_missing (It checks a Python-only detail)",
-        "Files in scope: 1, not yet ported: 0, tests matched: 3, exempt: 1, missing: 0",
+        "Files with a twin: 1, tests matched: 3, exempt: 1, missing: 0",
         ""
       ].join("\n"),
       stderr: ""
@@ -160,32 +186,6 @@ it("desktop manifest and lock file carry the root manifest's version", () => {
 })
 
 const RUNTIME = join(import.meta.dirname, "..", "src", "freehand", "runtime")
-
-const PYTHON_STRINGS = `
-import ast, json, pathlib, sys
-
-def skeleton(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.JoinedStr):
-        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left, right = skeleton(node.left), skeleton(node.right)
-        if left is None and right is None:
-            return None
-        return ("{}" if left is None else left) + ("{}" if right is None else right)
-    return None
-
-found = []
-for path in sorted(pathlib.Path(sys.argv[1]).glob("*.py")):
-    seen = set()
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-        text = None if id(node) in seen else skeleton(node)
-        if text is not None:
-            seen.update(id(inner) for inner in ast.walk(node))
-            found.append(text)
-print(json.dumps(found))
-`
 
 type EsNode = { readonly type: string; readonly [key: string]: unknown }
 
@@ -220,12 +220,6 @@ const typescript_strings = (): Array<string> => {
   return found
 }
 
-const python_strings = (): Array<string> => {
-  const python = Bun.spawnSync(["python3", "-I", "-B", "-c", PYTHON_STRINGS, RUNTIME])
-  if (python.exitCode !== 0) throw new Error(python.stderr.toString())
-  return JSON.parse(python.stdout.toString()) as Array<string>
-}
-
 const NOTE_PARTS = [
   "; the {} items of the current turn were appended after them",
   "HTTP {}",
@@ -242,14 +236,13 @@ const NOTE_PARTS = [
   "model compaction overrides only accept token budgets"
 ]
 
+const FROZEN_NOTES = join(import.meta.dirname, "fixtures", "harness_notes.json")
+
 describe("harness notes", () => {
   it("are the Python runtime's notes byte for byte", () => {
-    const python = python_strings()
     const typescript = typescript_strings()
-    const notes = (strings: ReadonlyArray<string>) => new Set(strings.filter((s) => s.includes("[harness]")))
-    const [from_python, from_typescript] = [notes(python), notes(typescript)]
-    expect([...from_python].filter((s) => !from_typescript.has(s))).toEqual([])
-    expect([...from_typescript].filter((s) => !from_python.has(s))).toEqual([])
-    expect([...NOTE_PARTS, PROMPT].filter((s) => !python.includes(s) || !typescript.includes(s))).toEqual([])
+    const frozen = JSON.parse(readFileSync(FROZEN_NOTES, "utf8")) as Array<string>
+    expect([...new Set(typescript.filter((s) => s.includes("[harness]")))].sort()).toEqual(frozen)
+    expect([...NOTE_PARTS, PROMPT].filter((s) => !typescript.includes(s))).toEqual([])
   })
 })
