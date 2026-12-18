@@ -11,16 +11,17 @@ def test_visual_change_without_proof_triggers_reminder():
     notes = hygiene.evaluate_pr(["src/freehand/web/app.js"], "Updated button spacing.", "fix/spacing")
     assert len(notes) == 1
     assert "Visual proof" in notes[0]
+    assert "Visual proof" in hygiene.evaluate_pr(["src/freehand/screen.ts"], "Moved the cursor.", "fix/cursor")[0]
 
 
 def test_visual_change_with_screenshot_or_code_snippet_passes():
     assert hygiene.evaluate_pr(
-        ["src/freehand/tui.py"],
+        ["src/freehand/tui.ts"],
         "![after](https://github.com/user-attachments/assets/abc)",
         "fix/tui",
     ) == []
     assert hygiene.evaluate_pr(
-        ["src/freehand/ui.py"],
+        ["src/freehand/ui.ts"],
         "Terminal output:\n```\n$ freehand --version\n```",
         "fix/ui",
     ) == []
@@ -31,13 +32,13 @@ def test_desktop_docs_and_package_json_do_not_require_visual_proof():
 
 
 def test_changelog_edit_reminded_except_on_release_branches():
-    notes = hygiene.evaluate_pr(["CHANGELOG.md", "src/freehand/cli.py"], "Small fix.", "fix/cli")
+    notes = hygiene.evaluate_pr(["CHANGELOG.md", "src/freehand/cli.ts"], "Small fix.", "fix/cli")
     assert any("CHANGELOG.md" in note for note in notes)
     assert hygiene.evaluate_pr(["CHANGELOG.md"], "Prepare v0.1.3", "release/0.1.3") == []
 
 
 def test_core_files_trigger_benchmark_and_runtime_reminder():
-    notes = hygiene.evaluate_pr(["src/freehand/runtime/providers.py"], "Add timeout.", "fix/timeout")
+    notes = hygiene.evaluate_pr(["src/freehand/runtime/providers.ts"], "Add timeout.", "fix/timeout")
     assert len(notes) == 1
     assert "Model-facing / runtime core" in notes[0]
 

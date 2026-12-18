@@ -25,7 +25,7 @@ freehand sessions         # list (--all), `sessions export <id> [-o page.html]`,
 freehand stats            # token use over the last 7 days, next to Codex and Claude Code from their local logs
 freehand doctor           # offline environment and security self-check (no API calls)
 freehand gc               # reclaim disk space under ~/.freehand (--days 30, --dry-run)
-freehand update           # upgrade with whichever tool installed Freehand
+freehand update           # install the latest release over this executable
 ```
 
 Without a ChatGPT sign-in, the OpenAI API key is used: `OPENAI_API_KEY`, or the one saved with
@@ -354,7 +354,7 @@ is off when the working directory is your home directory.
 ## Prices
 
 The cost shown to you and to the model comes from a built-in table of list prices
-(`PRICING` in [`runtime/agent.py`](../src/freehand/runtime/agent.py), with the date each block was read). Providers
+(`PRICING` in [`runtime/agent.ts`](../src/freehand/runtime/agent.ts), with the date each block was read). Providers
 change prices; when the table is out of date, set `pricing_per_token` in a session's `config.json`. A model the table
 does not know shows no cost rather than a wrong one. With a ChatGPT sign-in the figure is what the tokens would cost
 at API prices, not what you are charged.

@@ -9,16 +9,19 @@ different commit on `main`.
 
 The shared checks include:
 
-- one quick gate for Python lint, JavaScript/workflow syntax, CI contracts, documentation assets and package builds;
-- non-browser tests on macOS and Linux, each on Python 3.10 and 3.14;
-- real-browser tests on both macOS and Linux, on Python 3.10, in three deterministic shards per OS;
-  Chrome is required, so a missing browser fails rather than silently skipping the suite;
-- standard-library runtime imports on Python 3.9;
+- one quick gate for Python lint, JavaScript and workflow syntax, and CI contracts;
+- TypeScript lint, type checks, tests, and the dependency and test-name checks on Linux and macOS;
+- both compiled executables on Linux and macOS, with the conformance scenarios and the pseudo-terminal tests on
+  macOS;
+- the non-browser Python tests against `build/freehand` on Linux, in three shards;
+- real-browser tests against `build/freehand` on Linux, in three deterministic shards; Chrome is required, so a
+  missing browser fails rather than silently skipping the suite;
 - the ten release executables built once by `bun run build:release`, and `install.sh` installing the right one from
   them in clean glibc and musl containers (x64 and arm64) and on macOS (Apple silicon, and under Rosetta);
 - a clean desktop `npm ci`, `npm audit` (`npm_audit.py`) including build dependencies, and
   `npm run test:build-deps` to exercise the patched build libraries, plus `npm run test:updates` for offline
-  release discovery, installation guards, real updater architecture selection, metadata merging and draft protection;
+  release discovery, installation guards, real updater architecture selection, metadata merging and draft protection,
+  and `npm run test:bundle` for the desktop app with the bundled executable;
 - a final result that rejects failed, cancelled, missing or unexpectedly skipped checks.
 
 Release callers always run the full shared checks, even for documentation-only release commits. The light path and

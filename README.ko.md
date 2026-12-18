@@ -8,8 +8,8 @@
 <p align="center">
   <a href="https://microsoft.github.io/FreeHand/"><img alt="Project Page" src="https://img.shields.io/badge/project_page-FreeHand-FF8A2A?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="https://arxiv.org/abs/2612.02442"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2612.02442-FF4A4A?style=for-the-badge&logo=arxiv&logoColor=white&labelColor=0B0B0C"></a>
-  <a href="https://pypi.org/project/freehand-ai/"><img alt="PyPI" src="https://img.shields.io/pypi/v/freehand-ai?style=for-the-badge&logo=pypi&logoColor=white&labelColor=0B0B0C&color=0E9FD8"></a>
-  <a href="pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10+-D43DD0?style=for-the-badge&logo=python&logoColor=white&labelColor=0B0B0C"></a>
+  <a href="https://github.com/microsoft/FreeHand/releases/latest"><img alt="Release"
+    src="https://img.shields.io/github/v/release/microsoft/FreeHand?style=for-the-badge&labelColor=0B0B0C"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
 </p>
 
@@ -65,17 +65,12 @@ macOS 또는 Linux에서는 다음 명령을 실행합니다.
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-또는 [PyPI](https://pypi.org/project/freehand-ai/)에서 바로 설치할 수 있습니다(Python 3.10+):
-
-```bash
-pip install freehand-ai
-# 또는: uv tool install freehand-ai
-```
-
-이 스크립트는 [uv](https://docs.astral.sh/uv/)가 없으면 먼저 설치한 다음, 전용 Python 3.12와 함께 Freehand를 설치합니다.
-이미 uv가 있다면 `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`로 같은 작업을 할 수 있습니다.
-어느 방법으로 설치했든 `freehand update`로 업그레이드할 수 있습니다. Freehand 자체를 개발하려면 [개발](#개발)을
-참조하십시오.
+이 스크립트는 플랫폼(Apple silicon 또는 Intel의 macOS, glibc 또는 musl을 쓰는 x64 또는 arm64 Linux)에 맞는
+`freehand` 실행 파일을 최신 [GitHub 릴리스](https://github.com/microsoft/FreeHand/releases)에서 내려받아 릴리스의
+`SHA256SUMS`로 검증한 뒤 `~/.local/bin`에 둡니다. Python을 포함해 다른 것은 설치할 필요가 없습니다. Alpine에서는
+먼저 `apk add libstdc++ libgcc`로 C++ 런타임을 설치하십시오. `FREEHAND_VERSION=0.2.0`은 특정 릴리스를,
+`FREEHAND_INSTALL_DIR`은 다른 디렉터리를 지정합니다. 업그레이드하려면 스크립트를 다시 실행하십시오. Freehand
+자체를 개발하려면 [개발](#개발)을 참조하십시오.
 
 ## 빠른 시작
 
@@ -213,14 +208,16 @@ Freehand는 사용자의 권한으로 동작하는 로컬 도구입니다. 샌�
 
 ## 개발
 
+Freehand는 [Bun](https://bun.sh)에서 동작하는 TypeScript로 작성되며 하나의 실행 파일로 컴파일됩니다.
+
 ```bash
 git clone https://github.com/microsoft/FreeHand.git && cd FreeHand
-uv sync --extra dev
-uv run pyflakes src tests
-uv run pytest -q
+bun install --frozen-lockfile
+bun run lint && bun run typecheck && bun run test
+bun run build             # build/freehand
 ```
 
-코드 구조와 변경 시 지켜야 할 규칙은 [CONTRIBUTING.md](CONTRIBUTING.md)와 [AGENTS.md](AGENTS.md)에 있습니다.
+실행 파일을 검사하는 Python 테스트, 코드 구조와 변경 시 지켜야 할 규칙은 [CONTRIBUTING.md](CONTRIBUTING.md)와 [AGENTS.md](AGENTS.md)에 있습니다.
 
 <!-- agentopt-series:start -->
 ## 🧭 AgentOpt 시리즈

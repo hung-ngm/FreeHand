@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 This repository incorporates or derives from the following third-party open-source works, whose licenses and notices
-are reproduced below. Runtime dependencies installed separately via PyPI or npm are governed by their own licenses.
+are reproduced below. Runtime dependencies installed separately via npm are governed by their own licenses.
 
 ---
 
@@ -140,7 +140,7 @@ SOFTWARE.
 - **Source:** https://github.com/badlogic/pi-mono — `packages/coding-agent/src/core/compaction/compaction.ts`,
   `packages/coding-agent/src/core/compaction/utils.ts`, `packages/coding-agent/src/core/messages.ts` and
   `packages/ai/src/utils/overflow.ts`
-- **Changes:** Rewritten in Python for Freehand's provider-neutral message items. Derived parts include the summary
+- **Changes:** Rewritten in TypeScript for Freehand's provider-neutral message items. Derived parts include the summary
   prefix and suffix, the default reserve and keep-recent token budgets, the cut-point selection, the character-based
   token estimate, the conversation serialization and summarization prompts, and the context-overflow error patterns.
 - **License:** MIT License

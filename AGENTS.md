@@ -5,49 +5,58 @@ do the same.
 
 ## Commands
 
-```bash
-uv sync --extra dev                                # set up
-uv run pyflakes src tests .github/scripts          # lint; must print nothing
-uv run pytest -q tests/test_harbor.py -k <name>    # targeted test (fast: run this while iterating)
-uv run pytest -q tests/test_web_e2e.py --require-browser  # targeted real-browser test file
-# Broad local core check (3 parallel shards, ~1.5-2 min); avoid single-threaded `pytest -q` (~15 min with Chrome):
-uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core
-```
-
-The TypeScript port (`SPEC.md`, `IMPLEMENTATION_PLAN.md`) uses Bun:
+Freehand is TypeScript on Bun, compiled into one executable:
 
 ```bash
 bun install --frozen-lockfile                      # set up
 bun run lint                                       # oxlint; must print nothing
 bun run typecheck                                  # tsc, strict
-bun run test tests/test_<name>.ts                  # targeted test file; `bun run test` runs them all
+bun run test tests/test_<name>.ts                  # targeted test file (run this while iterating)
+bun run test                                       # every TypeScript test
 bun run check:deps                                 # runtime .ts modules import only effect and @effect/platform-bun
 bun run check:tests                                # tests/test_x.ts has it("test_y", ...) for each test_y in
                                                    # tests/test_x.py, or scripts/check-tests-exemptions.json says why
-bun run build:runtime                              # build/freehand-runtime; `bun run build` builds build/freehand
-uv run pytest -q tests/conformance                # the executables against the frozen expected outputs
+bun run build:runtime                              # build/freehand-runtime, the agent loop for containers
+bun run build                                      # build/freehand, the whole command line
 ```
 
-While iterating locally, run `pyflakes` and only the directly affected test file(s); leave the full cross-OS and full
-browser suite to GitHub CI rather than running single-threaded `uv run pytest -q` after every edit.
+The Python tests run those two executables, so build them first:
+
+```bash
+uv sync --extra dev                                # set up
+uv run pyflakes src tests .github/scripts          # lint; must print nothing
+uv run pytest -q tests/conformance                 # the executables against the frozen expected outputs
+uv run pytest -q tests/test_harbor.py -k <name>    # targeted test
+uv run pytest -q tests/test_web_e2e.py --require-browser  # targeted real-browser test file
+# Broad local core check (3 parallel shards, ~1 min); avoid single-threaded `pytest -q` (~15 min with Chrome):
+uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core
+```
+
+While iterating locally, run `bun run lint`, `bun run typecheck` and only the directly affected test files. Leave
+the full cross-OS and full browser suites to GitHub CI rather than running single-threaded `uv run pytest -q` after
+every edit. Run `bun run build` again after a source change before a Python test, which runs `build/freehand`.
 
 When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm run test:build-deps`, and
 `npm run test:updates` inside `desktop/`.
 
 ## Layout
 
-- `src/freehand/runtime/`: the agent loop and providers. Standard library only, and it must import on Python 3.9,
-  because it is copied into benchmark containers. Do not add a dependency or 3.10+ syntax here
-  (`from __future__ import annotations` is what makes the type hints work). Its TypeScript modules sit beside the
-  Python ones and import only `effect` and `@effect/platform-bun`.
-- `src/freehand/`: the command line and the interactive interface (prompt_toolkit, rich), Python 3.10+.
-- `src/freehand/control.py`, `server.py`, `web/`: the browser interface (`freehand web`). Standard library and plain
-  JavaScript, no build step and no dependency. `desktop/` is an Electron shell around it and holds no agent code.
-- `src/freehand/mcp.py`: the MCP client behind `freehand mcp`. Servers are reached from bash; they are never turned
-  into tools of the model.
+- `src/freehand/runtime/`: the agent loop and providers (`agent.ts`, `providers.ts`, `auth.ts`).
+  `bun run build:runtime` compiles it into `build/freehand-runtime`, which is copied into benchmark containers. Its
+  modules import only `effect` and `@effect/platform-bun`; `bun run check:deps` enforces that.
+- `src/freehand/cli.ts`: the command line. `screen.ts`, `ui.ts` and `tui.ts` are the interactive interface (OpenTUI);
+  `session.ts` holds sessions and the first message's context. `bun run build` compiles all of `src/freehand/` into
+  `build/freehand`.
+- `src/freehand/control.ts`, `server.ts`, `web/`: the browser interface (`freehand web`). The page is plain
+  JavaScript, with no build step and no dependency. `desktop/` is an Electron shell around it and holds no agent code.
+- `src/freehand/mcp.ts`: the MCP client behind `freehand mcp`. Servers are reached from bash; they are never turned
+  into tools of the model. `acp.ts` is `freehand acp`.
 - `src/freehand/prompt.md`: the system prompt.
-- `tests/`: offline tests. `fakes.py` and `fake_providers.py` script the model APIs; `repl_driver.py` drives the
-  interactive interface in a pseudo-terminal.
+- `src/freehand/integrations/harbor.py`: the Harbor adapter for benchmark runs, the only Python module in `src/`.
+- `tests/`: offline tests. `test_*.ts` run under Vitest; `fakes.ts` and `fake_providers.ts` script the model APIs, and
+  `repl_driver.ts` drives the interactive interface. The Python tests (`test_*.py`, `conformance/`) run the compiled
+  executables; `fakes.py` and `fake_providers.py` script the model APIs for them, and `pty_driver.py` drives a
+  pseudo-terminal.
 
 ## Rules
 

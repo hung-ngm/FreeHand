@@ -151,13 +151,14 @@ file writes, cancellation during model wait/stream/commands, restart/load, sessi
 and SSE responses, endpoint replacement, malformed input, slow clients and resource cleanup. No real model API or
 personal Freehand home is used.
 
-For an independent check with the official Python SDK (optional, pinned, not a production dependency):
+For an independent check of `build/freehand` with the official Python SDK (optional, pinned, not a production
+dependency), run this after `bun run build`:
 
 ```bash
 uv run --no-sync --with agent-client-protocol==0.8.1 python tests/acp_sdk_smoke.py
 ```
 
-Add `build/freehand` after the script to check the compiled executable instead; CI does this after `bun run build`.
+Add the path of another executable after the script to check that one instead.
 This exercises initialization, a prompt, tool updates, actual long-command cancellation, process restart, history
 load and another prompt. It does not skip cancellation and is not ACP certification.
 

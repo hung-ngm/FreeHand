@@ -1089,9 +1089,9 @@ Python harness.
 - [ ] Before deletion: every suite green in comparison mode.
 - [ ] After deletion: all standard commands pass; the conformance suite passes against frozen fixtures; the browser
       suite passes.
-- [ ] No Python file remains under the harness source tree except the Harbor adapter.
+- [x] No Python file remains under the harness source tree except the Harbor adapter.
 - [ ] The install script, run in clean containers for glibc and musl and on macOS, installs a working `freehand`.
-- [ ] `bun run check:tests` reports no Python test file without a counterpart or an exemption.
+- [x] `bun run check:tests` reports no Python test file without a counterpart or an exemption.
 
 ### 34a: Release pipeline and install script
 
@@ -1296,12 +1296,12 @@ executable, so deleting the harness loses no test.
 **Verify**
 
 - [ ] All standard commands pass; the conformance suite passes against frozen fixtures; the browser suite passes.
-- [ ] No Python file remains under the harness source tree except the Harbor adapter.
-- [ ] `bun run check:tests` reports no Python test file without a counterpart or an exemption.
+- [x] No Python file remains under the harness source tree except the Harbor adapter.
+- [x] `bun run check:tests` reports no Python test file without a counterpart or an exemption.
 
 ### 34e: Documentation for the TypeScript project
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** the contributor instructions and documentation describe the TypeScript project.
 
@@ -1316,8 +1316,8 @@ executable, so deleting the harness loses no test.
 
 **Verify**
 
-- [ ] Every command in `AGENTS.md` and `CONTRIBUTING.md` runs as written.
-- [ ] No document tells a person to install Python, uv or the PyPI package to run Freehand.
+- [x] Every command in `AGENTS.md` and `CONTRIBUTING.md` runs as written.
+- [x] No document tells a person to install Python, uv or the PyPI package to run Freehand.
 
 ---
 

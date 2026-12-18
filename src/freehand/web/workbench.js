@@ -1437,8 +1437,8 @@
           // Vertex AI: Google's own tools keep the sign-in; there is no key to paste here
           if (p.config.auth === "google") return sub(tr("Google Cloud sign-in", "Google Cloud 登录"),
             p.credential?.ready ? tr("Found on this computer.", "已在本机找到。")
-              : tr("Run `gcloud auth application-default login`, and install freehand-ai[vertex].",
-                "请运行 `gcloud auth application-default login`，并安装 freehand-ai[vertex]。"));
+              : tr("Run `gcloud auth application-default login`.",
+                "请运行 `gcloud auth application-default login`。"));
           const box = textBox("", "password", tr("Paste your API key", "粘贴 API 密钥"));
           box.autocomplete = "new-password";
           box.setAttribute("aria-label", "API key");
@@ -1838,8 +1838,7 @@
         };
         if (preset.id === "copilot") {
           const ready = data.items.some((p) => p.config.provider === "copilot" && p.credential?.ready);
-          nodes.push(actions(tr("Authorize with a GitHub device code. Requires freehand-ai[copilot].",
-            "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
+          nodes.push(actions(tr("Authorize with a GitHub device code.", "通过 GitHub 设备码授权。"),
           button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
             () => ready ? create() : signIn(create, "copilot"), "ink")));
         } else if (preset.id === "chatgpt") {

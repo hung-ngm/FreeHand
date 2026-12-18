@@ -5,24 +5,26 @@ The release workflows reuse it **on the release commit**, not on an unrelated gr
 
 ```text
 change scope ──┐
-quick checks ──┴─► core + browser + typescript + delivery + release files/install + runtime ─► CI result
+quick checks ──┴─► python tests + browser + typescript + executable + delivery + release files/install + desktop
+                   ─► CI result
 ```
 
 ## What runs
 
 | Check | Coverage |
 | --- | --- |
-| Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
-| Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
-| Browser | Chrome journeys and UI interactions, Linux × 3 shards; pages served by `build/freehand` or Python |
-| TypeScript | Lint, type-check, tests, dependency and test-name checks, both compiled executables: Linux/macOS |
+| Quick checks | Python lint, JavaScript and workflow syntax, CI contracts; runs once |
+| Python tests | The non-browser Python tests against `build/freehand` and `build/freehand-runtime`: Linux, 3 shards |
+| Browser | Chrome journeys and UI interactions, Linux × 3 shards; pages served by `build/freehand` |
+| TypeScript | Lint, type-check, tests, dependency and test-name checks: Linux/macOS |
+| TypeScript executable | Both executables, version and ACP SDK checks; conformance and terminal tests on macOS |
 | Container delivery | The four Linux runtimes run a scenario in glibc and musl containers with no interpreters (arm64 under qemu); one Harbor task completes on each libc |
 | Release files | `bun run build:release`: six executables, four Linux runtimes and `SHA256SUMS` |
 | Install script | `install.sh` installs from them: Linux host, glibc/musl containers (x64, arm64), macOS |
-| Runtime / dependencies | Python 3.9 imports, desktop dependency audit/contracts |
+| Desktop dependencies | Desktop dependency audit and contracts; the desktop app with the bundled `build/freehand` |
 | CI result | Always runs; verifies that every applicable job succeeded and writes a readable summary |
 
-Core and browser are disjoint test sets. The default `pytest -q` still runs their union. CI does not retry failed
+The core and browser suites are disjoint test sets. The default `pytest -q` runs their union. CI does not retry failed
 tests automatically, turn errors into warnings, or accept a missing browser. JUnit results and the 20 slowest test
 phases are recorded; a test stalled for two minutes dumps thread stacks. Browser failures also retain screenshots
 and bounded diagnostic state. Artifact names include
@@ -49,13 +51,13 @@ cancellation, missing scope output or missing job result cannot pass the gate. R
 ## Reproduce locally
 
 ```sh
+bun install --frozen-lockfile && bun run lint && bun run typecheck && bun run test
+bun run build:runtime && bun run build            # the Python tests run these executables
 uv sync --locked --extra dev
 uv run pyflakes src tests .github/scripts
-uv run pytest -q                                  # everything, as before
 uv run pytest -q --suite=core --durations=20       # no Chrome needed
 uv run pytest -q --suite=browser --require-browser --shard=2/3 --durations=20
 uv run pytest -q tests/test_ci.py tests/test_release_workflows.py
-bun install --frozen-lockfile && bun run lint && bun run typecheck && bun run test
 ```
 
 All test functions and fixtures constructing a `CDPPage` request the shared `chrome_binary` fixture. Tests depending
@@ -81,9 +83,8 @@ from a red badge alone:
 - A failed npm audit is a dependency issue. Do not omit build dependencies or run `npm audit fix --force` blindly.
   Accept an advisory in `.github/scripts/npm_audit.py` only after confirming that the installed code is unaffected
   (see `docs/releasing.md`).
-- A green shared CI followed by a red publishing job is a **release** failure. PyPI `invalid-publisher` requires the
-  maintainer to configure the matching trusted publisher/environment in PyPI. Linux deb packaging requires valid
-  package homepage and maintainer metadata. Neither is fixed by rerunning the test suite.
+- A green shared CI followed by a red publishing job is a **release** failure. Linux deb packaging requires valid
+  package homepage and maintainer metadata. Rerunning the test suite does not fix it.
 
 Compare actual job and queue timings after rollout before promising a wall-clock target. The workflow reduces
 repeated work and splits browser tests; runner availability and the slowest shard still determine elapsed time.

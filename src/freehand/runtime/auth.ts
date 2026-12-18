@@ -425,7 +425,8 @@ const _apply_token_response = (acct: Dict, response: unknown): Effect.Effect<voi
     if (truthy(field(token, "id_token"))) acct.id_token = token.id_token
   })
 
-export const GOOGLE_INSTALL = "Vertex AI needs Google's sign-in library: pip install 'freehand-ai[vertex]'"
+export const GOOGLE_INSTALL = "Vertex AI needs Google's sign-in library, which the freehand executable includes " +
+  "and the runtime alone does not"
 export const GOOGLE_LOGIN = "Not signed in to Google Cloud. Run `gcloud auth application-default login`."
 export const GOOGLE_SCOPES = ["https://www.googleapis.com/auth/cloud-platform"] as const
 
