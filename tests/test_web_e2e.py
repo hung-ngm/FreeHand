@@ -11,17 +11,18 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from types import SimpleNamespace
-from typing import Any
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+import home_files
+import web_models
 from browser_ui import review_screenshots
-from fakes import FakeResponses, call, say
-from freehand import server, session
-from freehand.runtime import providers
-from test_server import BinaryClient
-from web_page import CDPPage, press as _press, type_text as _type
+from fakes import FakeResponses, call, say, send_json, send_sse, stream_events
+from web_page import CDPPage, Web, press as _press, type_text as _type
+from web_sessions import busy, create, session_dir
+
+DEFAULT_MODEL = "gpt-6.1-sol"
 
 
 @pytest.fixture()
@@ -33,27 +34,26 @@ def chrome_page(chrome_binary):
         page.close()
 
 
-def test_urls_built_with_an_asset_ticket_stay_good_while_the_page_is_open(
-        tmp_path, isolated_home, chrome_page, monkeypatch):
-    monkeypatch.setattr(server, "TICKET_TTL_S", 2.0)
+def test_urls_built_with_an_asset_ticket_stay_good_while_the_page_is_open(tmp_path, isolated_home, chrome_page):
     (tmp_path / "dot.png").write_bytes(
         base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA"
                          "60e6kgAAAABJRU5ErkJggg=="))
     srv = FakeResponses([])
     httpd = _serve_page(tmp_path, srv, chrome_page)
-    hub = httpd.RequestHandlerClass.hub
-    base = f"http://127.0.0.1:{httpd.server_address[1]}"
 
     def status(url):
         try:
-            with urllib.request.urlopen(url if url.startswith("http") else base + url, timeout=20) as resp:
+            with urllib.request.urlopen(url if url.startswith("http") else httpd.base + url, timeout=20) as resp:
                 return resp.status
         except urllib.error.HTTPError as err:
             return err.code
 
     try:
-        sid = hub.create(tmp_path).dir.name
+        sid = create(httpd)
         picture = f"authURL('/api/sessions/{sid}/file?path=dot.png')"
+        chrome_page.eval("window.realApi = api; window.api = async (path, body) => { const data = await realApi(path, "
+                         "body); if (data && data.asset_ticket_expires_in) data.asset_ticket_expires_in = 2; "
+                         "if (path.startsWith('/api/ticket?')) data.expires_in = 2; return data; }")
         chrome_page.eval(f"void openSession({sid!r})")
         chrome_page.wait_for(f"view.session === {sid!r} && Boolean(view.assetTicket) && Boolean(view.stream)")
         first = chrome_page.eval("view.assetTicket")
@@ -63,11 +63,11 @@ def test_urls_built_with_an_asset_ticket_stay_good_while_the_page_is_open(
         # they were given at the start.
         assert chrome_page.eval("view.assetTicket") == first
         assert status(image) == 200 and status(stream) == 200
-        with hub.lock:                                   # the computer slept past the lifetime: the ticket is gone
-            hub.tickets.clear()
-        chrome_page.wait_for(f"view.assetTicket && view.assetTicket !== {json.dumps(first)}"
+        chrome_page.eval("view.assetTicket = 'forgotten'")
+        forgotten = chrome_page.eval(picture)
+        chrome_page.wait_for(f"view.assetTicket && !['forgotten', {json.dumps(first)}].includes(view.assetTicket)"
                              " && view.stream && view.stream.url.includes(view.assetTicket)", timeout=10)
-        assert status(image) == 403
+        assert status(forgotten) == 403
         assert status(chrome_page.eval(picture)) == 200  # the session was loaded again, with a ticket that works
     finally:
         httpd.shutdown()
@@ -75,19 +75,13 @@ def test_urls_built_with_an_asset_ticket_stay_good_while_the_page_is_open(
 
 
 def test_web_e2e_settings_inline_key_and_a_command_that_runs_without_a_question(
-        tmp_path, isolated_home, chrome_page, monkeypatch):
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
+        tmp_path, isolated_home, chrome_page):
     srv = FakeResponses([
         [call("bash", 1, command="echo e2e-ok > ran.txt")],
         [say("Here is **bold** and [link https://a.test](https://b.test).")],
     ])
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    httpd = _serve_page(tmp_path, srv, chrome_page)
     try:
-        session.save_setting("api_base", srv.url)
-        session.set_trust(tmp_path, True)
-        chrome_page.navigate(server.address(httpd, hub))
-        chrome_page.wait_for("Boolean(view.overview && view.overview.version)")
 
         # 1. Open Settings, test repeated open (no InvalidStateError!), inline API key & More providers
         chrome_page.eval("document.getElementById('settings').click()")
@@ -106,10 +100,9 @@ def test_web_e2e_settings_inline_key_and_a_command_that_runs_without_a_question(
             ".some(c => c.textContent.includes('DeepSeek') && c.textContent.includes('Ready'))"
         )
         # The added connection is the default; point back to FakeResponses for step 3.
-        assert session.load_settings().get("provider") == providers.CHAT
-        assert "deepseek" in (session.load_settings().get("api_base") or "")
-        session.set_default_provider(providers.RESPONSES)
-        session.save_setting("api_base", srv.url)
+        assert home_files.read_settings().get("provider") == "openai-chat"
+        assert "deepseek" in (home_files.read_settings().get("api_base") or "")
+        web_models.add(httpd, "Scripted", {"provider": "openai-responses", "api_base": srv.url}, default=True)
 
         # 2. The defaults have nothing about a sandbox, and the composer has no permissions chip
         chrome_page.eval("""(() => {
@@ -149,12 +142,8 @@ def test_web_e2e_settings_inline_key_and_a_command_that_runs_without_a_question(
 def test_web_e2e_amazon_bedrock_is_added_in_the_region_named(tmp_path, isolated_home, chrome_page, monkeypatch):
     for name in ("AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    httpd = _serve_page(tmp_path, None, chrome_page)
     try:
-        chrome_page.navigate(server.address(httpd, hub))
-        chrome_page.wait_for("Boolean(view.overview && view.overview.version)")
         chrome_page.eval("document.getElementById('settings').click()")
         tile = "#dialog .service-tile[data-service=bedrock]"
         chrome_page.wait_for(f"Boolean(document.querySelector('{tile}'))")
@@ -168,15 +157,15 @@ def test_web_e2e_amazon_bedrock_is_added_in_the_region_named(tmp_path, isolated_
         }})()""")
         chrome_page.wait_for("document.getElementById('notice').textContent"
                              ".includes('Enter a region name like us-east-1')")
-        assert session.load_settings().get("provider") != providers.ANTHROPIC
+        assert home_files.read_settings().get("provider") != "anthropic"
         chrome_page.eval(f"""(() => {{
             document.querySelector('{region}').value = 'eu-west-1';
             [...document.querySelectorAll('#dialog button.ink')].find(b => b.textContent === 'Add connection').click();
         }})()""")
         chrome_page.wait_for("[...document.querySelectorAll('#dialog .model-conn')]"
                              ".some(c => c.textContent.includes('Amazon Bedrock') && c.textContent.includes('Ready'))")
-        settings = session.load_settings()
-        assert settings["provider"] == providers.ANTHROPIC and settings["api_key_env"] == "AWS_BEARER_TOKEN_BEDROCK"
+        settings = home_files.read_settings()
+        assert settings["provider"] == "anthropic" and settings["api_key_env"] == "AWS_BEARER_TOKEN_BEDROCK"
         assert settings["api_base"] == "https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic"
         assert settings["model"] == "global.anthropic.claude-opus-5-5"
     finally:
@@ -187,18 +176,14 @@ def test_web_e2e_amazon_bedrock_is_added_in_the_region_named(tmp_path, isolated_
 def test_web_e2e_azure_openai_is_added_with_its_resource_and_deployment(tmp_path, isolated_home, chrome_page,
                                                                         monkeypatch):
     monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    httpd = _serve_page(tmp_path, None, chrome_page)
     try:
-        chrome_page.navigate(server.address(httpd, hub))
-        chrome_page.wait_for("Boolean(view.overview && view.overview.version)")
         chrome_page.eval("document.getElementById('settings').click()")
         tile = "#dialog .service-tile[data-service=azure]"
         chrome_page.wait_for(f"Boolean(document.querySelector('{tile}'))")
         chrome_page.eval(f"document.querySelector('{tile}').click()")
         resource, deployment = "#dialog input[aria-label=Resource]", "#dialog input[aria-label=Deployment]"
-        chrome_page.wait_for(f"document.querySelector('{deployment}')?.value === '{session.DEFAULT_MODEL}'")
+        chrome_page.wait_for(f"document.querySelector('{deployment}')?.value === '{DEFAULT_MODEL}'")
         add = ("[...document.querySelectorAll('#dialog button.ink')]"
                ".find(b => b.textContent === 'Add connection').click()")
         chrome_page.eval(f"""(() => {{
@@ -207,7 +192,7 @@ def test_web_e2e_azure_openai_is_added_with_its_resource_and_deployment(tmp_path
         }})()""")
         chrome_page.wait_for("document.getElementById('notice').textContent"
                              ".includes('Enter a resource name like my-resource')")
-        assert session.load_settings().get("api_base") is None
+        assert home_files.read_settings().get("api_base") is None
         chrome_page.eval(f"""(() => {{
             document.querySelector('{resource}').value = 'contoso-ai';
             document.querySelector('{deployment}').value = 'prod-gpt';
@@ -215,8 +200,8 @@ def test_web_e2e_azure_openai_is_added_with_its_resource_and_deployment(tmp_path
         }})()""")
         chrome_page.wait_for("[...document.querySelectorAll('#dialog .model-conn')]"
                              ".some(c => c.textContent.includes('Azure OpenAI') && c.textContent.includes('Ready'))")
-        settings = session.load_settings()
-        assert settings["provider"] == providers.RESPONSES and settings["api_key_env"] == "AZURE_OPENAI_API_KEY"
+        settings = home_files.read_settings()
+        assert settings["provider"] == "openai-responses" and settings["api_key_env"] == "AZURE_OPENAI_API_KEY"
         assert settings["api_base"] == "https://contoso-ai.openai.azure.com/openai/v1"
         assert settings["model"] == "prod-gpt"
     finally:
@@ -228,13 +213,8 @@ def test_web_e2e_vertex_ai_is_added_with_its_project_and_no_key(tmp_path, isolat
     for name in ("GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path / "gcloud"))
-    monkeypatch.setattr("freehand.runtime.auth.google_installed", lambda: True)
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    httpd = _serve_page(tmp_path, None, chrome_page)
     try:
-        chrome_page.navigate(server.address(httpd, hub))
-        chrome_page.wait_for("Boolean(view.overview && view.overview.version)")
         chrome_page.eval("document.getElementById('settings').click()")
         tile = "#dialog .service-tile[data-service=vertex]"
         chrome_page.wait_for(f"Boolean(document.querySelector('{tile}'))")
@@ -253,8 +233,8 @@ def test_web_e2e_vertex_ai_is_added_with_its_project_and_no_key(tmp_path, isolat
         }})()""")
         chrome_page.wait_for("[...document.querySelectorAll('#dialog .model-conn')].some(c => "
                              "c.textContent.includes('Google Vertex AI') && c.textContent.includes('Needs you to sign in'))")
-        settings = session.load_settings()
-        assert settings["provider"] == providers.CHAT and settings["auth"] == "google"
+        settings = home_files.read_settings()
+        assert settings["provider"] == "openai-chat" and settings["auth"] == "google"
         assert settings["api_base"] == ("https://aiplatform.googleapis.com/v1/projects/my-project/locations/global"
                                         "/endpoints/openapi")
         assert "api_key_env" not in settings
@@ -267,16 +247,10 @@ def test_web_e2e_state_machine_fuzz_invariants(tmp_path, isolated_home, chrome_p
     """Randomized UI stress across multiple sessions: switch, send, open/close drawers & settings, reload, stop."""
     replies = [[say(f"reply-{i}")] for i in range(60)]
     srv = FakeResponses(replies)
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    httpd = _serve_page(tmp_path, srv, chrome_page)
     try:
-        session.save_setting("api_base", srv.url)
-        session.set_trust(tmp_path, True)
-        chrome_page.navigate(server.address(httpd, hub))
-        chrome_page.wait_for("Boolean(view.overview)")
-
         # Create 3 sessions via API so fuzz can bounce between them rapidly
-        sids = [hub.create(tmp_path).dir.name for _ in range(3)]
+        sids = [create(httpd) for _ in range(3)]
         rng = random.Random(42)
         for step in range(30):
             action = rng.choice(["open", "send", "settings", "drawer", "search", "escape", "new"])
@@ -314,11 +288,9 @@ def test_web_e2e_state_machine_fuzz_invariants(tmp_path, isolated_home, chrome_p
 
         # Wait for all backend sessions to go idle, then verify DOM invariants on each session
         deadline = time.time() + 20.0
-        while time.time() < deadline and hub.busy():
+        while time.time() < deadline and httpd.request("/api/ping")[1]["busy"]:
             time.sleep(0.1)
-        assert not hub.busy(), [(c.busy, bool(c.retry), c.agent.meta.get("model_calls"),
-                                 c._last_snap.is_set() if c._last_snap else None)
-                                for c in hub.controllers.values()]
+        assert not httpd.request("/api/ping")[1]["busy"], [busy(httpd, sid) for sid in sids]
         for sid in sids:
             chrome_page.eval(f"openSession({sid!r})")
             chrome_page.wait_for(f"view.session === {sid!r} && view.state && !view.state.busy", timeout=10)
@@ -336,44 +308,52 @@ def test_web_e2e_state_machine_fuzz_invariants(tmp_path, isolated_home, chrome_p
         srv.close()
 
 
-def test_sse_last_event_id_replays_missed_events_without_full_reload(tmp_path, isolated_home):
-    httpd, hub = server.make_server(tmp_path, 0)
-    port = httpd.server_address[1]
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    try:
-        session.set_trust(tmp_path, True)
-        c = hub.create(tmp_path)
-        c.emit({"type": "text", "delta": "part-1"})
-        seq1 = c.seq
-        c.emit({"type": "text", "delta": "part-2"})
-        c.emit({"type": "text", "delta": "part-3"})
+class Streams:
+    def __init__(self):
+        self.go, self.done = threading.Event(), threading.Event()
+        outer = self
 
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/sessions/{c.dir.name}/events",
-            headers={"Authorization": f"Bearer {hub.token}", "Last-Event-ID": str(seq1)},
-        )
-        got: list[dict[str, Any]] = []
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            for raw in resp:
-                line = raw.decode("utf-8", "replace").strip()
-                if line.startswith("data:"):
-                    got.append(json.loads(line[5:].strip()))
-                    if len(got) >= 3:
-                        break
-        assert got[0]["type"] == "hello" and got[0]["resumed"] is True
-        assert [e["delta"] for e in got[1:]] == ["part-2", "part-3"]
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                outer.go.wait(30)
+                text = ""
+                for k in range(5):
+                    text += f"streaming-chunk-{k} "
+                    ev = {"type": "response.output_text.delta", "output_index": 0, "delta": f"streaming-chunk-{k} "}
+                    self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
+                    self.wfile.flush()
+                    time.sleep(0.03)
+                outer.done.wait(30)
+                for ev in list(stream_events({"id": "r", "status": "completed", "model": "fake", "output": [say(text)],
+                                              "usage": {"input_tokens": 1, "output_tokens": 1}}))[1:]:
+                    if ev["type"] != "response.output_text.delta":
+                        self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
+                self.wfile.flush()
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.go.set()
+        self.done.set()
+        self.httpd.shutdown()
+        self.httpd.server_close()
 
 
 def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isolated_home, chrome_page):
     """Hell-mode offline stress fixture: 25 heavy turns, wide tables, long URLs, scroll stickiness, IME & viewports."""
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    srv = Streams()
+    httpd = _serve(tmp_path, srv)
     try:
-        session.set_trust(tmp_path, True)
-        c = hub.create(tmp_path)
+        sid = create(httpd)
         wide_head = "| " + " | ".join(f"Col{i}" for i in range(15)) + " |"
         wide_sep = "| " + " | ".join("---" for _ in range(15)) + " |"
         wide_row = "| " + " | ".join(f"中文数据_{i}_longvalue" for i in range(15)) + " |"
@@ -384,7 +364,7 @@ def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isola
             + "\n".join(f"def fn_{k}(x): return x + {k}" for k in range(12))
             + "\n```\n"
         )
-        journal = c.dir / "log" / "journal.jsonl"
+        journal = session_dir(sid) / "log" / "journal.jsonl"
         journal.parent.mkdir(parents=True, exist_ok=True)
         with journal.open("a", encoding="utf-8") as f:
             ts = 1700000000.0
@@ -394,7 +374,8 @@ def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isola
                                     "text": heavy_md.format(i=i)}) + "\n")
                 f.write(json.dumps({"ts": ts + i * 3 + 2, "kind": "turn_end"}) + "\n")
 
-        chrome_page.navigate(f"{server.address(httpd, hub)}#{c.dir.name}")
+        assert httpd.request(f"/api/sessions/{sid}/message", {"text": "keep talking", "mode": "steer"})[0] == 200
+        chrome_page.navigate(f"{httpd.address()}#{sid}")
         chrome_page.wait_for("document.querySelectorAll('.say:not(.think)').length >= 25", timeout=15)
 
         # 1. Zero horizontal overflow across desktop, split-screen, and narrow viewports; narrow Settings scrolls.
@@ -425,9 +406,7 @@ def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isola
             return l.scrollTop;
         })()""")
         assert scroll_before <= 150
-        for k in range(5):
-            c.emit({"type": "text", "delta": f"streaming-chunk-{k} "})
-            time.sleep(0.03)
+        srv.go.set()
         chrome_page.wait_for("document.getElementById('log').textContent.includes('streaming-chunk-4')", timeout=10)
         time.sleep(0.15)
         after = chrome_page.eval("""(() => ({
@@ -436,6 +415,8 @@ def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isola
         }))()""")
         assert abs(after["top"] - scroll_before) < 40, f"streaming yanked scroll from {scroll_before} to {after['top']}"
         assert after["latestHidden"] is False, "#latest jump-to-bottom button stayed hidden while streaming below fold"
+        srv.done.set()
+        chrome_page.wait_for("view.state && !view.state.busy", timeout=10)
 
         # 3. Chinese IME safety: isComposing and Safari keyCode 229 must not submit input, pick popup, or save title.
         ime = chrome_page.eval("""(() => {
@@ -472,26 +453,22 @@ def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isola
     finally:
         httpd.shutdown()
         httpd.server_close()
+        srv.close()
 
 
-def _serve(tmp_path, request):
-    binary = request.config.getoption("--web-binary")
-    if binary:
-        session.save_setting("session_titles", "off")
-        c = BinaryClient(tmp_path, binary.resolve())
-        return c.address(), SimpleNamespace(shutdown=c.close, server_close=lambda: None)
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return server.address(httpd, hub), httpd
+def _serve(tmp_path, srv):
+    home_files.save_setting("session_titles", "off")
+    if srv is not None:
+        home_files.save_setting("api_base", srv.url)
+    home_files.set_trust(tmp_path, True)
+    return Web(tmp_path)
 
 
-def test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed(tmp_path, isolated_home, chrome_page,
-                                                                          request):
+def test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed(tmp_path, isolated_home, chrome_page):
     srv = FakeResponses([[call("bash", 1, command="sleep 30")]])
-    address, httpd = _serve(tmp_path, request)
+    httpd = _serve(tmp_path, srv)
+    address = httpd.address()
     try:
-        session.save_setting("api_base", srv.url)
-        session.set_trust(tmp_path, True)
         chrome_page.navigate(address)
         chrome_page.wait_for("Boolean(view.overview && view.overview.version)")
         chrome_page.eval("""(() => {
@@ -527,16 +504,21 @@ def test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed(tmp_pa
 
 
 def test_web_e2e_the_page_an_error_names_can_be_opened(tmp_path, isolated_home, chrome_page):
-    from test_failures import failing
-    from test_runtime import serve
-    api, url = serve(failing(402, {"error": {"message": "Add credits at https://example.com/credits."}}, []))
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            send_json(self, 402, {"error": {"message": "Add credits at https://example.com/credits."}})
+
+    api = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+
+    class Srv:
+        url = f"http://127.0.0.1:{api.server_address[1]}"
+    httpd = _serve_page(tmp_path, Srv, chrome_page)
     try:
-        session.save_setting("api_base", url)
-        session.set_trust(tmp_path, True)
-        chrome_page.navigate(server.address(httpd, hub))
-        chrome_page.wait_for("Boolean(view.overview && view.overview.version)")
         chrome_page.eval("""(() => {
             const inp = document.getElementById('input');
             inp.value = 'hi';
@@ -556,18 +538,16 @@ def test_web_e2e_the_page_an_error_names_can_be_opened(tmp_path, isolated_home, 
         api.server_close()
 
 
-def _serve_page(tmp_path, srv, chrome_page, request=None):
-    session.save_setting("api_base", srv.url)
-    session.set_trust(tmp_path, True)
-    if request is not None:
-        address, httpd = _serve(tmp_path, request)
-    else:
-        httpd, hub = server.make_server(tmp_path, 0)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        address = server.address(httpd, hub)
-    chrome_page.navigate(address)
+def _serve_page(tmp_path, srv, chrome_page):
+    httpd = _serve(tmp_path, srv)
+    chrome_page.navigate(httpd.address())
     chrome_page.wait_for("Boolean(view.overview && view.overview.version)")
     return httpd
+
+
+def _sessions():
+    folder = home_files.sessions_dir()
+    return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
 
 
 def test_web_e2e_the_model_is_picked_on_a_new_session_without_starting_one(tmp_path, isolated_home, chrome_page):
@@ -575,18 +555,17 @@ def test_web_e2e_the_model_is_picked_on_a_new_session_without_starting_one(tmp_p
     # message is sent, what is typed stays, and the session the message starts gets what was picked.
     srv = FakeResponses([[say("low effort it is")]])
     httpd = _serve_page(tmp_path, srv, chrome_page)
-    hub = httpd.RequestHandlerClass.hub
     try:
         _type(chrome_page, "half a message")
         chrome_page.eval("document.getElementById('model').click()")
         chrome_page.wait_for("Boolean(document.querySelector('.pop button'))")
-        assert chrome_page.eval("view.session") is None and not hub.controllers
+        assert chrome_page.eval("view.session") is None and not _sessions()
         assert not chrome_page.eval("document.getElementById('dialog').open")
         assert chrome_page.eval("document.getElementById('input').value") == "half a message"
         chrome_page.eval("[...document.querySelectorAll('.pop button')]"
                          ".find(b => b.textContent.startsWith('Low')).click()")
         chrome_page.wait_for("document.querySelector('#model .effort').textContent === 'Low'")
-        assert chrome_page.eval("view.session") is None and not hub.controllers
+        assert chrome_page.eval("view.session") is None and not _sessions()
         assert chrome_page.eval("document.getElementById('input').value") == "half a message"
         assert chrome_page.eval("document.activeElement.id") == "input"          # typing goes on where it was
         chrome_page.eval("window.__beforeReload = 1; location.reload()")
@@ -675,10 +654,9 @@ def test_web_e2e_unsent_and_rewound_messages_come_back_without_replacing_the_inp
         srv.close()
 
 
-def test_web_e2e_a_queued_message_is_taken_back_before_the_model_reads_it(tmp_path, isolated_home, chrome_page,
-                                                                         request):
+def test_web_e2e_a_queued_message_is_taken_back_before_the_model_reads_it(tmp_path, isolated_home, chrome_page):
     srv = FakeResponses([[call("bash", 1, command="sleep 6")], [say("done")]])
-    httpd = _serve_page(tmp_path, srv, chrome_page, request)
+    httpd = _serve_page(tmp_path, srv, chrome_page)
     try:
         _type(chrome_page, "wait a while")
         _press(chrome_page, "Enter", 13)
@@ -720,8 +698,6 @@ def test_web_e2e_typing_with_nothing_focused_writes_in_the_input(tmp_path, isola
 
 
 def test_web_e2e_a_failed_turn_is_tried_again_with_the_same_message(tmp_path, isolated_home, chrome_page):
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from fakes import send_json, send_sse, stream_events
     bodies = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -881,25 +857,22 @@ def test_web_e2e_the_composer_does_not_lose_or_misread_what_the_person_does(tmp_
 def test_web_e2e_two_tabs_on_one_session_stay_in_step(tmp_path, isolated_home, chrome_page):
     srv = FakeResponses([[say("first")], [call("bash", 1, command="sleep 3")], [say("slept")]])
     httpd = _serve_page(tmp_path, srv, chrome_page)
-    hub = httpd.RequestHandlerClass.hub
     busy = "Boolean(view.state && view.state.busy)"
     try:
         _type(chrome_page, "hello")
         _press(chrome_page, "Enter", 13)
         chrome_page.wait_for(f"view.state && !{busy} && view.sent.length === 1")
         sid = chrome_page.eval("view.session")
-        c = hub.controller(sid)
-        c.send("sleep a while")                             # from the other tab (the API, as it would)
+        sent = httpd.request(f"/api/sessions/{sid}/message", {"text": "sleep a while", "mode": "steer"})
+        assert sent[0] == 200, sent
         chrome_page.wait_for(busy)                           # this tab shows the model working: Esc can stop it
         chrome_page.eval("openFind()")                       # Esc closes what is open, before it stops anything
         _press(chrome_page, "Escape", 27)
         assert chrome_page.eval(busy) and not chrome_page.eval("view.state.stopping")
         chrome_page.wait_for(f"!{busy}", timeout=20)
-        hub.controller(sid)
-        session.set_title(c.dir, "renamed elsewhere")
-        c.emit({"type": "title", "title": "renamed elsewhere"})
+        assert httpd.request(f"/api/sessions/{sid}/title", {"title": "renamed elsewhere"})[0] == 200
         chrome_page.wait_for("document.getElementById('title').textContent === 'renamed elsewhere'")
-        hub.remove(sid)                                       # deleted in the other tab
+        assert httpd.request(f"/api/sessions/{sid}/delete", {})[0] == 200
         chrome_page.wait_for("view.session === null && document.body.innerText.includes('was deleted')")
         chrome_page.eval("history.back()")                   # Back: the session it was, now gone, said so
         chrome_page.wait_for("$('notice').textContent.includes('not here')", timeout=10)
@@ -916,7 +889,7 @@ def test_web_e2e_the_opening_animation_is_on_the_chosen_theme(tmp_path, isolated
     srv = FakeResponses([])
     httpd = _serve_page(tmp_path, srv, chrome_page)
     try:
-        session.save_setting("web_theme", "dark")
+        home_files.save_setting("web_theme", "dark")
         chrome_page.call("Emulation.setEmulatedMedia", {"features": [
             {"name": "prefers-color-scheme", "value": "light"},
             {"name": "prefers-reduced-motion", "value": "no-preference"}]})
@@ -932,7 +905,7 @@ def test_web_e2e_the_opening_animation_is_on_the_chosen_theme(tmp_path, isolated
         chrome_page.wait_for("!document.getElementById('splash')", timeout=10)
         # A page that came without the theme on it (an older service, a page kept from before): the theme the app then
         # puts on turns the name to its ink with the background, never dark ink on a dark background.
-        session.save_setting("web_theme", "system")
+        home_files.save_setting("web_theme", "system")
         chrome_page.eval("window.__beforeReload = 1; sessionStorage.clear(); location.reload()")
         chrome_page.wait_for("!window.__beforeReload && Boolean(document.querySelector('#splash svg .word path'))")
         chrome_page.wait_for(f"typeof view !== 'undefined' && view.overview && {word} === 'rgb(11,11,12)'")

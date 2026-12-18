@@ -5,8 +5,6 @@ import subprocess
 
 import pytest
 
-from freehand import server
-
 
 @pytest.mark.parametrize("case", [
     "unicode", "keepalive_only_when_leaving", "no_op", "serialized_events", "leaving_supersedes",
@@ -18,7 +16,7 @@ def test_storage_recovery(case):
         pytest.skip("node is not installed")
     result = subprocess.run(
         [node, str(Path(__file__).with_name("web_storage.js")), case,
-         str(Path(server.__file__).parent / "web" / "state.js")],
+         str(Path(__file__).resolve().parents[1] / "src" / "freehand" / "web" / "state.js")],
         capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == 0, result.stdout + result.stderr

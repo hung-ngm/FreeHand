@@ -48,9 +48,9 @@ def offline() -> dict[str, str]:
 class Web:
     """`freehand web` from *binary*, started in *cwd*, and its HTTP API."""
 
-    def __init__(self, cwd: Path, binary: Path = EXECUTABLE) -> None:
+    def __init__(self, cwd: Path, binary: Path | None = None) -> None:
         cwd.mkdir(parents=True, exist_ok=True)
-        self.process = subprocess.Popen([str(binary), "web", "--json", "--port", "0"], cwd=cwd,
+        self.process = subprocess.Popen([str(binary or EXECUTABLE), "web", "--json", "--port", "0"], cwd=cwd,
                                         stdout=subprocess.PIPE, text=True, env=offline())
         self.url = json.loads(self.process.stdout.readline())["url"]
         self.base = self.url.split("/?", 1)[0]

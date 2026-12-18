@@ -9,9 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from freehand import server
-
-WEB = Path(server.__file__).parent / "web"
+WEB = Path(__file__).resolve().parents[1] / "src" / "freehand" / "web"
 
 
 def run(script: str, *files: str) -> object:

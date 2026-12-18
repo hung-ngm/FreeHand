@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-import test_web_e2e as e2e
+from web_page import CDPPage
 
 NOTICE = (Path(__file__).parent.parent / "desktop" / "notice.html").resolve()
 BRIDGE = """window.__calls = [];
@@ -17,7 +17,7 @@ LONG = "把这些论文都下载下来，然后翻译成中文，保持它们原
 
 @pytest.fixture()
 def notice(chrome_binary):
-    page = e2e.CDPPage(chrome_binary)
+    page = CDPPage(chrome_binary)
     try:
         page.call("Page.addScriptToEvaluateOnNewDocument", {"source": BRIDGE})
         page.call("Emulation.setDeviceMetricsOverride", {   # the notice window's size (desktop/notice.js)

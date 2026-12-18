@@ -5,8 +5,6 @@ import subprocess
 
 import pytest
 
-from freehand import server
-
 
 @pytest.mark.parametrize("case", [
     "history_race", "project_race", "same_session_race", "stale_events", "clear_history", "clear_stream",
@@ -19,7 +17,7 @@ def test_browser_session_switching(case):
         pytest.skip("node is not installed")
     result = subprocess.run(
         [node, str(Path(__file__).with_name("web_sessions.js")), case,
-         str(Path(server.__file__).parent / "web" / "app.js")],
+         str(Path(__file__).resolve().parents[1] / "src" / "freehand" / "web" / "app.js")],
         capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == 0, result.stdout + result.stderr

@@ -38,6 +38,8 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    if config.getoption("--web-binary") is not None:
+        web_page.EXECUTABLE = config.getoption("--web-binary").resolve()
     binary = config.getoption("--terminal-binary")
     if binary is not None:
         import pty_driver

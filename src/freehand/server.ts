@@ -612,6 +612,7 @@ export class Hub {
       }
       for (const t of owned) this.workbench.terminals.delete(t.id)
       c.emit({ type: "deleted" })
+      yield* c.settled
       yield* c.close()
       this.controllers.delete(sid)
       const fs = yield* FileSystem.FileSystem

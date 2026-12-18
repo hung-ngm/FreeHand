@@ -374,6 +374,37 @@ it.live("test_shell_escape_during_process_start_is_not_lost", () =>
     })).pipe(Effect.provide(cli_layer(tmp_path)))
   ))
 
+it.live("test_controller_snapshot_keeps_retry_until_progress_or_turn_end", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const s = yield* start(tmp_path)
+      const c = yield* s.hub.controller(basename(yield* session.create(tmp_path, { interactive: true })))
+      c.busy = true
+      const data = { attempt: 2, max_retries: 5, retry_at: 2000, reason: "cut", detail: "explanation" }
+      c.observe("retry", data)
+      expect(((yield* c.state()).retry as Dict).detail).toBe("explanation")
+      c.observe("stream", { event: "response.created", data: {} })
+      expect((yield* c.state()).retry).toBeNull()
+      yield* c.settled
+      expect(c.buffer.at(-1)!.type).toBe("retry_end")
+      c.observe("retry", data)
+      c.emit({ type: "turn_end", status: "error" })
+      expect((yield* c.state()).retry).toBeNull()
+      c.busy = false
+    })).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
+it.live("a session deleted in one tab tells the others before it closes", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const s = yield* start(tmp_path)
+      const sid = basename(yield* session.create(tmp_path, { interactive: true }))
+      const seen = watch(yield* s.hub.controller(sid))
+      expect((yield* post(s, `/api/sessions/${sid}/delete`)).status).toBe(200)
+      expect(seen.map((event) => event.type)).toContain("deleted")
+    })).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
 describe("test_images_sent_while_working_reach_the_next_call_and_history", () => {
   const png = PNG("queued image")
   const reached = (tool_step: boolean, text: string) =>
