@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import sys
 import termios
 import threading
 from types import SimpleNamespace
@@ -22,8 +23,14 @@ from rich.text import Text
 from fakes import FakeResponses, say
 from freehand import session, style, tui, ui
 from freehand.terminal_theme import ColorParser, TerminalTheme
+import pty_driver
 from pty_driver import Pty, environment
 from repl_driver import Driver, wait_until
+
+
+@pytest.fixture(autouse=True)
+def python_program(monkeypatch):
+    monkeypatch.setattr(pty_driver, "EXECUTABLE", [sys.executable, "-m", "freehand"])
 
 
 @pytest.mark.parametrize("reply,expected", [

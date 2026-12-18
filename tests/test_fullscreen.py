@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 import re
+import sys
 
 import pytest
 
 from fakes import FakeResponses, say
 from freehand import session
+import pty_driver
 from pty_driver import Pty, environment
+
+
+@pytest.fixture(autouse=True)
+def python_program(monkeypatch):
+    monkeypatch.setattr(pty_driver, "EXECUTABLE", [sys.executable, "-m", "freehand"])
 
 
 @pytest.fixture

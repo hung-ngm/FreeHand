@@ -550,7 +550,7 @@ def test_image_rejected_by_the_api_is_dropped_instead_of_killing_the_run(tmp_pat
 def test_harbor_adapter_points_at_the_packaged_runtime():
     pytest.importorskip("harbor")
     from freehand.integrations import harbor as adapter
-    assert (adapter.RUNTIME / "agent.py").is_file() and adapter.PROMPT.is_file()
+    assert (adapter.RUNTIME / "run.sh").is_file() and adapter.PROMPT.is_file()
     assert adapter.FreehandAgent.name() == "freehand"
 
 

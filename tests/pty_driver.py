@@ -9,15 +9,13 @@ import re
 import signal
 import struct
 import subprocess
-import sys
 import termios
 import threading
 import time
 import unicodedata
 from pathlib import Path
 
-EXECUTABLE: list[str] | None = None
-PYTHON = [sys.executable, "-m", "freehand"]
+EXECUTABLE = [str(Path(__file__).resolve().parents[1] / "build" / "freehand")]
 
 
 def _width(ch: str) -> int:
@@ -243,7 +241,7 @@ class Pty:
         self.master = master
         self.screen = Screen(cols, rows)
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        command = command or EXECUTABLE or PYTHON
+        command = command or EXECUTABLE
         self.proc = subprocess.Popen([*command, *args], cwd=cwd, env=env, stdin=slave,
                                      stdout=slave, stderr=slave, start_new_session=True, close_fds=True)
         os.close(slave)
@@ -338,7 +336,6 @@ class Pty:
 
 def environment(home: Path, freehand_home: Path, **extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
-    env.update(HOME=str(home), FREEHAND_HOME=str(freehand_home), TERM="xterm-256color", LANG="en_US.UTF-8",
-               PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"), **extra)
+    env.update(HOME=str(home), FREEHAND_HOME=str(freehand_home), TERM="xterm-256color", LANG="en_US.UTF-8", **extra)
     env.pop("NO_COLOR", None)
     return env

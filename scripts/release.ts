@@ -23,7 +23,8 @@ rmSync(out, { recursive: true, force: true })
 mkdirSync(out, { recursive: true })
 const files = [
   ...executables.map((target) => [`build/freehand-${target}`, `freehand-${target}`]),
-  ...runtimes.map((target) => [`build/runtime/freehand-runtime-${target}`, `freehand-runtime-${target}`])
+  ...runtimes.map((target) => [`build/runtime/freehand-runtime-${target}`, `freehand-runtime-${target}`]),
+  ["build/runtime/freehand-runtime-config.json", "freehand-runtime-config.json"]
 ]
 const sums: Array<string> = []
 for (const [from, name] of files) {
@@ -31,4 +32,4 @@ for (const [from, name] of files) {
   sums.push(`${new Bun.CryptoHasher("sha256").update(readFileSync(from!)).digest("hex")}  ${name}`)
 }
 writeFileSync(`${out}/SHA256SUMS`, sums.join("\n") + "\n")
-console.log(`${out}: ${files.length} executables and SHA256SUMS`)
+console.log(`${out}: ${files.length} files and SHA256SUMS`)

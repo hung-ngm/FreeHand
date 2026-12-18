@@ -12,12 +12,15 @@ token/cost fields, and downloads the session dir into the trial's agent dir afte
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import os
 import shlex
 import shutil
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -29,15 +32,41 @@ except ImportError as exc:      # not a dependency of freehand-ai: only benchmar
     raise ImportError("the Harbor adapter needs the harbor package, which Freehand does not install: "
                       "`pip install harbor` (Python 3.12 or later) in the environment that runs `harbor run`") from exc
 
-import freehand
-
 log = logging.getLogger("freehand.harbor")
 PKG = Path(__file__).resolve().parents[1]
 RUNTIME = PKG / "runtime"
 PROMPT = PKG / "prompt.md"
 BINARIES = PKG.parents[1] / "build" / "runtime"
+VERSION = json.loads((PKG.parents[1] / "package.json").read_text(encoding="utf-8"))["version"]
+DEFAULTS = "freehand-runtime-config.json"
+RELEASES = "https://github.com/microsoft/FreeHand/releases/download"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "freehand" / "runtime"
 ARCHES = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
 ENV_NOTE = "<environment>\ncwd: /app (the task's container; you are {user})\n</environment>\n\n"
+
+
+def _fetch(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=60) as response:
+        return response.read()
+
+
+def _download(names: list[str], version: str) -> Path:
+    directory = CACHE / version
+    base = f"{RELEASES}/v{version}"
+    lines = _fetch(f"{base}/SHA256SUMS").decode().split("\n")
+    sums = {name: sha for sha, name in (line.split() for line in lines if line.strip())}
+    for name in names:
+        target = directory / name
+        if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == sums.get(name):
+            continue
+        data = _fetch(f"{base}/{name}")
+        if hashlib.sha256(data).hexdigest() != sums.get(name):
+            raise ValueError(f"{name} does not match its checksum in {base}/SHA256SUMS")
+        directory.mkdir(parents=True, exist_ok=True)
+        partial = directory / f".{name}.{os.getpid()}"
+        partial.write_bytes(data)
+        partial.replace(target)
+    return directory
 
 
 def _coerce(raw: str, like: Any) -> Any:
@@ -64,6 +93,7 @@ class FreehandAgent(BaseAgent):
                          load_trajectory=load_trajectory, environment_logs_dir=environment_logs_dir)
         self.overrides: dict[str, Any] = dict(kwargs)
         self.root = str(self.overrides.pop("session_root", "/freehand"))
+        self.local = "runtime_dir" not in self.overrides
         self.binaries = Path(self.overrides.pop("runtime_dir", BINARIES))
         self.binary: Path | None = None
         self._user = "root"
@@ -75,16 +105,11 @@ class FreehandAgent(BaseAgent):
         return "freehand"
 
     def version(self) -> str | None:
-        return freehand.__version__
+        return VERSION
 
     # ------------------------------------------------------------------ #
     def _config(self) -> dict[str, Any]:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("freehand_runtime_defaults", RUNTIME / "agent.py")
-        mod = importlib.util.module_from_spec(spec)
-        assert spec.loader is not None
-        spec.loader.exec_module(mod)
-        cfg = json.loads(json.dumps(mod.DEFAULT_CONFIG))
+        cfg = json.loads((self.binaries / DEFAULTS).read_text(encoding="utf-8"))
         # Benchmark runs keep a fixed transport: one JSON response, no prompt_cache_key, and the key from the
         # environment (or none behind a proxy).
         cfg.update(stream=False, prompt_cache_key=False, auth="api_key")
@@ -130,10 +155,19 @@ class FreehandAgent(BaseAgent):
                                f"{machine or '?'} (exit {r.return_code}): {(r.stderr or '')[-400:]}")
         name = f"freehand-runtime-linux-{ARCHES[machine]}" + ("-musl" if libc == "musl" else "")
         self.binary = self.binaries / name
-        if not self.binary.is_file():
-            raise RuntimeError(f"freehand setup failed: {self.binary} is missing; build it with "
-                               "`bun run build:runtimes` or pass --ak runtime_dir=<directory holding it>")
-        log.info("freehand %s: container %s %s, runtime %s", freehand.__version__, machine, libc, name)
+        if self.local and not (self.binary.is_file() and (self.binaries / DEFAULTS).is_file()):
+            try:
+                self.binaries = await asyncio.to_thread(_download, [name, DEFAULTS], VERSION)
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"freehand setup failed: {self.binary} is missing and the v{VERSION} release could "
+                                   f"not be downloaded ({exc}); build it with `bun run build:runtimes` or pass "
+                                   "--ak runtime_dir=<directory holding it>") from exc
+            self.binary = self.binaries / name
+        for path in (self.binary, self.binaries / DEFAULTS):
+            if not path.is_file():
+                raise RuntimeError(f"freehand setup failed: {path} is missing; build it with "
+                                   "`bun run build:runtimes` or pass --ak runtime_dir=<directory holding it>")
+        log.info("freehand %s: container %s %s, runtime %s", VERSION, machine, libc, name)
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         self._context = context
@@ -219,5 +253,5 @@ class FreehandAgent(BaseAgent):
         ctx.n_cache_tokens = int(meta.get("cached_tokens") or 0)
         ctx.n_output_tokens = int(meta.get("output_tokens") or 0)
         ctx.cost_usd = float(meta.get("cost_usd") or 0.0)
-        ctx.metadata = {"harness": "freehand", "version": freehand.__version__, **{k: v for k, v in meta.items() if k not in ("t0",)},
+        ctx.metadata = {"harness": "freehand", "version": VERSION, **{k: v for k, v in meta.items() if k not in ("t0",)},
                         "run_elapsed_s": round(time.time() - self._t0, 1), "logs": str(self.logs_dir / "harness")}

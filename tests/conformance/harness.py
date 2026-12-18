@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import difflib
-import fcntl
 import hashlib
 import json
 import os
@@ -18,7 +17,6 @@ from typing import NamedTuple
 
 from fake_providers import FakeAnthropic, FakeChat
 from fakes import FakeAuth, FakeResponses, signed_in_store
-from freehand.runtime import calltrace
 
 ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = Path(__file__).resolve().parent / "scenarios"
@@ -111,7 +109,7 @@ class Child:
         return []
 
 
-def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE) -> dict[str, str]:
+def run_headless(name: str, tmp: Path, executable: Path = EXECUTABLE) -> dict[str, str]:
     spec = json.loads((SCENARIOS / name / "scenario.json").read_text(encoding="utf-8"))
     child = Child()
     server = FAKES[spec["provider"]]([child.interrupt if entry == "interrupt" else
@@ -131,7 +129,7 @@ def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE)
     if auth:
         signed_in_store(freehand, **spec["sign_in"])
         env["FREEHAND_AUTH_BASE"] = auth.url
-    command = [sys.executable, "-m", "freehand"] if impl == "python" else [str(executable)]
+    command = [str(executable)]
     observed: dict[str, str] = {}
     seen: dict[str, str | None] = {}
     try:
@@ -212,7 +210,7 @@ def run_headless(name: str, impl: str, tmp: Path, executable: Path = EXECUTABLE)
     return out
 
 
-def run(name: str, impl: str, tmp: Path, binary: Binary = Binary()) -> dict[str, str]:
+def run(name: str, tmp: Path, binary: Binary = Binary()) -> dict[str, str]:
     scenario = SCENARIOS / name
     spec = json.loads((scenario / "scenario.json").read_text(encoding="utf-8"))
     server = FAKES[spec["provider"]]([tuple(entry) if isinstance(entry, list) else entry for entry in spec["script"]])
@@ -223,13 +221,12 @@ def run(name: str, impl: str, tmp: Path, binary: Binary = Binary()) -> dict[str,
         auth.refresh_error = sign_in.pop("refresh_error", None)
         signed_in_store(tmp / "home" / ".freehand", **sign_in)
         env["FREEHAND_AUTH_BASE"] = auth.url
-    runs = [impl if each == "impl" else each for each in spec.get("runs", ["impl"])]
     try:
         session = prepare(scenario / "session", tmp, server.url)
         codes = []
-        for each in runs:
-            with held_elsewhere(session, each) if spec.get("locked") else contextlib.nullcontext():
-                codes.append(start(each, session, tmp, env, binary))
+        for _ in range(spec.get("runs", 1)):
+            with held_elsewhere(session) if spec.get("locked") else contextlib.nullcontext():
+                codes.append(start(session, tmp, env, binary))
     finally:
         server.close()
         if auth:
@@ -256,14 +253,44 @@ def run(name: str, impl: str, tmp: Path, binary: Binary = Binary()) -> dict[str,
     for entry, path in files.items():
         if path.is_file():
             observed[f"session/{entry}"] = path.read_bytes().decode("utf-8", "backslashreplace")
-    observed.update(traced(calltrace.trace_dir(session)))
+    observed.update(traced(trace_dir(session)))
     return {ARCHIVE_ID.sub(r"\1xxxxxxxx", entry): normalise(entry, text, literals) for entry, text in observed.items()}
+
+
+def trace_dir(root: Path) -> Path:
+    if root.parent.name == "sessions":
+        return root.parent.parent / "trace" / root.name
+    return root.parent / f".{root.name}.trace"
+
+
+def records(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+class Reader:
+    def __init__(self, directory: Path) -> None:
+        self.blobs = {rec["h"]: rec["v"] for rec in records(directory / "blobs.jsonl")}
+        self.requests: dict[int, dict] = {}
+        last: list[str] = []
+        for rec in records(directory / "requests.jsonl"):
+            if rec.get("kind") == "request":
+                rec["list"] = last = last[:rec["keep"]] + rec["add"]
+                self.requests[rec["n"]] = rec
+
+    def body(self, n: int) -> dict:
+        rec = self.requests[n]
+        items = [self.blobs[h] for h in rec["list"]]
+        for i in rec.get("cache_points") or []:
+            content = list(items[i]["content"])
+            content[-1] = {**content[-1], "cache_control": {"type": "ephemeral"}}
+            items[i] = {**items[i], "content": content}
+        return {**self.blobs[rec["frame"]], rec["key"]: items}
 
 
 def traced(directory: Path) -> dict[str, str]:
     if not directory.is_dir():
         return {}
-    reader = calltrace.Reader(directory)
+    reader = Reader(directory)
     blobs = directory / "blobs.jsonl"
     labels: dict[str, str] = {}
     for line in blobs.read_text(encoding="utf-8").splitlines() if blobs.exists() else []:
@@ -277,7 +304,7 @@ def traced(directory: Path) -> dict[str, str]:
     return out
 
 
-def rebuilt(line: str, reader: calltrace.Reader) -> str:
+def rebuilt(line: str, reader: Reader) -> str:
     rec = json.loads(line)
     if rec.get("kind") != "request":
         return line
@@ -299,32 +326,23 @@ def prepare(source: Path, tmp: Path, api_base: str) -> Path:
 
 
 @contextlib.contextmanager
-def held_elsewhere(session: Path, impl: str):
+def held_elsewhere(session: Path):
     state = session / ".state"
     state.mkdir(parents=True, exist_ok=True)
-    with open(state / "session.lock", "a+") as lock:
-        if impl == "python":
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            yield
-            return
-        owner = state / "session.pid"
-        owner.write_text(f"{os.getpid()}\n")
-        try:
-            yield
-        finally:
-            owner.unlink()
+    (state / "session.lock").touch()
+    owner = state / "session.pid"
+    owner.write_text(f"{os.getpid()}\n")
+    try:
+        yield
+    finally:
+        owner.unlink()
 
 
-def start(impl: str, session: Path, tmp: Path, extra: dict[str, str], binary: Binary = Binary()) -> int:
+def start(session: Path, tmp: Path, extra: dict[str, str], binary: Binary = Binary()) -> int:
     home = tmp / "home"
     home.mkdir(exist_ok=True)
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "FREEHAND_HOME": str(home / ".freehand"),
            "FREEHAND_SESSION": str(session), "LOGNAME": USER, "USER": USER, **extra}
-    if impl == "python":
-        shutil.copytree(RUNTIME, session / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-                        dirs_exist_ok=True)
-        return subprocess.run(["bash", str(session / "src" / "run.sh")], env=env, capture_output=True,
-                              timeout=120).returncode
     (session / "log").mkdir(exist_ok=True)
     (session / ".state").mkdir(exist_ok=True)
     with open(session / "log" / "stderr.log", "ab") as stderr:

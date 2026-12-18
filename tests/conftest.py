@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import importlib.util
 import os
 import warnings
 from pathlib import Path
@@ -22,18 +23,16 @@ def pytest_addoption(parser):
                      help="Run all tests, non-browser tests, or real-browser tests")
     parser.addoption("--shard", type=shard, help="Run one deterministic shard, e.g. 1/3")
     parser.addoption("--require-browser", action="store_true", help="Fail instead of skipping missing browser tests")
-    parser.addoption("--impl", choices=("python", "binary", "compare"), default="python",
-                     help="Run conformance scenarios on the Python runtime, the compiled runtime, or both and compare")
     parser.addoption("--binary", type=Path, default=None,
-                     help="The compiled runtime --impl=binary runs (default: build/freehand-runtime)")
+                     help="The compiled runtime the conformance scenarios run (default: build/freehand-runtime)")
     parser.addoption("--web-binary", type=Path, default=None,
                      help="Serve the browser tests' workbench client from this executable's `web` command")
     parser.addoption("--terminal-binary", type=Path, default=None,
-                     help="Start this executable in the pseudo-terminal tests instead of `python -m freehand`")
+                     help="Start this executable in the pseudo-terminal tests instead of build/freehand")
     parser.addoption("--container", metavar="IMAGE", default=None,
                      help="Run the compiled runtime inside this Docker image instead of on the host")
     parser.addoption("--update-expected", action="store_true",
-                     help="Rewrite each conformance scenario's expected output from the Python runtime")
+                     help="Rewrite each conformance scenario's expected output from the executables")
 
 
 def pytest_configure(config):
@@ -41,8 +40,6 @@ def pytest_configure(config):
     if binary is not None:
         import pty_driver
         pty_driver.EXECUTABLE = [str(binary.resolve())]
-    if config.getoption("--update-expected") and config.getoption("--impl") != "python":
-        raise pytest.UsageError("--update-expected records the Python runtime; use it with --impl=python")
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -109,6 +106,8 @@ def isolated_home(tmp_path, monkeypatch):
     for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "FREEHAND_COPILOT_PYTHON"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)      # tests talk to fake servers only
+    if importlib.util.find_spec("freehand.session") is None:
+        return home
     # naming a session takes a model call of its own, which scripted fake servers do not expect; tests of it turn it on
     monkeypatch.setattr("freehand.session.auto_titles", lambda: False)
     # nor a model list fetched ahead of a picker (the tests of it turn it on); each test starts with none kept
