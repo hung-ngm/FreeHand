@@ -59,7 +59,8 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "--python 3.9" in job(source, "runtime-python39")
     assert 'sh install.sh' in job(source, "install-script")
     dependencies = job(source, "desktop-dependencies")
-    commands = ("npm ci", "python3 ../.github/scripts/npm_audit.py", "npm run test:build-deps", "npm run test:updates")
+    commands = ("npm ci", "python3 ../.github/scripts/npm_audit.py", "npm run test:build-deps", "npm run test:updates",
+                "bun install --frozen-lockfile", "npm run bundle:cli", "npm run test:bundle")
     positions = [dependencies.index(command) for command in commands]
     assert positions == sorted(positions)
     assert "--omit" not in dependencies
@@ -165,10 +166,13 @@ def test_packaging_uses_validated_sources_and_smoke_tests_the_native_bundle_inst
     package = job(source, "package")
     assert "needs: checks" in package
     assert "pytest" not in package and "pyflakes" not in package
-    for command in ("npm_audit.py", "npm run test:build-deps", "npm run bundle:cli", "npx electron-builder"):
-        assert command in package
-    bundle = (ROOT / "desktop" / "scripts" / "bundle-cli.sh").read_text()
-    assert 'FREEHAND_HOME="$(mktemp -d)" desktop/runtime/freehand/freehand --version' in bundle
+    commands = ("npm_audit.py", "npm run test:build-deps", "npm run bundle:cli", "npm run test:bundle",
+                "secrets.MAC_CSC_LINK", "npx electron-builder")
+    positions = [package.index(command) for command in commands]
+    assert positions == sorted(positions)
+    assert "uv " not in package and "bun install --frozen-lockfile" in package
+    bundle = (ROOT / "desktop" / "scripts" / "bundle-cli.js").read_text()
+    assert '["run", "build"]' in bundle and "HOME: home" in bundle
 
 
 def test_desktop_publishing_joins_all_platforms_and_never_lets_builders_upload():

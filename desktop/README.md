@@ -119,18 +119,22 @@ away from the local page.
 
 ## Self-contained workbench builds
 
-Release packages include a frozen Python CLI under `Resources/freehand/`; end users do not need Python, uv,
-Node or a separately installed `freehand`. `FREEHAND_BIN` still overrides it for development. Building from source
-requires uv, Node and the target OS/architecture:
+Release packages include the compiled `freehand` executable at `Resources/freehand/freehand`; end users do not
+need Python, Bun, Node or a separately installed `freehand`. `FREEHAND_BIN` still overrides it for development.
+Building from source requires Bun, Node and the target OS/architecture:
 
 ```sh
+bun install --frozen-lockfile   # in the repository root
 cd desktop
 npm ci
 npm run app                 # bundle CLI, then unpacked Electron app
 npm run dist                # bundle CLI, then installers
 ```
 
-`bundle:cli` uses PyInstaller and collects only package code/resources, never a user's home or credentials.
+`bundle:cli` runs `bun run build` and copies only `build/freehand` into `desktop/runtime/freehand/`, the one file
+packaged as a resource, never a user's home, settings or credentials. It then runs the copy with an empty home and
+checks its version. `npm run test:bundle` checks that, and that the app starts, restarts and recovers its service
+with the bundled executable.
 `npm run app` supplies development-only signing flags via `scripts/dev-app.js`. `npm run dist` does not use them:
 release installers keep hardened runtime and notarization enabled. Do not distribute a development build as a release.
 

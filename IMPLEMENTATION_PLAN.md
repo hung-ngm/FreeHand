@@ -1037,7 +1037,7 @@ between the activity line and the input.
 
 ### 33: Desktop app bundles the executable
 
-- [ ] Done
+- [x] Done
 
 **Delivers:** the desktop app starts, updates and recovers with the compiled executable inside it.
 
@@ -1050,10 +1050,10 @@ between the activity line and the input.
 
 **Verify**
 
-- [ ] Inside the desktop directory: `python3 ../.github/scripts/npm_audit.py`, `npm run test:build-deps` and
+- [x] Inside the desktop directory: `python3 ../.github/scripts/npm_audit.py`, `npm run test:build-deps` and
       `npm run test:updates` pass.
-- [ ] The desktop test files pass.
-- [ ] The bundled executable prints its version with an empty home directory.
+- [x] The desktop test files pass.
+- [x] The bundled executable prints its version with an empty home directory.
 
 ### 34: Release pipeline, install script, and removal of the Python harness
 

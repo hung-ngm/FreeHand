@@ -12,9 +12,10 @@
     "smoke": "FREEHAND_DESKTOP_SMOKE=1 electron .",
     "app": "npm run bundle:cli && node scripts/dev-app.js",
     "dist": "npm run bundle:cli && electron-builder",
-    "bundle:cli": "sh scripts/bundle-cli.sh",
+    "bundle:cli": "node scripts/bundle-cli.js",
     "test:build-deps": "node ../tests/desktop_build_dependencies.js",
-    "test:updates": "node ../tests/desktop_updates.js && node ../tests/desktop_release_updates.js"
+    "test:updates": "node ../tests/desktop_updates.js && node ../tests/desktop_release_updates.js",
+    "test:bundle": "node ../tests/desktop_bundle.js"
   },
   "devDependencies": {
     "electron": "^45.0.0",
@@ -59,11 +60,8 @@
     },
     "extraResources": [
       {
-        "from": "runtime/freehand",
-        "to": "freehand",
-        "filter": [
-          "**/*"
-        ]
+        "from": "runtime/freehand/freehand",
+        "to": "freehand/freehand"
       }
     ],
     "publish": [
