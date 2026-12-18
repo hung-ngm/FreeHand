@@ -25,7 +25,6 @@ def test_pending_desktop_update_notice_in_the_real_page(client, chrome_page, lan
                      "setInput('任务完成后，请继续检查更新结果。'); keepDraft()")
     source = (Path(__file__).resolve().parents[1] / "desktop" / "main.js").read_text()
     notice = source.split("function showServiceUpdate() {", 1)[1].split("\n}", 1)[0]
-    # Evaluate the launcher's exact renderer script: a mock translation helper could hide a missing page API.
     chrome_page.eval("(() => { const serviceStale = true; const win = {webContents: {"
                      "executeJavaScript: script => Promise.resolve((0, eval)(script))}}; " + notice + " })()")
     expected = ("应用已更新，本地服务将在当前任务结束后自动切换到新版。" if language == "zh" else
