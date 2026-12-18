@@ -1135,16 +1135,20 @@ pseudo-terminal checks only the executable; neither imports the Python harness.
 
 **Instructions**
 
-1. Freeze each scenario's `expected/` as it stands (recorded from Python and matched by the binary in 34a), remove
-   `--impl=python`, `--impl=compare` and `--update-expected`'s Python recording, and make `--impl=binary` the
-   default. Re-recording from the executable becomes `--update-expected`.
-2. Move what the harness, the fakes and the drivers take from the Python harness into the tests (writing settings
-   and sessions on disk, the fake model servers), so `tests/conformance`, `tests/pty_driver.py`,
-   `tests/fakes.py` and `tests/fake_providers.py` import nothing from `freehand`.
-3. Drop `test_both_implementations_draw_the_same_screens`; the pseudo-terminal checks run only with
-   `--terminal-binary`.
-4. The Harbor adapter reads nothing from the Python runtime; it finds the runtime executables in a local build or
-   downloads them from the release for its version.
+1. Freeze each scenario's `expected/` as it stands (recorded from Python and matched by the binary in 34a) and
+   remove `--impl`: the suite runs the executables, and `--update-expected` re-records from them. A scenario that
+   resumed a session Python wrote starts from that session, frozen; the one where Python resumed the executable's
+   session goes.
+2. Freeze what the comparison-only checks compared: the first WebSocket frame with steering on (and the session it
+   is sent from), and the screens of `test_both_implementations_draw_the_same_screens`, which then compares the
+   executable with them. The Python-only interrupt fixture recorder goes; the fixtures stay for the TypeScript tests.
+3. Move what the harness and the drivers take from the Python harness into the tests (`tests/home_files.py` writes
+   and reads settings, trust and saved keys), so `tests/conformance`, `tests/pty_driver.py` and
+   `tests/test_terminal_pty.py` import nothing from `freehand`; the pseudo-terminal checks start `build/freehand`
+   unless `--terminal-binary` names another executable.
+4. The Harbor adapter reads nothing from the Python harness: its defaults come from a `freehand-runtime-config.json`
+   that `build:runtimes` and `build:release` write beside the runtimes, its version from `package.json`, and it
+   downloads the runtime from the release for its version when no local build has it.
 
 **Verify**
 
