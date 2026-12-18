@@ -2,7 +2,7 @@
 
 ## Required checks
 
-Both the tag-triggered PyPI release and the manually triggered desktop release call
+Both the tag-triggered release of the executables and the manually triggered desktop release call
 [the shared CI workflow](../.github/workflows/ci.yml) from the selected release commit. Publishing/packaging jobs
 use `needs: checks`, so a failed or cancelled check prevents publication. They do not reuse a green result from a
 different commit on `main`.
@@ -14,7 +14,8 @@ The shared checks include:
 - real-browser tests on both macOS and Linux, on Python 3.10, in three deterministic shards per OS;
   Chrome is required, so a missing browser fails rather than silently skipping the suite;
 - standard-library runtime imports on Python 3.9;
-- installation through `install.sh` on Linux;
+- the ten release executables built once by `bun run build:release`, and `install.sh` installing the right one from
+  them in clean glibc and musl containers (x64 and arm64) and on macOS (Apple silicon, and under Rosetta);
 - a clean desktop `npm ci`, `npm audit` (`npm_audit.py`) including build dependencies, and
   `npm run test:build-deps` to exercise the patched build libraries, plus `npm run test:updates` for offline
   release discovery, installation guards, real updater architecture selection, metadata merging and draft protection;
@@ -78,11 +79,16 @@ A configured workflow is not evidence that a signed installer has shipped. See
 
 1. Confirm the applicable Microsoft open-source, security, third-party and branding approvals with the maintainers.
 2. Review the release diff, update the changelog and keep CLI/runtime/desktop release versions aligned.
-3. In repository settings, configure the PyPI trusted publisher for `release.yml` and the `pypi` environment;
-   restrict release-tag creation and configure any required environment reviewers. These settings are not created
-   by the workflow files.
-4. For PyPI, push the matching `vX.Y.Z` tag only when publication is intended. The workflow re-runs the shared
-   checks, verifies the tag against the package version, builds and publishes.
+3. In repository settings, restrict release-tag creation. Freehand is no longer published on PyPI; the `pypi`
+   environment and trusted publisher can be removed.
+4. Push the matching `vX.Y.Z` tag only when publication is intended. The workflow re-runs the shared checks,
+   verifies the tag against `version` in `package.json`, builds the six `freehand` executables
+   (`freehand-{linux-x64,linux-arm64,linux-x64-musl,linux-arm64-musl,darwin-arm64,darwin-x64}`), the four Linux
+   runtimes for containers and `SHA256SUMS`, and attaches them to the tag's GitHub release. It creates that release
+   when there is none, or adds the files to the one the desktop workflow made; it never replaces an asset. If both
+   are wanted, publish the desktop draft first: that creates the tag, and the tag adds the executables. `install.sh`
+   downloads from the latest release that is not a prerelease, so a preview-only release is installed with
+   `FREEHAND_VERSION=X.Y.Z`.
 5. For desktop, select the intended release ref in **Desktop release (explicit)** and choose `channel=preview`
    (the default, includes GitHub prereleases) or `stable`. Leave `publish` false for an artifact-only build.
    macOS normally requires signing and notarization credentials. The explicit `allow_unsigned=true` exception is

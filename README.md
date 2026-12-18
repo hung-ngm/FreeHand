@@ -63,16 +63,12 @@ On macOS or Linux:
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-Or install from [PyPI](https://pypi.org/project/freehand-ai/) (Python 3.10+):
-
-```bash
-pip install freehand-ai
-# or: uv tool install freehand-ai
-```
-
-The script installs [uv](https://docs.astral.sh/uv/) if it is missing, then Freehand with its own Python 3.12. If you
-already have uv, the same thing is `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`.
-`freehand update` upgrades the uv tool installation. To work on Freehand itself, see [Development](#development).
+The script downloads the `freehand` executable for your platform (macOS on Apple silicon or Intel, Linux on x64 or
+arm64 with glibc or musl) from the latest [GitHub release](https://github.com/microsoft/FreeHand/releases), checks
+it against the release's `SHA256SUMS` and puts it in `~/.local/bin`. Nothing else, Python included, needs to be
+installed; on Alpine, install the C++ runtime first with `apk add libstdc++ libgcc`. `FREEHAND_VERSION=0.2.0` installs
+a given release and `FREEHAND_INSTALL_DIR` another directory. Run the script again to upgrade. To work on Freehand
+itself, see [Development](#development).
 
 ## Quick start
 

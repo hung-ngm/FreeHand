@@ -1057,6 +1057,11 @@ between the activity line and the input.
 
 ### 34: Release pipeline, install script, and removal of the Python harness
 
+Split into 34a, 34b, 34c, 34d and 34e below, because it does not fit one context window and each part must be green
+on its own. 34a ships instruction 2 with the evidence of instruction 1; 34b and 34c make the kept Python tests run
+without the Python harness (instruction 5 and the browser suite); 34d deletes the harness (instructions 3 and 4);
+34e rewrites the documentation (instructions 6 and 7). Ticket 34 is done when all five are done.
+
 - [ ] Done
 
 **Delivers:** a person installs FreeHand with one command and gets the right binary; the repository contains no
@@ -1086,6 +1091,139 @@ Python harness.
 - [ ] No Python file remains under the harness source tree except the Harbor adapter.
 - [ ] The install script, run in clean containers for glibc and musl and on macOS, installs a working `freehand`.
 - [ ] `bun run check:tests` reports no Python test file without a counterpart or an exemption.
+
+### 34a: Release pipeline and install script
+
+- [ ] Done
+
+**Delivers:** pushing a release tag builds the six `freehand` executables and the four Linux runtimes and publishes
+them with their checksums on the GitHub release; `install.sh` installs the executable for the machine's platform,
+architecture and libc; PyPI publishing stops. The record of instruction 1 is kept with this ticket.
+
+**Blocked by:** 26, 29, 30, 31, 32d2, 33.
+
+**Instructions**
+
+1. Record instruction 1: the full suite (translated tests, Python core suite, the whole conformance suite with
+   `--impl=compare`, the browser suite, the pseudo-terminal checks) is green on the head this ticket starts from.
+2. Add `bun run build:release`, which builds the ten executables into `dist/` and writes `dist/SHA256SUMS`.
+3. Replace the PyPI job of `.github/workflows/release.yml` with one that checks the tag against `package.json`,
+   runs `build:release` and creates the tag's GitHub release with those files, or adds them to a release the desktop
+   workflow already made, never replacing an asset.
+4. Rewrite `install.sh` to download `freehand-<os>-<arch>[-musl]` and `SHA256SUMS` from the latest release (or
+   `FREEHAND_VERSION`, or `FREEHAND_DOWNLOAD_BASE`), verify the checksum, check the executable starts, and put it
+   in `FREEHAND_INSTALL_DIR` (default `~/.local/bin`). Python is no longer needed to install.
+5. CI builds the release files once and runs the install script against them in clean glibc and musl containers
+   (x64 and arm64) and on macOS. A real release is never made from a test.
+
+**Verify**
+
+- [ ] The full suite is green in comparison mode on the starting head (instruction 1), with the run linked.
+- [ ] `tests/test_install.ts` passes: every platform, architecture and libc picks its asset, a bad checksum and an
+      unsupported machine stop the install, and nothing is left behind.
+- [ ] The install script, run in clean containers for glibc and musl and on macOS, installs a working `freehand`.
+- [ ] `tests/test_release_workflows.py` and `tests/test_ci.py` pass for the new release workflow and CI jobs.
+
+### 34b: Conformance and pseudo-terminal checks without the Python harness
+
+- [ ] Done
+
+**Delivers:** the conformance suite runs only the compiled runtime against frozen expected outputs, and the
+pseudo-terminal checks only the executable; neither imports the Python harness.
+
+**Blocked by:** 34a.
+
+**Instructions**
+
+1. Freeze each scenario's `expected/` as it stands (recorded from Python and matched by the binary in 34a), remove
+   `--impl=python`, `--impl=compare` and `--update-expected`'s Python recording, and make `--impl=binary` the
+   default. Re-recording from the executable becomes `--update-expected`.
+2. Move what the harness, the fakes and the drivers take from the Python harness into the tests (writing settings
+   and sessions on disk, the fake model servers), so `tests/conformance`, `tests/pty_driver.py`,
+   `tests/fakes.py` and `tests/fake_providers.py` import nothing from `freehand`.
+3. Drop `test_both_implementations_draw_the_same_screens`; the pseudo-terminal checks run only with
+   `--terminal-binary`.
+4. The Harbor adapter reads nothing from the Python runtime; it finds the runtime executables in a local build or
+   downloads them from the release for its version.
+
+**Verify**
+
+- [ ] `uv run pytest -q tests/conformance` passes with the Python harness modules moved away.
+- [ ] `uv run pytest -q tests/test_terminal_pty.py --terminal-binary build/freehand` passes the same way.
+- [ ] The Harbor tasks of the Container delivery job pass.
+
+### 34c: The browser suite against the executable
+
+- [ ] Done
+
+**Delivers:** every kept real-browser test runs against `build/freehand web` and imports nothing from `freehand`.
+
+**Blocked by:** 34b.
+
+**Instructions**
+
+1. Give the browser tests one way to start the executable's web server, and test-side helpers for the settings,
+   trust and sessions they write on disk before it starts.
+2. A browser test that reads the Python server's memory reads the same through the HTTP API or the files on disk
+   instead. A test of server internals with no page in it is covered by its TypeScript twin; delete it here and name
+   it in the commit message.
+3. Run the whole browser suite with `--web-binary build/freehand` in CI.
+4. If this does not fit one context window, split it by test file into 34c, 34c2, and so on, editing this plan
+   first.
+
+**Verify**
+
+- [ ] `uv run pytest -q --suite=browser --require-browser --web-binary build/freehand` passes with the Python harness
+      modules moved away.
+
+### 34d: Removal of the Python harness
+
+- [ ] Done
+
+**Delivers:** the repository contains no Python harness; the Python project holds only what the kept tests need.
+
+**Blocked by:** 34c.
+
+**Instructions**
+
+1. Delete the Python harness modules, their Python-only tests (each has a TypeScript twin) and the Python build and
+   packaging files in one commit. Keep the Harbor adapter, the fakes, the drivers, and the conformance and browser
+   tests.
+2. Reduce `pyproject.toml` to the development dependencies those tests need and stop building a wheel.
+3. Restructure CI to what remains: drop the Python core and Python 3.9 runtime jobs, run the kept Python tests
+   against the executable, and update `ci.py` `CHECKS`, the result job, `tests/test_ci.py` and
+   `tests/test_release_workflows.py` together.
+4. Let `scripts/check-tests.ts` take whole-file exemptions and give every remaining Python test file without a twin
+   one, with its reason.
+5. Close ticket 34's follow-ups: `run.sh`'s python3 fallback, `desktop/bundle_entry.py` and the frozen-entry branch
+   of `acp_mcp`, the desktop's development fallback to `../build/freehand`, the model-metadata generator, `update`
+   for the compiled executable, and a review of the pid-file locks that replaced `flock`.
+
+**Verify**
+
+- [ ] All standard commands pass; the conformance suite passes against frozen fixtures; the browser suite passes.
+- [ ] No Python file remains under the harness source tree except the Harbor adapter.
+- [ ] `bun run check:tests` reports no Python test file without a counterpart or an exemption.
+
+### 34e: Documentation for the TypeScript project
+
+- [ ] Done
+
+**Delivers:** the contributor instructions and documentation describe the TypeScript project.
+
+**Blocked by:** 34d.
+
+**Instructions**
+
+1. Rewrite `AGENTS.md`'s commands, layout and version source, keeping its rules; rewrite `CONTRIBUTING.md`,
+   `docs/` and the READMEs' installation and development sections for the executable, the runtime dependency rule
+   and the single version source in `package.json`.
+2. Do not edit the changelog; note what the maintainer should add at release time.
+
+**Verify**
+
+- [ ] Every command in `AGENTS.md` and `CONTRIBUTING.md` runs as written.
+- [ ] No document tells a person to install Python, uv or the PyPI package to run Freehand.
 
 ---
 
@@ -1133,6 +1271,11 @@ Python harness.
 | 32d2 | Terminal interface: the full screen | 32d |
 | 33 | Desktop app bundles the executable | 28 |
 | 34 | Release pipeline, install script, and removal of the Python harness | 26, 29, 30, 31, 32d2, 33 |
+| 34a | Release pipeline and install script | 26, 29, 30, 31, 32d2, 33 |
+| 34b | Conformance and pseudo-terminal checks without the Python harness | 34a |
+| 34c | The browser suite against the executable | 34b |
+| 34d | Removal of the Python harness | 34c |
+| 34e | Documentation for the TypeScript project | 34d |
 
 Tickets that can start immediately: 01 and 02. After 06, up to seven runtime tickets can proceed in parallel.
 

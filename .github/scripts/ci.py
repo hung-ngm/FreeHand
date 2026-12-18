@@ -10,7 +10,7 @@ import sys
 
 
 CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'typescript', 'typescript-binary', 'delivery',
-          'install-script', 'desktop-dependencies')
+          'release-files', 'install-script', 'desktop-dependencies')
 
 
 def documentation(path):

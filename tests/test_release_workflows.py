@@ -25,7 +25,7 @@ def job(source, name):
     return match.group(1)
 
 
-@pytest.mark.parametrize("workflow,publisher", [("release.yml", "pypi"), ("desktop-release.yml", "package")])
+@pytest.mark.parametrize("workflow,publisher", [("release.yml", "binaries"), ("desktop-release.yml", "package")])
 def test_publishers_require_the_shared_checks_on_the_release_ref(workflow, publisher):
     source = (WORKFLOWS / workflow).read_text()
     checks = job(source, "checks")
@@ -57,7 +57,12 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     for command in ("bun run build", "--impl=binary", "--impl=compare", "--terminal-binary build/freehand"):
         assert command in executable
     assert "--python 3.9" in job(source, "runtime-python39")
-    assert 'sh install.sh' in job(source, "install-script")
+    installs = job(source, "install-script")
+    assert "needs: [scope, quality, release-files]" in installs
+    assert "os: [ubuntu-latest, macos-15]" in installs
+    for check in ("sh install.sh", "debian:bookworm-slim", "alpine:3.22", "arm64", "arch -x86_64"):
+        assert check in installs
+    assert "name: release-files" in installs and "bun run build:release" in job(source, "release-files")
     dependencies = job(source, "desktop-dependencies")
     commands = ("npm ci", "python3 ../.github/scripts/npm_audit.py", "npm run test:build-deps", "npm run test:updates",
                 "bun install --frozen-lockfile", "npm run bundle:cli", "npm run test:bundle")
@@ -148,12 +153,12 @@ def test_one_required_result_checks_skips_and_failures_without_skipping_the_work
     result = job(source, "result")
     assert "name: CI result" in result and "if: always()" in result
     checks = re.findall(r"^  ([\w-]+):$", source.split("jobs:", 1)[1], re.MULTILINE)
-    needs = re.search(r"needs: \[([^]]+)\]", result).group(1).split(", ")
+    needs = re.split(r",\s*", re.search(r"needs: \[([^]]+)\]", result).group(1))
     assert set(needs) == set(checks) - {"result"}
     assert "toJSON(needs)" in result and "ci.py result" in result
     for name in set(needs) - {"scope", "quality"}:
         source_job = job(source, name)
-        assert "needs: [scope, quality]" in source_job
+        assert re.search(r"needs: \[scope, quality[],]", source_job)
         assert "if: needs.scope.outputs.full == 'true'" in source_job
     for name in ("core", "browser"):
         source_job = job(source, name)
@@ -232,3 +237,20 @@ def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_format
     assert "--publish always" not in source
     assert "release-updates.js publish" in job(source, "publish")
     assert "npx electron-builder --publish never $extra" in packaging
+
+
+def test_a_release_tag_publishes_the_executables_built_from_it_and_never_replaces_an_asset():
+    source = (WORKFLOWS / "release.yml").read_text()
+    assert "pypi" not in source.lower() and "uv " not in source
+    binaries = job(source, "binaries")
+    commands = ('"v$version" = "$GITHUB_REF_NAME"', "bun install --frozen-lockfile --os='*' --cpu='*' --libc='*'",
+                "bun run build:release", "dist/freehand-linux-x64 --version", "gh release upload",
+                "gh release create")
+    positions = [binaries.index(command) for command in commands]
+    assert positions == sorted(positions)
+    assert "--clobber" not in binaries and "--verify-tag" in binaries
+    assert "persist-credentials: false" in binaries and "contents: write" in binaries
+    release = (ROOT / "scripts" / "release.ts").read_text()
+    for target in ("linux-x64", "linux-arm64", "linux-x64-musl", "linux-arm64-musl", "darwin-arm64", "darwin-x64"):
+        assert f'"{target}"' in release
+    assert "SHA256SUMS" in release
