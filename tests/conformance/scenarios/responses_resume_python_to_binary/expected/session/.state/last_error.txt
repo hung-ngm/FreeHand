@@ -1,3 +1,0 @@
-Traceback (most recent call last):
-<frames>
-KeyboardInterrupt

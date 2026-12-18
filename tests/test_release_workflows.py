@@ -54,7 +54,8 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "os: [ubuntu-latest, macos-15]" in job(source, "typescript")
     executable = job(source, "typescript-binary")
     assert "os: [ubuntu-latest, macos-15-intel]" in executable
-    for command in ("bun run build", "--impl=binary", "--impl=compare", "--terminal-binary build/freehand"):
+    assert "--impl" not in source
+    for command in ("bun run build", "pytest -q tests/conformance\n", "--terminal-binary build/freehand"):
         assert command in executable
     assert "--python 3.9" in job(source, "runtime-python39")
     installs = job(source, "install-script")

@@ -25,7 +25,7 @@ bun run check:deps                                 # runtime .ts modules import 
 bun run check:tests                                # tests/test_x.ts has it("test_y", ...) for each test_y in
                                                    # tests/test_x.py, or scripts/check-tests-exemptions.json says why
 bun run build:runtime                              # build/freehand-runtime; `bun run build` builds build/freehand
-uv run pytest -q tests/conformance --impl=binary   # build/freehand-runtime against the scenarios; also --impl=compare
+uv run pytest -q tests/conformance                # the executables against the frozen expected outputs
 ```
 
 While iterating locally, run `pyflakes` and only the directly affected test file(s); leave the full cross-OS and full

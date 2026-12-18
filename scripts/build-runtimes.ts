@@ -1,3 +1,7 @@
+import { mkdirSync, writeFileSync } from "node:fs"
+import { DEFAULT_CONFIG } from "../src/freehand/runtime/agent.ts"
+import { dumps } from "../src/freehand/runtime/pycompat.ts"
+
 const targets = [
   "linux-x64",
   "linux-arm64",
@@ -26,3 +30,8 @@ for (const target of wanted.length > 0 ? wanted : targets) {
   }
   console.log(outfile)
 }
+
+mkdirSync("build/runtime", { recursive: true })
+const defaults = "build/runtime/freehand-runtime-config.json"
+writeFileSync(defaults, dumps(DEFAULT_CONFIG, { indent: 1, ensure_ascii: false }) + "\n")
+console.log(defaults)

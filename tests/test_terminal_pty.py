@@ -2,7 +2,7 @@
 a message typed while the model works, shell commands, the first-start sign-in, the model picker, the question
 whether to trust a folder, resuming a session, following the terminal's background, and scrolling back, search,
 ctrl+o, a resize and copying a drag on the full screen.
-With --terminal-binary these run the compiled executable instead of `python -m freehand`."""
+They start build/freehand, or the executable --terminal-binary names."""
 from __future__ import annotations
 
 import base64
@@ -10,16 +10,17 @@ import json
 import os
 import re
 import time
+from pathlib import Path
 
 import pytest
 
+import home_files
 from fakes import FakeResponses, call, say
-from freehand import session
-from freehand.runtime import auth
 import pty_driver
 from pty_driver import Pty, environment
 
 LIGHT_DIM, DARK_DIM = "38;2;102;102;107", "38;2;156;156;161"
+SCREENS = Path(__file__).resolve().parent / "fixtures" / "terminal_screens"
 
 
 class Answering(Pty):
@@ -64,11 +65,11 @@ def terminal(tmp_path, isolated_home):
         (work / "a.txt").write_text("alpha\n")
         srv = FakeResponses(script, models=models)
         if local:
-            session.save_setting("api_base", srv.url)
-        session.save_setting("session_titles", "off")
-        session.save_setting("theme", theme)
+            home_files.save_setting("api_base", srv.url)
+        home_files.save_setting("session_titles", "off")
+        home_files.save_setting("theme", theme)
         if trusted:
-            session.set_trust(work, True)
+            home_files.set_trust(work, True)
         keys = {"OPENAI_API_KEY": key} if key else {}
         keys.update(extra or {})
         if background:
@@ -213,12 +214,12 @@ def test_a_first_start_without_credentials_asks_how_to_sign_in_and_takes_a_key_u
     term.wait_shown("This session now uses")
     assert "sk-ant-never-shown" not in term.text
     quit_cleanly(term)
-    assert auth.Store().api_keys() == {"ANTHROPIC_API_KEY": "sk-ant-never-shown"}
-    assert session.load_settings()["provider"] == "anthropic"
+    assert home_files.api_keys() == {"ANTHROPIC_API_KEY": "sk-ant-never-shown"}
+    assert home_files.load_settings()["provider"] == "anthropic"
 
 
 def test_the_model_picker_lists_the_models_filters_and_switches(terminal):
-    session.save_setting("auth", "none")
+    home_files.save_setting("auth", "none")
     term, srv = terminal([[say("Switched.")]], models=["gpt-test-one", "gpt-test-two", "other-model"])
     term.wait_shown("? for shortcuts")
     term.send("/model\r")
@@ -233,7 +234,7 @@ def test_the_model_picker_lists_the_models_filters_and_switches(terminal):
     term.wait_shown("Switched.")
     quit_cleanly(term)
     assert srv.requests[0]["model"] == "gpt-test-two"
-    assert session.load_settings()["model"] == "gpt-test-two"
+    assert home_files.load_settings()["model"] == "gpt-test-two"
 
 
 def test_an_untrusted_folder_is_asked_about_first_and_the_answer_is_kept(terminal, tmp_path):
@@ -243,7 +244,7 @@ def test_an_untrusted_folder_is_asked_about_first_and_the_answer_is_kept(termina
     assert "Yes, I trust this folder" in term.shown
     term.send("\x1b[B\r")
     quit_cleanly(term)
-    assert session.trust(tmp_path / "work") is False
+    assert home_files.trust(tmp_path / "work") is False
 
 
 def test_esc_at_the_trust_question_leaves_without_a_session(terminal, tmp_path, isolated_home):
@@ -251,7 +252,7 @@ def test_esc_at_the_trust_question_leaves_without_a_session(terminal, tmp_path, 
     term.wait_shown("Do you trust the files in this folder?")
     term.send("\x1b")
     assert term.wait_exit() == 0
-    assert session.trust(tmp_path / "work") is None
+    assert home_files.trust(tmp_path / "work") is None
     assert not list((isolated_home / "sessions").glob("*"))
 
 
@@ -418,7 +419,7 @@ def settled(term, words, quiet=0.4, timeout=20.0):
         if term.shown != last:
             last, since = term.shown, time.time()
         elif time.time() - since >= quiet and words in last:
-            return re.sub(r"Freehand  v[0-9.]+", "Freehand  v-", last)
+            return re.sub(r"Worked for \d+s", "Worked for -s", re.sub(r"Freehand  v[0-9.]+", "Freehand  v-", last))
     raise AssertionError(f"the screen did not settle; it shows:\n{term.shown}")
 
 
@@ -429,10 +430,10 @@ def scripted_screens(tmp_path, home, command, name):
     (work / "a.txt").write_text("alpha\n")
     srv = FakeResponses([[call("bash", 1, command="cat a.txt")],
                          [say("# Plan\nSome **bold** text.\n\n- one\n- two\n\n" + rows_reply(30, 4))]])
-    session.save_setting("api_base", srv.url)
-    session.save_setting("session_titles", "off")
-    session.save_setting("theme", "dark")
-    session.set_trust(work, True)
+    home_files.save_setting("api_base", srv.url)
+    home_files.save_setting("session_titles", "off")
+    home_files.save_setting("theme", "dark")
+    home_files.set_trust(work, True)
     term = Pty([], work, environment(root, home, OPENAI_API_KEY="sk-test"), cols=90, rows=24, command=command)
     shots = []
     try:
@@ -453,10 +454,9 @@ def scripted_screens(tmp_path, home, command, name):
     return shots
 
 
-def test_both_implementations_draw_the_same_screens(tmp_path, isolated_home):
-    if pty_driver.EXECUTABLE is None:
-        pytest.skip("compares against the executable given with --terminal-binary")
-    python = scripted_screens(tmp_path, isolated_home, pty_driver.PYTHON, "python")
-    binary = scripted_screens(tmp_path, isolated_home, pty_driver.EXECUTABLE, "binary")
-    for step, (want, got) in enumerate(zip(python, binary)):
+def test_the_screens_are_the_ones_python_drew(tmp_path, isolated_home):
+    shots = scripted_screens(tmp_path, isolated_home, pty_driver.EXECUTABLE, "executable")
+    for step, got in enumerate(shots):
+        want = (SCREENS / f"{step}.txt").read_text()
         assert got.splitlines() == want.splitlines(), f"screen {step} differs"
+    assert len(shots) == len(list(SCREENS.glob("*.txt")))

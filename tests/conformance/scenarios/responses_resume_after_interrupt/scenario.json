@@ -1,6 +1,6 @@
 {
  "provider": "responses",
- "runs": ["python", "impl"],
+ "runs": 2,
  "script": [
   [{"type": "function_call", "id": "fc_bash_1", "call_id": "call_bash_1", "name": "bash",
     "arguments": "{\"command\": \"kill -INT $PPID; sleep 5\"}"}],

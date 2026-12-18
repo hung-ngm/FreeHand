@@ -213,10 +213,8 @@ jobs:
           test "$(build/freehand --version)" = "freehand $version"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked --extra dev --python 3.10
-      - name: The compiled runtime passes the conformance scenarios
-        run: |
-          uv run --no-sync pytest -q tests/conformance --impl=binary
-          uv run --no-sync pytest -q tests/conformance --impl=compare
+      - name: The compiled executables pass the conformance scenarios against the frozen expected outputs
+        run: uv run --no-sync pytest -q tests/conformance
       - name: The compiled command line passes the ACP SDK smoke check
         run: uv run --no-sync --with agent-client-protocol==0.8.1 python tests/acp_sdk_smoke.py build/freehand
       - name: The compiled command line passes the terminal interface checks in a pseudo-terminal
@@ -260,9 +258,9 @@ jobs:
         run: |
           for target in x64:amd64 arm64:arm64; do
             arch=${target%%:*} platform=${target##*:}
-            uv run --no-sync pytest -q tests/conformance -k chat_text_only --impl=binary \
+            uv run --no-sync pytest -q tests/conformance -k chat_text_only \
               --binary build/runtime/freehand-runtime-linux-$arch --container freehand-glibc:$platform
-            uv run --no-sync pytest -q tests/conformance -k chat_text_only --impl=binary \
+            uv run --no-sync pytest -q tests/conformance -k chat_text_only \
               --binary build/runtime/freehand-runtime-linux-$arch-musl --container freehand-musl:$platform
           done
       - name: One Harbor task completes with the glibc runtime and one with the musl runtime
