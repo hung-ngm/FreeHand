@@ -172,6 +172,7 @@ def test_browser_factories_use_the_shared_binary_dependency():
 
 def test_aliased_and_nested_browser_fixtures_are_selected_without_starting_chrome(tmp_path):
     (tmp_path / 'conftest.py').write_text((ROOT / 'tests/conftest.py').read_text())
+    (tmp_path / 'web_page.py').write_text((ROOT / 'tests/web_page.py').read_text())
     (tmp_path / 'pytest.ini').write_text('[pytest]\nmarkers = browser: needs Chrome\n')
     (tmp_path / 'helpers.py').write_text(
         'import pytest\n'
@@ -201,8 +202,8 @@ def test_aliased_and_nested_browser_fixtures_are_selected_without_starting_chrom
 
 @pytest.mark.parametrize('binary', ['/fake/chrome', None])
 def test_shared_binary_fixture_preserves_missing_browser_skips(monkeypatch, binary):
-    import test_web_e2e
-    monkeypatch.setattr(test_web_e2e, '_find_chrome', lambda: binary)
+    import web_page
+    monkeypatch.setattr(web_page, 'find_chrome', lambda: binary)
     if binary:
         assert conftest.chrome_binary.__wrapped__() == binary
     else:

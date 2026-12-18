@@ -1,10 +1,9 @@
 """A broken browser should fail before an entire shard, without leaving child processes behind."""
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-import test_web_e2e as e2e
+import web_page as e2e
 
 
 def test_browser_connects(chrome_binary):
@@ -33,7 +32,7 @@ def test_initialization_failures_close_browser_and_remove_profile(tmp_path, monk
         if method == failed:
             raise TimeoutError('initialization failed')
 
-    monkeypatch.setattr(e2e, 'wsclient', SimpleNamespace(WebSocket=connect))
+    monkeypatch.setattr(e2e, 'DevToolsSocket', connect)
     monkeypatch.setattr(e2e.CDPPage, 'call', call)
     page = object.__new__(e2e.CDPPage)
     with pytest.raises(TimeoutError):

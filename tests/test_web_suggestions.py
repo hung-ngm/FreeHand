@@ -6,8 +6,8 @@ import json
 import pytest
 
 import browser_ui as ui
+import home_files
 import test_web_timeline as timeline
-from freehand import session
 
 page = timeline.page
 GHOST = "!$('next-question').hidden"
@@ -49,15 +49,15 @@ def test_no_request_by_default_while_busy_or_with_a_draft_and_settings_require_c
     page.wait_for("Boolean(document.querySelector('dialog.stacked[open]'))")
     warning = page.eval("document.querySelector('dialog.stacked').textContent")
     assert "may increase your costs" in warning and "separate request" in warning
-    assert session.read_settings().get("next_question") is None
+    assert home_files.read_settings().get("next_question") is None
     ui.key(page, "Escape")
-    assert session.read_settings().get("next_question") is None
+    assert home_files.read_settings().get("next_question") is None
     ui.click(page, SWITCH)
     page.wait_for("Boolean(document.querySelector('dialog.stacked[open]'))")
     ui.review_screenshots(page, "next-question-cost-warning")
     ui.click(page, "dialog.stacked .btn.ink")
     page.wait_for(f"document.querySelector('{SWITCH}').getAttribute('aria-checked') === 'true'")
-    assert session.read_settings()["next_question"] is True
+    assert home_files.read_settings()["next_question"] is True
     ui.review_screenshots(page, "next-question-settings")
 
 
@@ -159,7 +159,7 @@ def test_attachments_cancel_and_stale_sse_results_are_ignored_and_render_as_text
 
 
 def test_current_scope_default_scope_and_mobile_layout_for_next_question(page, tmp_path):
-    session.set_trust(tmp_path, True)
+    home_files.set_trust(tmp_path, True)
     page.eval("api('/api/sessions', {}).then(made => openSession(made.id)).then(() => true)")
     page.wait_for("Boolean(view.session && view.state)")
     sid = page.eval("view.session")
@@ -171,14 +171,14 @@ def test_current_scope_default_scope_and_mobile_layout_for_next_question(page, t
     page.wait_for("Boolean(document.querySelector('dialog.stacked[open]'))")
     ui.click(page, "dialog.stacked .btn.ink")
     page.wait_for(f"document.querySelector('{SWITCH}').getAttribute('aria-checked') === 'true'")
-    assert session.read_settings()["next_question"] is True and not page.eval("view.state.next_question")
+    assert home_files.read_settings()["next_question"] is True and not page.eval("view.state.next_question")
     page.eval("const scope2 = document.querySelector('.suggestion-scope select'); scope2.value = 'current'; "
               "scope2.dispatchEvent(new Event('change', {bubbles:true}))")
     ui.click(page, SWITCH)
     page.wait_for("Boolean(document.querySelector('dialog.stacked[open]'))")
     ui.click(page, "dialog.stacked .btn.ink")
     page.wait_for("view.state.next_question === true")
-    assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["next_question"] is True
+    assert json.loads((home_files.sessions_dir() / sid / "config.json").read_text())["next_question"] is True
     page.set_viewport(390, 844)
     assert page.eval("document.querySelector('.suggestion-scope').scrollWidth "
                      "<= document.querySelector('.suggestion-scope').clientWidth")
@@ -319,12 +319,12 @@ def test_switching_away_preserves_ready_suggestion_but_still_cancels_pending_req
 def test_real_session_navigation_and_reload_reuse_the_same_model_result(page, tmp_path):
     from fakes import FakeResponses, say
 
-    session.set_trust(tmp_path, True)
-    session.save_setting("session_titles", "off")
+    home_files.set_trust(tmp_path, True)
+    home_files.save_setting("session_titles", "off")
     srv = FakeResponses([[say("First reply")], [say("Add a regression test")],
                          [say("Second reply")], [say("Review the changes")]])
-    session.save_setting("api_base", srv.url)
-    session.save_setting("next_question", True)
+    home_files.save_setting("api_base", srv.url)
+    home_files.save_setting("next_question", True)
     try:
         first = page.eval("api('/api/sessions', {}).then(made => made.id)")
         page.eval(f"openSession({json.dumps(first)}).then(() => true)")

@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 
 import browser_ui as ui
+import home_files
 import test_web_timeline as timeline
+from web_page import api
 
 page = timeline.page
 
@@ -434,11 +436,9 @@ def test_working_sessions_stay_together_when_another_finishes_or_is_reviewed(pag
 
 
 def test_models_rows_wear_brand_marks_and_keep_lesser_actions_out_of_sight(page):
-    from freehand import connections
-    from freehand.runtime import auth, providers
-    auth.Store().set_api_key("OPENROUTER_API_KEY", "fixture-only")
-    connections.mutate({"operation": "save", "name": "OpenRouter", "default": True, "config": {
-        "provider": providers.CHAT, "api_base": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY",
+    api(page, "/api/workbench/connection", {"operation": "save", "name": "OpenRouter", "default": True,
+                                            "key": "fixture-only", "config": {
+        "provider": "openai-chat", "api_base": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY",
         "model": "a/b"}})
     page.eval("void openSettings('account')")
     page.wait_for("document.querySelectorAll('#dialog .model-conn').length === 2")
@@ -453,10 +453,7 @@ def test_models_rows_wear_brand_marks_and_keep_lesser_actions_out_of_sight(page)
     page.wait_for("getComputedStyle(document.activeElement).opacity === '1'")
 
 
-def test_a_newcomer_adds_a_service_by_picking_it_and_pasting_its_key(page, monkeypatch):
-    from freehand import connections
-    from freehand.runtime import auth
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
+def test_a_newcomer_adds_a_service_by_picking_it_and_pasting_its_key(page):
     page.eval("void openSettings('account')")
     # nothing works yet: what new conversations would use says so, and the services are there to pick from
     page.wait_for("Boolean(document.querySelector('#dialog .service-tile[data-service=openai]'))")
@@ -469,8 +466,8 @@ def test_a_newcomer_adds_a_service_by_picking_it_and_pasting_its_key(page, monke
               ".click()")
     # the install's own OpenAI connection is finished, not doubled, and opens on what to choose next
     page.wait_for("Boolean(document.querySelector('#dialog .model-conn.open'))")
-    assert len(connections.overview()["items"]) == 1
-    assert auth.Store().api_keys()["OPENAI_API_KEY"] == "sk-fixture-only"
+    assert len(api(page, "/api/workbench/connections")["items"]) == 1
+    assert home_files.api_keys()["OPENAI_API_KEY"] == "sk-fixture-only"
     page.wait_for("document.querySelector('#dialog .models-hero .status').textContent.endsWith('Ready')")
     rows = page.eval("[...document.querySelectorAll('#dialog .conn-sub .what b')].map(b => b.textContent)")
     assert rows == ["API key", "Model", "Connection check", "Model list", "Thinking"]
@@ -478,14 +475,11 @@ def test_a_newcomer_adds_a_service_by_picking_it_and_pasting_its_key(page, monke
         == ["Advanced settings"]
 
 
-def test_a_local_server_and_a_custom_endpoint_are_really_connected(page, monkeypatch):
+def test_a_local_server_and_a_custom_endpoint_are_really_connected(page):
     """The two non-key tiles are not shells: Ollama's address is saved with no key and its models are read from
     it; a custom endpoint keeps its address, protocol and key, the key under a variable of its own."""
     import http.server
     import threading
-    from freehand import ui as model_ui
-    from freehand import connections
-    from freehand.runtime import auth
 
     class Models(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -502,8 +496,6 @@ def test_a_local_server_and_a_custom_endpoint_are_really_connected(page, monkeyp
     local = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Models)
     threading.Thread(target=local.serve_forever, daemon=True).start()
     address = f"http://127.0.0.1:{local.server_address[1]}/v1"
-    fetch = model_ui._fetch_models
-    monkeypatch.setattr(model_ui, "_fetch_models", lambda cfg: fetch(cfg) if cfg["api_base"] == address else [])
     try:
         page.eval("void openSettings('account', 'ollama')")
         page.wait_for("Boolean(document.querySelector('#dialog input[type=url]'))")
@@ -515,7 +507,7 @@ def test_a_local_server_and_a_custom_endpoint_are_really_connected(page, monkeyp
         page.wait_for("document.querySelector('#dialog .models-hero .status').textContent.startsWith('Ollama')")
         page.wait_for("[...document.querySelectorAll('#dialog .conn-sub select option')]"
                       ".some(o => o.value === 'qwen-local-b')")
-        overview = connections.overview()
+        overview = api(page, "/api/workbench/connections")
         made = next(p for p in overview["items"] if p["name"].startswith("Ollama"))
         assert made["config"]["api_base"] == address and made["config"]["auth"] == "none"
         assert made["credential"]["ready"] and made["config"]["model"] == "llama-local-a"
@@ -532,22 +524,20 @@ def test_a_local_server_and_a_custom_endpoint_are_really_connected(page, monkeyp
                   ".click()")
         page.wait_for("[...document.querySelectorAll('#dialog .model-conn b')]"
                       ".some(b => b.textContent === 'Team proxy')")
-        team = next(p for p in connections.overview()["items"] if p["name"] == "Team proxy")
+        team = next(p for p in api(page, "/api/workbench/connections")["items"] if p["name"] == "Team proxy")
         assert team["config"]["api_base"] == "https://proxy.example/v1"
         assert team["config"]["provider"] == "anthropic" and team["config"]["auth"] == "api_key"
         assert team["config"]["api_key_env"].startswith("FREEHAND_CONNECTION_")
-        assert auth.Store().api_keys()[team["config"]["api_key_env"]] == "sk-fixture-only"
+        assert home_files.api_keys()[team["config"]["api_key_env"]] == "sk-fixture-only"
     finally:
         local.shutdown()
 
 
 def test_a_gateway_is_not_taken_for_the_service_its_endpoint_once_named(page):
-    from freehand import session as settings
-    from freehand.runtime import providers
-    for key, value in {"provider": providers.CHAT, "api_base": "https://openrouter.ai/api/v1",
+    for key, value in {"provider": "openai-chat", "api_base": "https://openrouter.ai/api/v1",
                        "api_key_env": "OPENROUTER_API_KEY", "model": "acme-dev-anthropic-claude-opus-5-5",
                        "gateway": {"api_base": "http://127.0.0.1:9/v1", "api_key_env": "GATEWAY_API_KEY"}}.items():
-        settings.save_setting(key, value)
+        home_files.save_setting(key, value)
     page.eval("void openSettings('account')")
     page.wait_for("Boolean(document.querySelector('#dialog .models-hero b'))")
     # the model as people say it, the gateway's word for its source beside the connection's name

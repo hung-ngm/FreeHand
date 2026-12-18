@@ -6,18 +6,11 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import random
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,185 +19,9 @@ import pytest
 from browser_ui import review_screenshots
 from fakes import FakeResponses, call, say
 from freehand import server, session
-from freehand.runtime import providers, wsclient
+from freehand.runtime import providers
 from test_server import BinaryClient
-
-
-def _find_chrome() -> str | None:
-    candidates = [
-        os.environ.get("FREEHAND_CHROME") or "",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        shutil.which("google-chrome") or "",
-        shutil.which("google-chrome-stable") or "",
-        shutil.which("chromium") or "",
-        shutil.which("chromium-browser") or "",
-    ]
-    for path in candidates:
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-    return None
-
-
-class CDPPage:
-    """Minimal synchronous Chrome DevTools Protocol client over stdlib wsclient.WebSocket."""
-
-    live = set()
-
-    def __init__(self, chrome: str) -> None:
-        self.user_dir = tempfile.mkdtemp(prefix="freehand-cdp-")
-        args = [chrome, "--headless=new", "--remote-debugging-port=0", "--remote-allow-origins=*",
-                f"--user-data-dir={self.user_dir}", "--no-first-run", "--no-default-browser-check",
-                "--disable-gpu", "--disable-extensions", "--window-size=1280,860",
-                # Linux headless runners have no pointer device and default to (hover: none); emulate desktop pointer
-                # unless a test explicitly enables touch emulation.
-                "--blink-settings=primaryHoverType=2,availableHoverTypes=2,"
-                "primaryPointerType=4,availablePointerTypes=4"]
-        # Ubuntu 24.04 AppArmor blocks unprivileged user namespaces on CI runners unless sandbox is disabled.
-        if sys.platform.startswith("linux") and (os.environ.get("CI") or os.environ.get("FREEHAND_CHROME_NO_SANDBOX")):
-            args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
-        args.append("about:blank")
-        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        try:
-            ws_url = self._wait_ws_url()
-            self.ws = wsclient.WebSocket(ws_url, {}, timeout=45.0)
-            self.seq = 0
-            self.actions = []
-            self.exceptions: list[str] = []
-            self.console_errors: list[str] = []
-            self.call("Runtime.enable")
-            self.call("Page.enable")
-            self.call("Log.enable")
-            # CI macOS runners default to Reduce Motion; opt into normal motion unless a test emulates otherwise.
-            self.call("Emulation.setEmulatedMedia", {
-                "features": [{"name": "prefers-reduced-motion", "value": "no-preference"}],
-            })
-            self.live.add(self)
-        except Exception:
-            self.close()
-            raise
-
-    def _wait_ws_url(self) -> str:
-        # Chrome writes DevToolsActivePort inside user-data-dir once listening.
-        port_file = Path(self.user_dir) / "DevToolsActivePort"
-        deadline = time.time() + 30.0
-        port = 0
-        while time.time() < deadline:
-            if port_file.is_file():
-                lines = port_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                if lines and lines[0].strip().isdigit():
-                    port = int(lines[0].strip())
-                    break
-            if self.proc.poll() is not None:
-                err = self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else ""
-                raise RuntimeError(f"Chrome exited early: {err[:500]}")
-            time.sleep(0.05)
-        if not port:
-            raise RuntimeError("Chrome did not write DevToolsActivePort")
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as r:
-                    targets = json.loads(r.read())
-                for t in targets:
-                    if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                        return str(t["webSocketDebuggerUrl"])
-            except Exception:  # noqa: BLE001
-                pass
-            time.sleep(0.05)
-        raise RuntimeError("Chrome page target did not appear")
-
-    def _handle_event(self, msg: dict[str, Any]) -> None:
-        m = msg.get("method")
-        p = msg.get("params") or {}
-        if m == "Runtime.exceptionThrown":
-            details = p.get("exceptionDetails") or {}
-            exc = details.get("exception") or {}
-            self.exceptions.append(str(exc.get("description") or details.get("text") or details))
-        elif m == "Runtime.consoleAPICalled" and p.get("type") == "error":
-            args = [str(a.get("value") or a.get("description") or "") for a in p.get("args") or []]
-            self.console_errors.append(" ".join(args))
-
-    def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        self.seq += 1
-        wanted = self.seq
-        self.ws.send_json({"id": wanted, "method": method, "params": params or {}})
-        while True:
-            msg = self.ws.recv_json()
-            if not isinstance(msg, dict):
-                continue
-            if "id" not in msg:
-                self._handle_event(msg)
-                continue
-            if msg.get("id") == wanted:
-                if msg.get("error"):
-                    raise RuntimeError(f"CDP {method} failed: {msg['error']}")
-                return dict(msg.get("result") or {})
-
-    def navigate(self, url: str) -> None:
-        self.call("Page.navigate", {"url": url})
-        self.wait_for("document.readyState === 'complete' && Boolean(document.getElementById('app'))")
-
-    def set_viewport(self, width: int, height: int) -> None:
-        self.call("Emulation.setDeviceMetricsOverride", {
-            "width": width, "height": height, "deviceScaleFactor": 1, "mobile": width < 600,
-        })
-        self.eval("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
-
-    def eval(self, expr: str) -> Any:
-        res = self.call("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True})
-        if res.get("exceptionDetails"):
-            raise AssertionError(f"JS eval error: {res['exceptionDetails']}")
-        return (res.get("result") or {}).get("value")
-
-    def wait_for(self, expr: str, timeout: float = 15.0) -> Any:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                val = self.eval(expr)
-            except RuntimeError as exc:
-                msg = str(exc)
-                if any(s in msg for s in ("Inspected target navigated", "Execution context was destroyed",
-                                          "Cannot find context")):
-                    time.sleep(0.08)
-                    continue
-                raise
-            if val:
-                return val
-            time.sleep(0.08)
-        page = self.eval("[document.getElementById('notice')?.textContent || '', document.activeElement?.id || '']")
-        raise AssertionError(f"timed out waiting for: {expr} (notice, focus: {page}; JS errors: {self.exceptions})")
-
-    def capture_failure(self, directory: str, name: str) -> None:
-        folder = Path(directory)
-        folder.mkdir(parents=True, exist_ok=True)
-        stem = re.sub(r"[^\w.-]", "_", name)[-180:]
-        shot = self.call("Page.captureScreenshot", {"format": "png"})
-        (folder / f"{stem}.png").write_bytes(base64.b64decode(shot["data"]))
-        # Record structure and actions, never field values, storage, URLs or request headers.
-        state = self.eval("""(() => {
-          const box = n => {const r = n.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]};
-          const active = document.activeElement;
-          return {viewport: [innerWidth, innerHeight], focus: [active?.tagName, active?.id],
-            menus: [...document.querySelectorAll('.pop')].map(box),
-            dialogs: [...document.querySelectorAll('dialog[open]')].map(box)};
-        })()""")
-        state["actions"] = self.actions
-        state["exception_count"] = len(self.exceptions)
-        (folder / f"{stem}.json").write_text(json.dumps(state, indent=2), encoding="utf-8")
-
-    def close(self) -> None:
-        self.live.discard(self)
-        try:
-            self.ws.close()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.proc.terminate()
-            self.proc.wait(timeout=5)
-        except Exception:  # noqa: BLE001
-            self.proc.kill()
-        shutil.rmtree(self.user_dir, ignore_errors=True)
+from web_page import CDPPage, press as _press, type_text as _type
 
 
 @pytest.fixture()
@@ -737,16 +554,6 @@ def test_web_e2e_the_page_an_error_names_can_be_opened(tmp_path, isolated_home, 
         httpd.server_close()
         api.shutdown()
         api.server_close()
-
-
-def _press(page, key, code):
-    for kind in ("keyDown", "keyUp"):
-        page.call("Input.dispatchKeyEvent", {"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code})
-
-
-def _type(page, text):
-    page.eval("document.getElementById('input').focus()")
-    page.call("Input.insertText", {"text": text})
 
 
 def _serve_page(tmp_path, srv, chrome_page, request=None):

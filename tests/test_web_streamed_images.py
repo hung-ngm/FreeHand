@@ -3,35 +3,52 @@ from __future__ import annotations
 
 import base64
 import json
-import threading
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from browser_ui import key
-from freehand import session
-from freehand.control import Controller
 from test_web_images import assert_fitted
+import home_files
 import test_web_timeline as timeline
+from web_page import wait_until
 
 page = timeline.page
 IMAGE = "图&chart.png"
 
 
+class Files(list):
+    """The paths of the session's files the page asks for, each request held while *hold* is set."""
+
+    def __init__(self, page):
+        super().__init__()
+        self.page, self.hold, self.held = page, False, []
+        page.listeners.append(self.paused)
+        page.call("Fetch.enable", {"patterns": [{"urlPattern": "*/api/sessions/*/file?*"}]})
+
+    def paused(self, method, params):
+        if method != "Fetch.requestPaused":
+            return
+        self.append(parse_qs(urlsplit(params["request"]["url"]).query)["path"][0])
+        if self.hold:
+            self.held.append(params["requestId"])
+        else:
+            self.page.send("Fetch.continueRequest", {"requestId": params["requestId"]})
+
+    def release(self):
+        self.hold = False
+        for request in self.held:
+            self.page.send("Fetch.continueRequest", {"requestId": request})
+
+
 @pytest.fixture()
-def reply_images(page, tmp_path, monkeypatch):
+def reply_images(page, tmp_path):
     png = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
     for name in (IMAGE, "second.png"):
         (tmp_path / name).write_bytes(png)
-    requests = []
-    original = Controller.image_file
-
-    def read_image(controller, path):
-        requests.append(path)
-        return original(controller, path)
-
-    monkeypatch.setattr(Controller, "image_file", read_image)
-    session.set_trust(tmp_path, True)
+    requests = Files(page)
+    home_files.set_trust(tmp_path, True)
     page.eval("api('/api/sessions', {}).then(made => openSession(made.id)).then(() => true)")
     page.wait_for("Boolean(view.session && view.state)")
     page.eval("view.replaying = true; show({type: 'user', n: 0, text: 'Show the charts'}); view.replaying = false")
@@ -100,24 +117,17 @@ def test_multiple_and_repeated_images_keep_their_own_nodes(page, reply_images):
                      "log.querySelector('img.md-img').alt === 'Changed'")
 
 
-def test_pending_image_request_survives_more_streamed_text(page, reply_images, monkeypatch):
-    started, release = threading.Event(), threading.Event()
-    original = Controller.image_file
-
-    def delayed(controller, path):
-        started.set()
-        assert release.wait(10), "test did not release the image request"
-        return original(controller, path)
-
-    monkeypatch.setattr(Controller, "image_file", delayed)
+def test_pending_image_request_survives_more_streamed_text(page, reply_images):
+    reply_images.hold = True
     try:
         stream(page, f"![Chart]({IMAGE})")
-        assert started.wait(3), "image was not requested during streaming"
+        wait_until(lambda: page.eval("true") and reply_images.held, timeout=3,
+                   what="the image requested during streaming")
         page.eval("window.replyImage = log.querySelector('img.md-img')")
         stream(page, "\n\nText arriving while the picture is loading.")
         assert page.eval("log.querySelector('img.md-img') === replyImage")
     finally:
-        release.set()
+        reply_images.release()
     page.wait_for("replyImage.naturalWidth > 0")
     assert reply_images == [IMAGE]
 
