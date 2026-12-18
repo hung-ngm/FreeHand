@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest"
+import { describe, expect, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as connections from "../src/freehand/connections.ts"
 import * as copilot from "../src/freehand/runtime/copilot.ts"
@@ -175,3 +175,43 @@ it.live("test_a_keyless_openai_chat_connection_lists_but_is_not_ready", () =>
       const got = yield* models(s, `?connection=${cid}`)
       expect([got.status, got.data.models, got.data.current]).toEqual([200, ["qwen-local", "qwen-big"], "qwen-local"])
     })))
+
+const SCOPE_CHANGES: ReadonlyArray<Dict> = [
+  { connection_id: "other" },
+  { provider: "anthropic" },
+  { api_base: "https://other.example/v1" },
+  { api_key_env: "OTHER_KEY" },
+  { auth: "api_key" },
+  { gateway: { api_base: "https://gateway.example/v1" } }
+]
+
+describe("test_model_scope_changes_with_connection_identity", () => {
+  for (const change of SCOPE_CHANGES) {
+    it(JSON.stringify(change), () => {
+      const cfg: Dict = {
+        connection_id: "one",
+        provider: "openai-chat",
+        api_base: "https://one.example/v1",
+        api_key_env: "ONE_KEY",
+        auth: "none"
+      }
+      const scope = ui.models_scope(cfg)
+      expect(scope).toMatch(/^[0-9a-f]{64}$/)
+      expect(ui.models_scope({ ...cfg, ...change })).not.toBe(scope)
+      expect(ui.models_scope({ ...cfg, model: "custom", reasoning_effort: "high" })).toBe(scope)
+    })
+  }
+})
+
+it("test_gateway_model_scope_does_not_change_with_the_models_route", () => {
+  const gateway = { api_base: "https://gateway.example/v1", anthropic_api_base: "https://claude.example" }
+  const cfg: Dict = { connection_id: "gateway", gateway, provider: "openai-chat" }
+  expect(ui.models_scope(cfg)).toBe(
+    ui.models_scope({
+      ...cfg,
+      provider: "anthropic",
+      api_base: "https://claude.example",
+      model: "anthropic/claude-opus-5.5"
+    })
+  )
+})

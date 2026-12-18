@@ -3,19 +3,18 @@ from __future__ import annotations
 
 import pytest
 
-from freehand import session, ui
-import test_connections as conn
+import home_files as session
 import test_web_model_settings as settings
-import test_workbench as wb
+import web_models as conn
+import web_sessions as wb
+from web_sessions import model_calls
 
 client = wb.client
-chrome_page = settings.chrome_page
 STATUS = "document.querySelector('.connection-check-status')?.textContent"
 
 
 @pytest.fixture
-def editor(client, chrome_page, monkeypatch):
-    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [])
+def editor(client, chrome_page):
     sid = wb.create(client)
     settings.start(chrome_page, client, sid)
     chrome_page.wait_for("!view.modelsLoading")
@@ -24,7 +23,7 @@ def editor(client, chrome_page, monkeypatch):
                      "path === '/api/workbench/connection-models' ? new Promise((resolve, reject) => "
                      "checks.push({body, resolve, reject})) : originalApi(path, body)")
     yield chrome_page
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
