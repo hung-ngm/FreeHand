@@ -11,5 +11,10 @@
   "tests/test_runtime.py::test_harbor_adapter_points_at_the_packaged_runtime": "the Harbor adapter stays a standalone Python file (SPEC), so its tests stay in Python",
   "tests/test_terminal_theme.py::test_explicit_theme_at_startup_never_subscribes": "a pseudo-terminal test of the real program; pty tests stay in Python. OpenTUI sends its own queries and owns mode 2031, so tests/test_terminal_pty.py::test_an_explicit_theme_keeps_its_palette_whatever_the_terminal_says checks the same behaviour against the executable",
   "tests/test_terminal_theme.py::test_fullscreen_cli_follows_or_rechecks_background_and_restores_terminal": "a pseudo-terminal test of the real program; pty tests stay in Python. OpenTUI sends its own queries and owns mode 2031, so tests/test_terminal_pty.py::test_the_palette_follows_the_terminals_background checks the same behaviour against the executable",
-  "tests/test_wrap.py::test_importing_freehand_style_is_what_teaches_rich": "patches rich's word splitter; the port has no rich, and tui.wrap calls its CJK-aware words() itself"
+  "tests/test_wrap.py::test_importing_freehand_style_is_what_teaches_rich": "patches rich's word splitter; the port has no rich, and tui.wrap calls its CJK-aware words() itself",
+  "tests/test_fullscreen.py::test_quitting_gives_the_terminal_back_as_it_was": "drives build/freehand in a pseudo-terminal from tests/test_fullscreen.py",
+  "tests/test_fullscreen.py::test_shortcuts_can_be_paged_in_a_small_terminal": "drives build/freehand in a pseudo-terminal from tests/test_fullscreen.py",
+  "tests/test_fullscreen.py::test_small_terminal_setup_reaches_every_choice_and_shows_how_to_cancel": "drives build/freehand in a pseudo-terminal from tests/test_fullscreen.py",
+  "tests/test_fullscreen.py::test_a_task_after_freehand_is_the_first_message": "drives build/freehand in a pseudo-terminal from tests/test_fullscreen.py",
+  "tests/test_ux_matrix.py::test_windows_shows_friendly_wsl2_guidance_instead_of_crashing": "no Windows executable is built; install.sh gives the WSL2 guidance (tests/test_install.ts)"
 }
