@@ -201,7 +201,7 @@ jobs:
       - name: The compiled command line passes the ACP SDK smoke check
         run: uv run --no-sync --with agent-client-protocol==0.8.1 python tests/acp_sdk_smoke.py build/freehand
       - name: The compiled command line passes the terminal interface checks in a pseudo-terminal
-        run: uv run --no-sync pytest -q tests/test_terminal_pty.py --terminal-binary build/freehand
+        run: uv run --no-sync pytest -q tests/test_terminal_pty.py tests/test_fullscreen.py --terminal-binary build/freehand
 
   delivery:
     name: Container delivery

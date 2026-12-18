@@ -1057,10 +1057,11 @@ between the activity line and the input.
 
 ### 34: Release pipeline, install script, and removal of the Python harness
 
-Split into 34a, 34b, 34c, 34d and 34e below, because it does not fit one context window and each part must be green
-on its own. 34a ships instruction 2 with the evidence of instruction 1; 34b and 34c make the kept Python tests run
-without the Python harness (instruction 5 and the browser suite); 34d deletes the harness (instructions 3 and 4);
-34e rewrites the documentation (instructions 6 and 7). Ticket 34 is done when all five are done.
+Split into 34a, 34b, 34c, 34d, 34d2 and 34e below, because it does not fit one context window and each part must be
+green on its own. 34a ships instruction 2 with the evidence of instruction 1; 34b and 34c make the kept Python tests
+run without the Python harness (instruction 5 and the browser suite); 34d translates the Python-only tests that have
+no TypeScript twin yet; 34d2 deletes the harness (instructions 3 and 4); 34e rewrites the documentation (instructions
+6 and 7). Ticket 34 is done when all six are done.
 
 - [ ] Done
 
@@ -1247,13 +1248,35 @@ import (no `server.make_server`, no hub or controller reads), and instruction 3.
 
 - [ ] The browser jobs in CI run `--web-binary build/freehand`, and the 34c Verify item holds.
 
-### 34d: Removal of the Python harness
+### 34d: The Python-only tests without a TypeScript twin
+
+- [ ] Done
+
+**Delivers:** every test of a Python harness test file that 34d2 deletes runs on the TypeScript code or the
+executable, so deleting the harness loses no test.
+
+**Blocked by:** 34c4.
+
+**Instructions**
+
+1. Translate `test_invalid_session_metadata`, `test_session_title_fallback`, `test_skill_disable_model_invocation`,
+   `test_progress_settings`, `test_no_project`, `test_ux_matrix` and `test_web_server_extras` into TypeScript twins
+   with the same test names, and the `first_message` test of `test_fullscreen`.
+2. The pseudo-terminal tests of `test_fullscreen.py` drive `build/freehand` with test-side home files, like
+   `test_terminal_pty.py`, and import nothing from `freehand`.
+
+**Verify**
+
+- [ ] The new TypeScript files pass, and `test_fullscreen.py` passes against `build/freehand`.
+- [ ] Every test name of the files above is in its TypeScript twin or runs against the executable.
+
+### 34d2: Removal of the Python harness
 
 - [ ] Done
 
 **Delivers:** the repository contains no Python harness; the Python project holds only what the kept tests need.
 
-**Blocked by:** 34c4.
+**Blocked by:** 34d.
 
 **Instructions**
 
@@ -1282,7 +1305,7 @@ import (no `server.make_server`, no hub or controller reads), and instruction 3.
 
 **Delivers:** the contributor instructions and documentation describe the TypeScript project.
 
-**Blocked by:** 34d.
+**Blocked by:** 34d2.
 
 **Instructions**
 
@@ -1348,8 +1371,9 @@ import (no `server.make_server`, no hub or controller reads), and instruction 3.
 | 34c2 | The browser suite against the executable: workbench and project files | 34c |
 | 34c3 | The browser suite against the executable: model and connection files | 34c2 |
 | 34c4 | The browser suite against the executable: end-to-end files and CI | 34c3 |
-| 34d | Removal of the Python harness | 34c4 |
-| 34e | Documentation for the TypeScript project | 34d |
+| 34d | The Python-only tests without a TypeScript twin | 34c4 |
+| 34d2 | Removal of the Python harness | 34d |
+| 34e | Documentation for the TypeScript project | 34d2 |
 
 Tickets that can start immediately: 01 and 02. After 06, up to seven runtime tickets can proceed in parallel.
 
