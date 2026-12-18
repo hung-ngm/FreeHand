@@ -7,11 +7,9 @@ import random
 import pytest
 
 from browser_ui import click, key, review_screenshots
-import test_web_e2e as e2e
-import test_workbench as wb
-from test_web_workbench import start
+import web_sessions as wb
+from web_sessions import start
 
-chrome_page = e2e.chrome_page
 client = wb.client
 
 

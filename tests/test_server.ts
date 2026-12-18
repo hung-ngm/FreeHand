@@ -338,6 +338,42 @@ it.live("test_the_persons_own_command_is_stopped_by_an_interrupt", () =>
     })).pipe(Effect.provide(cli_layer(tmp_path)))
   ))
 
+it("test_a_turn_says_what_it_is_doing", () => {
+  let now = control.doing({ type: "model_call" }, null)
+  expect(now).toEqual({ kind: "thinking" })
+  now = control.doing({ type: "tool_start", name: "bash", args: { command: "\n  make all\nmake test" } }, now)
+  expect(now).toEqual({ kind: "command", text: "make all" })
+  expect(control.doing({ type: "tool_output" }, now)).toBe(now)
+  now = control.doing({ type: "text", delta: "Done" }, control.doing({ type: "tool_end" }, now))
+  expect(control.doing({ type: "text", delta: "." }, now)).toBe(now)
+  expect(now!.kind).toBe("writing")
+  expect(control.doing({ type: "tool_start", name: "read_image", args: {} }, now))
+    .toEqual({ kind: "tool", text: "read_image" })
+  expect(control.doing({ type: "turn_end", status: "replied" }, now)).toBeNull()
+  const step = { type: "tool_start", name: "bash", args: { command: "make", description: "Build the site" } }
+  now = control.doing(step, null)
+  expect(now).toEqual({ kind: "command", text: "Build the site", label: "Build the site" })
+  now = control.doing({ type: "model_call" }, control.doing({ type: "tool_end" }, now))
+  expect(now).toEqual({ kind: "thinking", label: "Build the site" })
+  expect(control.doing({ type: "turn_end" }, now)).toBeNull()
+})
+
+it.live("test_shell_escape_during_process_start_is_not_lost", () =>
+  in_tmp((tmp_path) =>
+    Effect.scoped(Effect.gen(function*() {
+      const s = yield* start(tmp_path)
+      const c = yield* s.hub.controller(basename(yield* session.create(tmp_path, { interactive: true })))
+      const running = yield* Effect.forkChild(c.shell("sleep 30; echo never", false))
+      yield* wait_until(() => c.shell_running !== null)
+      const refused = yield* Effect.flip(c.shell("second command", false))
+      expect(refused.message).toContain("already running")
+      yield* c.interrupt()
+      const done = yield* Fiber.join(running)
+      expect(String(done.output).endsWith("[stopped]")).toBe(true)
+      expect(String(done.output)).not.toContain("never")
+    })).pipe(Effect.provide(cli_layer(tmp_path)))
+  ))
+
 describe("test_images_sent_while_working_reach_the_next_call_and_history", () => {
   const png = PNG("queued image")
   const reached = (tool_step: boolean, text: string) =>

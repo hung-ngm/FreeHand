@@ -3,7 +3,6 @@ the person, offline, with no model call."""
 from __future__ import annotations
 
 from pathlib import Path
-import subprocess
 
 import pytest
 
@@ -11,6 +10,7 @@ from freehand import gitflow, session
 from repl_driver import wait_until
 from test_server import Client
 from test_workbench import create, get, git, post
+from web_sessions import many_branches, repo
 
 
 @pytest.fixture()
@@ -19,32 +19,6 @@ def client(tmp_path):
     session.set_trust(c.hub.cwd, True)
     yield c
     c.close()
-
-
-def repo(cwd: Path, remote: Path | None = None) -> None:
-    git(cwd, "init", "-b", "main")
-    git(cwd, "config", "user.name", "Test")
-    git(cwd, "config", "user.email", "test@example.invalid")
-    git(cwd, "config", "commit.gpgsign", "false")
-    (cwd / "a.txt").write_text("one\n")
-    git(cwd, "add", ".")
-    git(cwd, "commit", "-m", "initial")
-    if remote:
-        remote.mkdir()
-        git(remote, "init", "--bare", "-b", "main")
-        git(cwd, "remote", "add", "origin", str(remote))
-        git(cwd, "push", "-u", "origin", "main")
-
-
-def many_branches(cwd: Path, count: int = 205) -> list[str]:
-    repo(cwd)
-    head = git(cwd, "rev-parse", "HEAD").strip()
-    branches = [f"feature/{i:03d}" for i in range(count)]
-    subprocess.run(["git", "update-ref", "--stdin"], cwd=cwd,
-                   input="".join(f"create refs/heads/{branch} {head}\n" for branch in branches),
-                   text=True, capture_output=True, check=True)
-    git(cwd, "switch", branches[0])
-    return [*branches, "main"]
 
 
 def test_summary_lists_every_local_branch_even_beyond_two_hundred(client):

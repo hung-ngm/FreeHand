@@ -12,6 +12,7 @@ from freehand import server, session
 from freehand.control import Controller
 from repl_driver import wait_until
 from test_server import Client
+from web_sessions import record
 
 
 @pytest.fixture()
@@ -21,11 +22,6 @@ def client(tmp_path):
         yield c
     finally:
         c.close()
-
-
-def record(d, text, when=1):
-    (d / "messages.json").write_text(json.dumps([{"text": text, "time": when}]))
-    session.set_title(d, text)
 
 
 def test_workspace_is_unique_persistent_and_separate_from_session_metadata(isolated_home):

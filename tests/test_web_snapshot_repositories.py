@@ -4,14 +4,34 @@ import json
 import pytest
 
 from browser_ui import click, review_screenshots
-from test_rewind_preview import project as project_fixture
-from test_snapshot_repositories import contents
-from test_snapshot_repository_api import nested_turn
-from test_web_workbench import start
-import test_web_e2e as e2e
+from fakes import call
+import web_sessions as wb
+from web_sessions import ask, contents, git, start
 
-project = project_fixture
-chrome_page = e2e.chrome_page
+project, model = wb.client, wb.model
+
+ADVANCE = """printf '<h1>Updated homepage</h1>\\n' > homepage.html
+cd tools/helper
+printf 'local commit\\n' > tracked.txt
+git add tracked.txt
+git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -qm 'local-only commit'
+printf 'uncommitted edit\\n' > tracked.txt
+printf 'untracked draft\\n' > draft.txt"""
+
+
+def nested_turn(client, model):
+    sid, cwd = wb.create(client), client.hub.cwd
+    (cwd / "homepage.html").write_text("<h1>Original homepage</h1>\n")
+    helper = cwd / "tools" / "helper"
+    helper.mkdir(parents=True)
+    git(helper, "init", "-q")
+    (helper / "tracked.txt").write_text("original\n")
+    git(helper, "add", "tracked.txt")
+    git(helper, "commit", "-qm", "initial")
+    ask(client, model, sid, "Update the homepage and commit changes in tools/helper",
+        [call("bash", 1, command=ADVANCE)], "Done.")
+    assert (helper / "draft.txt").exists() and wb.messages(sid) and wb.snapshots(sid)
+    return sid, cwd, len(model.requests)
 
 
 def open_changes(page):
@@ -24,10 +44,10 @@ def set_language(page, language):
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
-def test_undo_explains_the_block_and_individual_files_can_still_be_restored(project, chrome_page, language):
-    c, page = nested_turn(project), chrome_page
-    before, entries = contents(c.cwd), c.snaps.entries()
-    start(page, project, c.dir.name)
+def test_undo_explains_the_block_and_individual_files_can_still_be_restored(project, model, chrome_page, language):
+    (sid, cwd, asked), page = nested_turn(project, model), chrome_page
+    before, entries = contents(cwd), wb.snapshots(sid)
+    start(page, project, sid)
     page.wait_for("view.stream?.readyState === EventSource.OPEN && sessionReady === null")
     set_language(page, language)
     open_changes(page)
@@ -37,28 +57,27 @@ def test_undo_explains_the_block_and_individual_files_can_still_be_restored(proj
     words = "checkpoints were kept" if language == "en" else "检查点已保留"
     page.wait_for(f"!dialog.open && document.querySelector('#notice').textContent.includes({json.dumps(words)})")
     assert "tools/helper" in page.eval("document.querySelector('#notice').textContent")
-    assert contents(c.cwd) == before and c.snaps.entries() == entries
+    assert contents(cwd) == before and wb.snapshots(sid) == entries
     review_screenshots(page, f"nested-repo-undo-blocked-{language}")
-    # The suggested escape hatch uses the actual per-file control, not a bypass of the backend check.
     click(page, "#notice .close")
     click(page, '.d-file[data-path="homepage.html"] .d-tools .danger')
     page.wait_for("dialog.open && Boolean(dialog.querySelector('.row button:last-child'))")
     click(page, "#dialog .row button:last-child")
     page.wait_for("!dialog.open && diffData.data.files.length === 1 && "
                   "diffData.data.files[0].path === 'tools/helper'")
-    assert (c.cwd / "homepage.html").read_text() == "<h1>Original homepage</h1>\n"
-    assert contents(c.cwd / "tools") == {p.removeprefix("tools/"): v for p, v in before.items()
-                                       if p.startswith("tools/")}
-    assert c.snaps.entries() == entries and c.agent.meta["model_calls"] == 0
+    assert (cwd / "homepage.html").read_text() == "<h1>Original homepage</h1>\n"
+    assert contents(cwd / "tools") == {p.removeprefix("tools/"): v for p, v in before.items()
+                                     if p.startswith("tools/")}
+    assert wb.snapshots(sid) == entries and len(model.requests) == asked
     assert not page.exceptions
     review_screenshots(page, f"nested-repo-ordinary-file-restored-{language}")
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
-def test_rewind_preview_explains_why_only_the_conversation_can_go_back(project, chrome_page, language):
-    c, page = nested_turn(project), chrome_page
-    before, entries = contents(c.cwd), c.snaps.entries()
-    start(page, project, c.dir.name)
+def test_rewind_preview_explains_why_only_the_conversation_can_go_back(project, model, chrome_page, language):
+    (sid, cwd, asked), page = nested_turn(project, model), chrome_page
+    before, entries = contents(cwd), wb.snapshots(sid)
+    start(page, project, sid)
     page.wait_for("view.stream?.readyState === EventSource.OPEN && sessionReady === null && "
                   "Boolean(document.querySelector('.you .back'))")
     set_language(page, language)
@@ -70,9 +89,9 @@ def test_rewind_preview_explains_why_only_the_conversation_can_go_back(project, 
                      "!dialog.querySelector('[name=revert-files]').checked && "
                      "!dialog.querySelector('.rewind-confirm').disabled")
     assert "tools/helper" in page.eval("dialog.textContent")
-    assert contents(c.cwd) == before and c.snaps.entries() == entries
+    assert contents(cwd) == before and wb.snapshots(sid) == entries
     review_screenshots(page, f"nested-repo-rewind-blocked-{language}")
     click(page, ".rewind-confirm")
     page.wait_for("!dialog.open && input.value.includes('Update the homepage')")
-    assert contents(c.cwd) == before and c.snaps.entries() == entries
-    assert not c.messages() and not page.exceptions and c.agent.meta["model_calls"] == 0
+    assert contents(cwd) == before and wb.snapshots(sid) == entries
+    assert not wb.messages(sid) and not page.exceptions and len(model.requests) == asked

@@ -10,16 +10,12 @@ from zipfile import ZipFile
 
 import pytest
 
-from freehand import server
 from browser_ui import click, key, review_screenshots
-from repl_driver import wait_until
-import test_web_e2e as e2e
-import test_web_files as files
 from test_web_preview import sample_pdf, menu_item
+import web_sessions as wb
+from web_page import wait_until
 
-client = files.client
-chrome_page = e2e.chrome_page
-launches = files.launches
+client, launches = wb.client, wb.launches
 
 CASES = [
     ('index.html', 'HTML 页面', 'html'), ('readme.md', 'Markdown 文档', 'markdown'),
@@ -179,19 +175,15 @@ export function canPreview(type) {\n  return types.includes(type);\n}\n''')
 
 @pytest.fixture()
 def review(client, chrome_page):
-    sid = client.request('/api/sessions', {})[1]['id']
     folder = client.hub.cwd / 'review'
     folder.mkdir()
     write_examples(folder, client.base)
-    controller = client.hub.controller(sid)
-    controller.agent.journal('user', text='请检查各类文件的预览和右键菜单。')
     links = '\n'.join(f'- [{label}](review/{name})' for name, label, _ in CASES)
-    controller.agent.journal('assistant', text='## 文件预览验收\n\n'
-                             '点击文件在 Freehand 中查看；右键可复制路径、下载或在 Finder 中显示。\n\n' + links)
-    controller.mine()
+    sid = wb.replied(client, '请检查各类文件的预览和右键菜单。', '## 文件预览验收\n\n'
+                     '点击文件在 Freehand 中查看；右键可复制路径、下载或在 Finder 中显示。\n\n' + links)
     page = chrome_page
     page.set_viewport(1600, 1000)
-    page.navigate(server.address(client.httpd, client.hub))
+    page.navigate(client.address())
     page.eval(f'openSession({json.dumps(sid)})')
     page.wait_for('Boolean(log.querySelector(".file-open"))')
     page.eval("window.previewChecks = []; addEventListener('message', e => {"
@@ -259,7 +251,7 @@ def test_file_matrix_previews_menus_downloads_copy_and_finder(review, launches, 
             key(page, 'Escape')
         right_click(page, selector)
         items = page.eval('[...document.querySelectorAll(".pop button")].map(b=>b.textContent)')
-        assert {'Copy path', 'Download', 'Show in Finder'} <= set(items)
+        assert {'Copy path', 'Download', 'Show in folder'} <= set(items)
         assert ('Open in browser' in items) == (kind == 'html')
         editable = kind in ('html', 'markdown', 'text', 'csv')
         assert ('Open in editor' in items) == editable
@@ -273,9 +265,9 @@ def test_file_matrix_previews_menus_downloads_copy_and_finder(review, launches, 
         wait_until(lambda: (downloads / name).exists(), what=f'{name} download')
         assert (downloads / name).read_bytes() == (folder / name).read_bytes()
         right_click(page, selector)
-        menu_item(page, 'Show in Finder')
-        wait_until(lambda: len(launches) == count + 1, what='Finder command')
-        assert launches[-1][0] == ['/usr/bin/open', '-R', str(folder / name)]
+        menu_item(page, 'Show in folder')
+        wait_until(lambda: len(launches) == count + 1, what='folder command')
+        assert launches[-1] == ['xdg-open', str(folder)]
     assert not page.exceptions
 
 
@@ -312,15 +304,15 @@ def test_html_source_refresh_tabs_browser_actions_and_mobile(review, launches):
                 click(page, '.preview-tools [aria-haspopup]')
             menu_item(page, 'Open in browser')
         wait_until(lambda: len(launches) == count + 1, what='explicit browser command')
-        assert launches[-1][0][0] == '/usr/bin/open'
-        assert launches[-1][0][1].startswith('http://127.0.0.1:')
+        assert launches[-1][0] == 'xdg-open'
+        assert launches[-1][1].startswith('http://127.0.0.1:')
     click(page, '#log .file-open[data-file="review/example.py"]')
     page.wait_for("activeFile?.path === 'review/example.py' && !activeFile.loading")
     page.eval("localStorage.setItem('freehand.editor', JSON.stringify('cursor'))")
     right_click(page, '.file-tab.current .tab-name')
     menu_item(page, 'Open in editor')
     wait_until(lambda: len(launches) == 5, what='selected editor command')
-    assert launches[-1][0] == ['/usr/bin/open', '-a', 'Cursor', str(folder / 'example.py')]
+    assert launches[-1] == ['cursor', str(folder / 'example.py')]
     click(page, selector)
     for width in (390, 320):
         page.set_viewport(width, 800)

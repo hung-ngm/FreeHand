@@ -1,12 +1,10 @@
 """The Usage page in Settings: the total first, the days as a chart, each model's share; no model APIs."""
 from __future__ import annotations
 
-import test_web_e2e as e2e
-import test_workbench as wb
+import web_sessions as wb
 from browser_ui import click, review_screenshots
-from test_web_workbench import start
+from web_sessions import start
 
-chrome_page = e2e.chrome_page
 client = wb.client
 
 # sessions over the last weeks and two on the first of last month, three models, one with no known price

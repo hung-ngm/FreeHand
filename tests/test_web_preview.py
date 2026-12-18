@@ -8,16 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from freehand import server
-from repl_driver import wait_until
-import test_web_e2e as e2e
-import test_web_files as files
 from browser_ui import click, key
 from test_web_images import assert_fitted, attach_images, picture_rect
+import web_sessions as wb
+from web_page import press, wait_until
 
-client = files.client
-launches = files.launches
-chrome_page = e2e.chrome_page
+client, launches = wb.client, wb.launches
 
 
 def sample_pdf():
@@ -55,21 +51,18 @@ def preview(client, chrome_page):
 
 
 def load_preview(client, chrome_page):
-    sid = client.request('/api/sessions', {})[1]['id']
     cwd = client.hub.cwd
     (cwd / 'report.pdf').write_bytes(sample_pdf())
     (cwd / 'notes.md').write_text('# Preview notes\n\n' + 'A little room for the work.\n\n' * 100)
     (cwd / 'budget.xlsx').write_bytes(b'Not read as text or opened automatically')
     (cwd / 'figure.png').write_bytes(base64.b64decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='))
-    c = client.hub.controller(sid)
-    c.agent.journal('user', text=f'Can you review this document?\n\n{cwd / "report.pdf"}')
-    c.agent.journal('assistant', text='The document is ready. Open it beside our conversation to take a look.\n\n'
-                    '- [Report](report.pdf)\n- [Notes](notes.md)\n- [Spreadsheet](budget.xlsx)\n\n'
-                    '![Figure](figure.png)')
-    c.mine()
+    sid = wb.replied(client, f'Can you review this document?\n\n{cwd / "report.pdf"}',
+                     'The document is ready. Open it beside our conversation to take a look.\n\n'
+                     '- [Report](report.pdf)\n- [Notes](notes.md)\n- [Spreadsheet](budget.xlsx)\n\n'
+                     '![Figure](figure.png)')
     page = chrome_page
-    page.navigate(server.address(client.httpd, client.hub))
+    page.navigate(client.address())
     page.eval(f'openSession({json.dumps(sid)})')
     page.wait_for("Boolean(log.querySelector('.file-open'))")
     return page, sid, cwd
@@ -94,18 +87,20 @@ def test_preview_default_and_context_actions(preview, launches):
     assert page.eval("document.querySelector('.sent-file').tagName") == 'BUTTON'
     page.eval("document.querySelector('.tab-name').dispatchEvent(new MouseEvent('contextmenu', "
               "{bubbles:true, cancelable:true}))")
-    menu_item(page, 'Open in Preview')
-    wait_until(lambda: len(launches) == 1, what='explicit Preview action')
-    assert launches[-1][0] == ['/usr/bin/open', '-a', 'Preview', str(cwd / 'report.pdf')]
+    page.wait_for("Boolean(document.querySelector('.pop'))")
+    assert 'Open in Preview' not in page.eval("document.querySelector('.pop').textContent")
+    menu_item(page, 'Open with default app')
+    wait_until(lambda: len(launches) == 1, what='explicit default application action')
+    assert launches[-1] == ['xdg-open', str(cwd / 'report.pdf')]
     page.eval("document.querySelector('.preview-breadcrumb').dispatchEvent(new MouseEvent('contextmenu', "
               "{bubbles:true, cancelable:true}))")
-    menu_item(page, 'Show in Finder')
-    wait_until(lambda: len(launches) == 2, what='explicit Finder action')
-    assert launches[-1][0] == ['/usr/bin/open', '-R', str(cwd / 'report.pdf')]
+    menu_item(page, 'Show in folder')
+    wait_until(lambda: len(launches) == 2, what='explicit folder action')
+    assert launches[-1] == ['xdg-open', str(cwd)]
     page.eval("document.querySelector('.preview-tools [aria-haspopup]').click()")
     menu_item(page, 'Open with default app')
     wait_until(lambda: len(launches) == 3, what='explicit default application action')
-    assert launches[-1][0] == ['/usr/bin/open', str(cwd / 'report.pdf')]
+    assert launches[-1] == ['xdg-open', str(cwd / 'report.pdf')]
     assert not page.exceptions
 
 
@@ -119,7 +114,7 @@ def test_tabs_keep_pdf_mounted_scroll_refresh_and_keyboard(preview, launches):
     page.eval("activeFile.panel.scrollTop = 320; window.textScroll = activeFile.panel.scrollTop")
     assert page.eval('textScroll') == 320
     page.eval("document.querySelector('.tab-name').focus()")
-    e2e._press(page, 'ArrowRight', 39)
+    press(page, 'ArrowRight', 39)
     assert page.eval("document.activeElement.getAttribute('aria-selected')") == 'true'
     page.eval("document.querySelector('.tab-name').click()")
     assert page.eval('pdfFrame.isConnected && pdfFrame.contentWindow === pdfWindow && !activeFile.panel.hidden')
@@ -151,9 +146,9 @@ def test_unsupported_document_stays_inline_and_file_browser_has_context_menu(pre
     assert page.eval("!$('drawer').classList.contains('document-preview')")
     page.eval("[...document.querySelectorAll('.file-row .file-name')].find(b => b.textContent === 'report.pdf')"
               ".dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true}))")
-    menu_item(page, 'Show in Finder')
-    wait_until(lambda: len(launches) == 1, what='file tree Finder action')
-    assert launches[-1][0] == ['/usr/bin/open', '-R', str(cwd / 'report.pdf')]
+    menu_item(page, 'Show in folder')
+    wait_until(lambda: len(launches) == 1, what='file tree folder action')
+    assert launches[-1] == ['xdg-open', str(cwd)]
     assert not page.exceptions
 
 
@@ -167,7 +162,7 @@ def test_reply_image_opens_popup_with_keyboard_without_changing_sidebar(preview,
     page.eval("window.originalDrawer = view.drawer; window.originalFile = activeFile")
     page.wait_for("Boolean(log.querySelector('img.md-img')?.naturalWidth)")
     page.eval("log.querySelector('img.md-img').focus()")
-    e2e._press(page, 'Enter', 13)
+    press(page, 'Enter', 13)
     picture_rect(page)
     assert_fitted(page)
     assert page.eval("dialog.open && view.drawer === originalDrawer && activeFile === originalFile")
@@ -269,13 +264,13 @@ def test_desktop_picture_menu_distinguishes_files_from_attachments(client, chrom
         return page.eval("[...dialog.querySelectorAll('.pop button')].map(b => b.firstChild.textContent)")
 
     basic = ['Copy image', 'Save image as…']
-    assert right_click() == basic + ['Open in Preview', 'Show in Finder', 'Copy path']
+    assert right_click() == basic + ['Open with default app', 'Show in folder', 'Copy path']
     key(page, 'Escape')
     assert page.eval("dialog.open && !dialog.querySelector('.pop')")
     right_click()
-    menu_item(page, 'Show in Finder')
+    menu_item(page, 'Show in folder')
     wait_until(lambda: len(launches) == 1, what='reveal the current picture')
-    assert launches[0][0] == ['/usr/bin/open', '-R', str(cwd / 'figure.png')]
+    assert launches[0] == ['xdg-open', str(cwd)]
     assert page.eval('dialog.open')
     key(page, 'Escape')
     # Use a real attachment large enough to click outside the menu, not the 1px file from the reply.

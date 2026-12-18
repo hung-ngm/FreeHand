@@ -124,7 +124,7 @@ def test_the_sidebar_names_the_service_in_use(monkeypatch, tmp_path):
 
 def test_usage_rows_say_which_service_and_whether_a_plan_paid(client):
     from freehand import ui
-    from test_no_project import record
+    from web_sessions import record
     sid = test_workbench.create(client, True)
     c = client.hub.controller(sid)
     record(c.dir, "A task", 1)

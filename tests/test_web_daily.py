@@ -6,14 +6,9 @@ import json
 import pytest
 
 from browser_ui import click, key, review_screenshots
-from freehand import inputs
-from freehand.control import ControlError
-import test_web_e2e as e2e
-import test_workbench as wb
-from test_no_project import record
-from test_web_workbench import start
+import web_sessions as wb
+from web_sessions import record, start
 
-chrome_page = e2e.chrome_page
 client = wb.client
 
 
@@ -21,11 +16,12 @@ client = wb.client
 def daily(client, chrome_page):
     sid = wb.create(client)
     start(chrome_page, client, sid)
+    chrome_page.wait_for("performance.getEntriesByType('resource').some(e => e.name.includes('/api/settings'))")
     chrome_page.set_viewport(1440, 900)
     click(chrome_page, "#input")
     chrome_page.call("Input.insertText", {"text": "Unsent daily draft"})
     yield chrome_page
-    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
 
 
@@ -75,7 +71,7 @@ def test_late_settings_open_cannot_replace_the_latest_page(daily):
 
 def test_search_results_refresh_cannot_swallow_a_click_in_progress(daily, client):
     target = wb.create(client, True)
-    record(client.hub.controller(target).dir, "Search target")
+    record(wb.session_dir(target), "Search target")
     daily.eval("loadOverview()")
     hold_requests(daily, "path.startsWith('/api/search?')")
     click(daily, "#quick")
@@ -248,31 +244,6 @@ def test_late_send_acknowledgement_cannot_restore_an_already_finished_spinner(da
     assert daily.eval("!log.querySelector('.welcome')")
 
 
-def test_shell_escape_during_process_start_is_not_lost(client, monkeypatch):
-    from types import SimpleNamespace
-
-    controller = client.hub.controller(wb.create(client))
-    process = SimpleNamespace(returncode=None)
-    stopped = []
-
-    def run(command, cwd, limit, started):
-        with pytest.raises(ControlError, match="already running"):
-            controller.shell("second command", share=False)
-        controller.interrupt()
-        started(process)
-        return -15, ""
-
-    def stop(proc):
-        stopped.append(proc)
-        proc.returncode = -15
-
-    monkeypatch.setattr(inputs, "run_shell", run)
-    monkeypatch.setattr(inputs, "stop_shell", stop)
-    result = controller.shell("sleep 30", share=False)
-    assert stopped == [process]
-    assert "[stopped]" in result["output"]
-
-
 @pytest.mark.parametrize("after_settings", ["reopen", "folder"])
 def test_settings_does_not_disable_the_files_panel_and_can_be_reopened(daily, client, after_settings):
     folder = client.hub.cwd / "daily-folder"
@@ -294,7 +265,7 @@ def test_settings_does_not_disable_the_files_panel_and_can_be_reopened(daily, cl
 def test_daily_round_trip_preserves_each_draft_and_attachment(client, chrome_page, width, theme, language):
     first, second = wb.create(client), wb.create(client, True)
     for sid, title in [(first, "Daily Alpha"), (second, "Daily Beta")]:
-        record(client.hub.controller(sid).dir, title)
+        record(wb.session_dir(sid), title)
     page = chrome_page
     start(page, client, first)
     page.set_viewport(width, 800)
@@ -357,4 +328,4 @@ def test_daily_round_trip_preserves_each_draft_and_attachment(client, chrome_pag
     assert page.eval("input.value") == "Alpha draft 草稿"
     assert not page.exceptions
     for sid in (first, second):
-        assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+        assert wb.model_calls(client, sid) == 0

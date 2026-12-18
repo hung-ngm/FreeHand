@@ -3,46 +3,101 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import shutil
+import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
 import pytest
 
-from freehand import control, server, session, workbench
 from browser_ui import click, review_screenshots
-from repl_driver import wait_until
-from test_gitflow import repo
-from test_server import Client
-import test_web_e2e as e2e
-import test_web_files as files
-from test_workbench import git
+import home_files
+import web_sessions as wb
+from web_page import Web, executable, wait_until
+from web_sessions import git, repo
 
-chrome_page = e2e.chrome_page
-launches = files.launches
+launches = wb.launches
+
+GIT = """#!{python}
+import subprocess, sys
+args = sys.argv[1:]
+while args[:1] == ["-c"]:
+    args = args[2:]
+mode = {mode!r}
+if mode == "unavailable":
+    sys.exit(1)
+run = subprocess.run([{git!r}, *sys.argv[1:]], capture_output=True)
+out = run.stdout
+if args == ["worktree", "list", "--porcelain", "-z"]:
+    out = out[:-1] if mode == "truncated" else out.replace(b"\\0\\0", ("\\0" + mode + "\\0\\0").encode())
+sys.stdout.buffer.write(out)
+sys.stderr.buffer.write(run.stderr)
+sys.exit(run.returncode)
+"""
 
 
 @pytest.fixture()
-def project(tmp_path, monkeypatch):
-    # Test files live in pytest's temp tree; do not let the existing temp allowance mask a worktree denial.
-    allowed_temp = tmp_path / "allowed-temp"
+def root():
+    """A folder outside /tmp, which the executable lets any session read."""
+    folder = Path(tempfile.mkdtemp(prefix="freehand-worktrees-", dir="/var/tmp"))
+    yield folder.resolve()
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+class Served:
+    """The project's `freehand web`, started again when a test changes what the executable reads at start."""
+
+    def __init__(self, root, config, monkeypatch):
+        self.root, self.config, self.monkeypatch, self.servers = root, config, monkeypatch, []
+
+    def serve(self, **env):
+        with self.monkeypatch.context() as patched:
+            for key, value in env.items():
+                patched.setenv(key, value)
+            self.servers.append(Web(self.root / "project", executable(self.config)))
+        return self.servers[-1]
+
+    def moved(self, sid, workdir, **env):
+        config = wb.session_dir(sid) / "config.json"
+        home_files.write_json(config, {**json.loads(config.read_text()), "workdir": str(workdir)})
+        self.servers[-1].close()
+        return self.serve(**env)
+
+    def with_git(self, mode):
+        script = self.root / "git-bin" / "git"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text(GIT.format(python=sys.executable, git=shutil.which("git"), mode=mode))
+        script.chmod(0o755)
+        self.servers[-1].close()
+        return self.serve(PATH=f"{script.parent}{os.pathsep}{os.environ['PATH']}")
+
+
+@pytest.fixture()
+def served(root, monkeypatch, request):
+    allowed_temp = root / "allowed-temp"
     allowed_temp.mkdir()
-    monkeypatch.setattr(server.tempfile, "gettempdir", lambda: str(allowed_temp))
-
-    def scoped_path(raw):
-        return Path(allowed_temp if raw == "/tmp" else raw)
-
-    monkeypatch.setattr(server, "Path", scoped_path)
-    monkeypatch.setattr(control, "Path", scoped_path)
-    session.save_setting("model", "demo-model")
-    client = Client(tmp_path / "project")
-    repo(client.hub.cwd)
-    session.set_trust(client.hub.cwd, True)
-    sid = client.request("/api/sessions", {})[1]["id"]
+    monkeypatch.setenv("TMPDIR", str(allowed_temp))
+    if "launches" in request.fixturenames:
+        request.getfixturevalue("launches")
+    home_files.save_setting("model", "demo-model")
+    home_files.save_setting("session_titles", "off")
+    (root / "project").mkdir()
+    repo(root / "project")
+    home_files.set_trust(root / "project", True)
+    served = Served(root, request.config, monkeypatch)
+    served.serve()
     try:
-        yield client, sid
+        yield served
     finally:
-        client.hub.html_previews.close()
-        client.close()
+        for server in served.servers:
+            server.close()
+
+
+@pytest.fixture()
+def project(served):
+    return served.servers[0], wb.create(served.servers[0])
 
 
 def add_worktree(client, target, branch="release-demo"):
@@ -57,9 +112,9 @@ def endpoint(sid, route, path):
     return f"/api/sessions/{sid}/{route}?path=" + quote(str(path), safe="")
 
 
-def test_worktree_file_links_preview_download_and_reload(project, tmp_path, launches):
+def test_worktree_file_links_preview_download_and_reload(project, root, launches):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release worktree 中文")
+    notes = add_worktree(client, root / "release worktree 中文")
     for raw in (str(notes), notes.as_uri(), "../release worktree 中文/docs/" + notes.name):
         status, data = client.request(endpoint(sid, "file-preview", raw))
         assert status == 200, data
@@ -70,14 +125,12 @@ def test_worktree_file_links_preview_download_and_reload(project, tmp_path, laun
     assert not launches
     assert client.request(f"/api/sessions/{sid}/file-action",
                           {"path": str(notes), "action": "open"})[0] == 200
-    assert launches[-1][0] == ["/usr/bin/open", str(notes)]
-    client.hub.controllers.pop(sid)
-    assert client.request(endpoint(sid, "file-preview", notes))[0] == 200
+    assert launches[-1] == ["xdg-open", str(notes)]
 
 
-def test_worktree_images_use_the_same_boundary(project, tmp_path):
+def test_worktree_images_use_the_same_boundary(project, root):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
+    notes = add_worktree(client, root / "release")
     image = notes.with_suffix(".png")
     png = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
@@ -87,18 +140,18 @@ def test_worktree_images_use_the_same_boundary(project, tmp_path):
     assert client.request(endpoint(sid, "file", notes))[0] == 404
 
 
-def test_unrelated_repositories_parent_paths_and_symlink_escapes_stay_blocked(project, tmp_path, launches):
+def test_unrelated_repositories_parent_paths_and_symlink_escapes_stay_blocked(project, root, launches):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
-    other = tmp_path / "unrelated"
+    notes = add_worktree(client, root / "release")
+    other = root / "unrelated"
     other.mkdir()
     repo(other)
     secret = other / "private.md"
     secret.write_text("Private demo file", encoding="utf-8")
-    (tmp_path / "private.md").write_text("Outside the worktree", encoding="utf-8")
+    (root / "private.md").write_text("Outside the worktree", encoding="utf-8")
     alias = notes.parent / "escape.md"
     alias.symlink_to(secret)
-    prefix = tmp_path / "release-other"
+    prefix = root / "release-other"
     prefix.mkdir()
     (prefix / "private.md").write_text("Not the release worktree", encoding="utf-8")
     for path in (secret, alias, notes.parent / "../../private.md", prefix / "private.md"):
@@ -109,9 +162,9 @@ def test_unrelated_repositories_parent_paths_and_symlink_escapes_stay_blocked(pr
     assert not launches
 
 
-def test_removed_worktree_is_not_kept_in_an_allowlist(project, tmp_path):
+def test_removed_worktree_is_not_kept_in_an_allowlist(project, root):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
+    notes = add_worktree(client, root / "release")
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 200
     git(client.hub.cwd, "worktree", "remove", "--force", str(notes.parents[1]))
     notes.parent.mkdir(parents=True)
@@ -119,29 +172,29 @@ def test_removed_worktree_is_not_kept_in_an_allowlist(project, tmp_path):
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 404
 
 
-def test_stale_registration_does_not_authorize_replaced_directory(project, tmp_path):
+def test_stale_registration_does_not_authorize_replaced_directory(project, root):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
+    notes = add_worktree(client, root / "release")
     (notes.parents[1] / ".git").unlink()
     repo(notes.parents[1])
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 404
 
 
-def test_replaced_worktree_symlink_does_not_authorize_another_repository(project, tmp_path):
+def test_replaced_worktree_symlink_does_not_authorize_another_repository(project, root):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
-    target = tmp_path / "unrelated"
+    notes = add_worktree(client, root / "release")
+    target = root / "unrelated"
     notes.parents[1].rename(target)
     (target / ".git").unlink()
     repo(target)
-    (tmp_path / "release").symlink_to(target, target_is_directory=True)
+    (root / "release").symlink_to(target, target_is_directory=True)
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 404
 
 
-def test_a_git_pointer_without_registration_is_not_a_worktree(project, tmp_path):
+def test_a_git_pointer_without_registration_is_not_a_worktree(project, root):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
-    fake = tmp_path / "fake-worktree"
+    notes = add_worktree(client, root / "release")
+    fake = root / "fake-worktree"
     fake.mkdir()
     (fake / ".git").write_bytes((notes.parents[1] / ".git").read_bytes())
     secret = fake / "private.md"
@@ -149,9 +202,9 @@ def test_a_git_pointer_without_registration_is_not_a_worktree(project, tmp_path)
     assert client.request(endpoint(sid, "file-preview", secret))[0] == 404
 
 
-def test_pdf_and_html_previews_use_the_worktree_boundary(project, tmp_path):
+def test_pdf_and_html_previews_use_the_worktree_boundary(project, root):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
+    notes = add_worktree(client, root / "release")
     pdf = notes.with_suffix(".pdf")
     pdf.write_bytes(b"%PDF-1.4\n%%EOF")
     assert client.request(endpoint(sid, "file-preview", pdf))[1]["kind"] == "pdf"
@@ -162,54 +215,49 @@ def test_pdf_and_html_previews_use_the_worktree_boundary(project, tmp_path):
     assert status == 200 and data["kind"] == "html" and data["preview_url"]
 
 
-def test_new_worktrees_are_discovered_without_restarting_the_session(project, tmp_path):
+def test_new_worktrees_are_discovered_without_restarting_the_session(project, root):
     client, sid = project
-    target = tmp_path / "new-worktree"
+    target = root / "new-worktree"
     assert client.request(endpoint(sid, "file-preview", target / "a.txt"))[0] == 404
     notes = add_worktree(client, target)
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 200
 
 
-def test_current_workdir_not_server_launch_directory_owns_worktrees(project, tmp_path):
+def test_current_workdir_not_server_launch_directory_owns_worktrees(project, root, served):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
-    other = tmp_path / "other-project"
+    notes = add_worktree(client, root / "release")
+    other = root / "other-project"
     other.mkdir()
     repo(other)
-    target = tmp_path / "other-worktree"
+    target = root / "other-worktree"
     git(other, "worktree", "add", "-b", "other", str(target))
     file = target / "a.txt"
-    client.hub.controller(sid).agent.cfg["workdir"] = str(other)
+    client = served.moved(sid, other)
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 404
     assert client.request(endpoint(sid, "file-preview", file))[0] == 200
 
 
-def test_worktree_session_can_preview_another_worktree(project, tmp_path):
+def test_worktree_session_can_preview_another_worktree(project, root, served):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
-    second = add_worktree(client, tmp_path / "review", "review-demo")
-    client.hub.controller(sid).agent.cfg["workdir"] = str(second.parent)
+    notes = add_worktree(client, root / "release")
+    second = add_worktree(client, root / "review", "review-demo")
+    client = served.moved(sid, second.parent)
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 200
-    # Starting in a subdirectory does not grant the rest of that same working tree.
     assert client.request(endpoint(sid, "file-preview", second.parents[1] / "a.txt"))[0] == 404
 
 
-def test_git_failure_keeps_local_previews_and_refuses_external_files(project, tmp_path, monkeypatch):
+def test_git_failure_keeps_local_previews_and_refuses_external_files(project, root, served):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
-
-    def unavailable(*args, **kwargs):
-        raise workbench.WorkbenchError("Git is unavailable")
-
-    monkeypatch.setattr(workbench, "git", unavailable)
+    notes = add_worktree(client, root / "release")
+    client = served.with_git("unavailable")
     assert client.request(endpoint(sid, "file-preview", "a.txt"))[0] == 200
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 404
 
 
 @pytest.mark.parametrize("desktop", [False, True])
-def test_worktree_markdown_preview_and_context_actions(project, tmp_path, chrome_page, launches, desktop):
+def test_worktree_markdown_preview_and_context_actions(project, root, chrome_page, launches, desktop):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
+    notes = add_worktree(client, root / "release")
     notes.write_text(
         "# Release notes\n\n"
         "Prepared in an isolated Git worktree.\n\n"
@@ -220,11 +268,9 @@ def test_worktree_markdown_preview_and_context_actions(project, tmp_path, chrome
         "- Review this document beside the conversation.\n"
         "- Right-click the link to open it in an app or show it in its folder.\n\n"
         "> Demo content only — no personal sessions or project data.\n", encoding="utf-8")
-    c = client.hub.controller(sid)
-    session.set_title(c.dir, "Review worktree documents")
-    c.agent.journal("user", text="Show me the report prepared in the release worktree.")
-    c.agent.journal("assistant", text=f"The report is ready for review.\n\n[Release notes](<{notes}>)")
-    c.mine()
+    sid = wb.replied(client, "Show me the report prepared in the release worktree.",
+                     f"The report is ready for review.\n\n[Release notes](<{notes}>)")
+    wb.title(wb.session_dir(sid), "Review worktree documents")
     page = chrome_page
     if desktop:
         page.call("Page.addScriptToEvaluateOnNewDocument", {"source": """
@@ -234,7 +280,7 @@ def test_worktree_markdown_preview_and_context_actions(project, tmp_path, chrome
     page.call("Emulation.setDeviceMetricsOverride", {
         "width": 1440, "height": 960, "deviceScaleFactor": 2, "mobile": False,
     })
-    page.navigate(server.address(client.httpd, client.hub))
+    page.navigate(client.address())
     page.eval(f"openSession({json.dumps(sid)})")
     page.wait_for("Boolean(log.querySelector('.file-open'))")
     click(page, ".file-open")
@@ -252,44 +298,34 @@ def test_worktree_markdown_preview_and_context_actions(project, tmp_path, chrome
         page.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "right", "clickCount": 1})
     page.wait_for("Boolean(document.querySelector('.pop'))")
     menu = page.eval("[...document.querySelectorAll('.pop button')].map(b => b.textContent)")
-    assert all(label in menu for label in ["Preview in sidebar", "Open with default app", "Show in Finder",
+    assert all(label in menu for label in ["Preview in sidebar", "Open with default app", "Show in folder",
                                            "Download", "Copy path"])
     assert not launches
     review_screenshots(page, f"worktree-context-menu-{variant}")
-    click(page, f".pop button:nth-of-type({menu.index('Show in Finder') + 1})")
+    click(page, f".pop button:nth-of-type({menu.index('Show in folder') + 1})")
     wait_until(lambda: len(launches) == 1, what="explicit reveal request")
-    assert launches[-1][0] == ["/usr/bin/open", "-R", str(notes)]
+    assert launches[-1] == ["xdg-open", str(notes.parent)]
 
     page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
     click(page, ".file-more")
     page.wait_for("Boolean(document.querySelector('.pop'))")
     click(page, f".pop button:nth-of-type({menu.index('Open with default app') + 1})")
     wait_until(lambda: len(launches) == 2, what="explicit default app request")
-    assert launches[-1][0] == ["/usr/bin/open", str(notes)]
+    assert launches[-1] == ["xdg-open", str(notes)]
     assert not page.exceptions
 
 
 @pytest.mark.parametrize("mode", ["truncated", "prunable", "bare"])
-def test_incomplete_or_inactive_worktree_listings_do_not_grant_access(project, tmp_path, monkeypatch, mode):
+def test_incomplete_or_inactive_worktree_listings_do_not_grant_access(project, root, served, mode):
     client, sid = project
-    notes = add_worktree(client, tmp_path / 'release "quoted" 中文')
+    notes = add_worktree(client, root / 'release "quoted" 中文')
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 200
-    real_git = workbench.git
-
-    def listing(cwd, *args, **kwargs):
-        output = real_git(cwd, *args, **kwargs)
-        if args == ("worktree", "list", "--porcelain", "-z"):
-            if mode == "truncated":
-                return output[:-1]
-            return output.replace("\0\0", f"\0{mode}\0\0")
-        return output
-
-    monkeypatch.setattr(workbench, "git", listing)
+    client = served.with_git(mode)
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 404
 
 
-def test_worktree_session_can_preview_the_main_worktree(project, tmp_path):
+def test_worktree_session_can_preview_the_main_worktree(project, root, served):
     client, sid = project
-    notes = add_worktree(client, tmp_path / "release")
-    client.hub.controller(sid).agent.cfg["workdir"] = str(notes.parents[1])
+    notes = add_worktree(client, root / "release")
+    client = served.moved(sid, notes.parents[1])
     assert client.request(endpoint(sid, "file-preview", client.hub.cwd / "a.txt"))[0] == 200

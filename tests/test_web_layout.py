@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import json
 
-import test_web_e2e as e2e
-import test_workbench as wb
-from test_web_workbench import start
+import web_sessions as wb
+from web_page import press
+from web_sessions import start
 
-chrome_page = e2e.chrome_page
 client = wb.client
 
 
@@ -102,11 +101,11 @@ def test_menu_focus_is_quiet_for_pointer_and_visible_for_keyboard(client, chrome
             click_control(chrome_page, selector)
             chrome_page.wait_for("document.activeElement.matches('.pop')")
             assert focus_style()["outline"] == "none"
-            e2e._press(chrome_page, "ArrowDown", 40)
+            press(chrome_page, "ArrowDown", 40)
             assert chrome_page.eval("document.activeElement.matches('.pop [role=menuitem]:focus-visible')")
             assert focus_style()["outline"] == "none"
             assert focus_style()["background"] != "rgba(0, 0, 0, 0)"
-            e2e._press(chrome_page, "Escape", 27)
+            press(chrome_page, "Escape", 27)
             assert chrome_page.eval(f"document.activeElement === document.querySelector({json.dumps(selector)})")
             assert focus_style()["outline"] == "solid"
             assert focus_style()["color"] == neutral
@@ -256,7 +255,7 @@ def test_sidebar_search_and_inbox_are_reachable_without_project_tabs(client, chr
     start(chrome_page, client, sid)
     chrome_page.eval("$('quick').click()")
     chrome_page.wait_for("Boolean(document.querySelector('.palette-search'))")
-    e2e._press(chrome_page, "Escape", 27)
+    press(chrome_page, "Escape", 27)
     chrome_page.eval("$('inbox').click()")
     chrome_page.wait_for("Boolean(document.querySelector('.workbench[data-section=tasks]'))")
     assert chrome_page.eval("$('inbox').getAttribute('aria-current')") == "page"
@@ -296,7 +295,7 @@ def test_workspace_menu_retains_git_editor_scripts_and_panels(client, chrome_pag
     chrome_page.eval("document.querySelector('.git-options').click()")
     assert {"Fetch", "Pull", "Push", "Stash (including untracked)", "Pop stash"} <= set(chrome_page.eval(
         "[...document.querySelectorAll('.pop button')].map(b => b.textContent)"))
-    e2e._press(chrome_page, "Escape", 27)
+    press(chrome_page, "Escape", 27)
     chrome_page.eval("document.querySelector('.git-files input[type=checkbox]').click()")
     assert chrome_page.eval("document.querySelector('.git-selection').checkVisibility()")
     chrome_page.eval("document.querySelector('.git-selection button').click()")
@@ -335,7 +334,7 @@ def test_workspace_menu_retains_git_editor_scripts_and_panels(client, chrome_pag
     workspace_menu(chrome_page)
     assert "Git actions…" in chrome_page.eval("document.querySelector('.pop').textContent")
     assert "Commit" in chrome_page.eval("document.querySelector('.pop').textContent")
-    e2e._press(chrome_page, "Escape", 27)
+    press(chrome_page, "Escape", 27)
     assert chrome_page.eval("document.activeElement.matches('.workspace-menu')")
     assert wb.model_calls(client, sid) == 0
     assert not chrome_page.exceptions
@@ -377,7 +376,7 @@ def test_long_workspace_menu_and_script_editor_fit_small_windows(client, chrome_
                             "return m.scrollHeight > m.clientHeight && m.getBoundingClientRect().bottom <= innerHeight"
                             " && m.getBoundingClientRect().right <= innerWidth})()")
     chrome_page.wait_for("document.activeElement.matches('.pop')")
-    e2e._press(chrome_page, "ArrowUp", 38)
+    press(chrome_page, "ArrowUp", 38)
     assert chrome_page.eval("document.activeElement.textContent") == "Edit scripts…"
     press_enter(chrome_page)
     chrome_page.wait_for("Boolean(document.querySelector('dialog.scripts[open]'))")

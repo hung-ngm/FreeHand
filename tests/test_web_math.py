@@ -11,9 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from freehand import server
 
-MD = Path(server.__file__).parent / "web" / "md.js"
+MD = Path(__file__).resolve().parents[1] / "src" / "freehand" / "web" / "md.js"
 ICONS = MD.with_name("file-icons.js")     # loaded before md.js, as the page does
 
 
