@@ -3,18 +3,13 @@ from __future__ import annotations
 
 import json
 import sys
-import threading
 
 import pytest
 
-from freehand import session
-from freehand.runtime import copilot
-import test_web_e2e as e2e
-import test_workbench as wb
-from test_server import BinaryClient, Client
-from test_web_workbench import start
-
-chrome_page = e2e.chrome_page
+import home_files
+import web_sessions as wb
+from web_page import Web, executable
+from web_sessions import start
 
 ADAPTER = """#!{python}
 import json, os, sys, time
@@ -45,36 +40,18 @@ def adapter(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def client(adapter, tmp_path, request):
-    binary = request.config.getoption("--web-binary")
     (tmp_path / "project").mkdir(exist_ok=True)
-    session.set_trust(tmp_path / "project", True)
-    c = BinaryClient(tmp_path / "project", binary.resolve()) if binary else Client(tmp_path / "project")
+    home_files.set_trust(tmp_path / "project", True)
+    c = Web(tmp_path / "project", executable(request.config))
     yield c
     c.close()
 
 
-def test_copilot_device_login_adds_connection_in_browser(client, adapter, chrome_page, monkeypatch):
-    if isinstance(client, BinaryClient):
-        started_file, finish_file = adapter
-        started = lambda: [json.loads(line) for line in started_file.read_text().splitlines()] \
-            if started_file.exists() else []
-        finish = finish_file.touch
-    else:
-        done = threading.Event()
-        calls = []
-        started, finish = lambda: calls, done.set
-        monkeypatch.setattr(copilot, "available", lambda: True)
-
-        def invoke(operation, *, notify=None, timeout=300, data=None):
-            status = {"authenticated": True, "login": "octocat"}
-            if operation == "login":
-                calls.append(data)
-                notify({"login": {"url": "https://github.com/login/device", "code": "TEST-CODE"}})
-                assert done.wait(15)
-                copilot.remember(status)
-                return status
-            return {"status": status, "models": [{"slug": "test-model", "name": "Test"}]}
-        monkeypatch.setattr(copilot, "invoke", invoke)
+def test_copilot_device_login_adds_connection_in_browser(client, adapter, chrome_page):
+    started_file, finish_file = adapter
+    started = lambda: [json.loads(line) for line in started_file.read_text().splitlines()] \
+        if started_file.exists() else []
+    finish = finish_file.touch
     page = chrome_page
     start(page, client, wb.create(client))
     page.eval("window.open = () => null; void openSettings('account', 'copilot')")
@@ -101,7 +78,7 @@ def test_copilot_device_login_adds_connection_in_browser(client, adapter, chrome
     finally:
         finish()
     page.wait_for("[...document.querySelectorAll('.model-conn')].some(e => e.textContent.includes('GitHub Copilot'))")
-    assert session.read_settings()["provider"] == "copilot"
+    assert home_files.read_settings()["provider"] == "copilot"
     page.eval("[...document.querySelectorAll('button')].find(b => b.textContent === 'Add connection').click()")
     page.wait_for("Boolean(document.querySelector('.service-tile[data-service=chatgpt]'))")
     page.eval("document.querySelector('.service-tile[data-service=chatgpt]').click()")

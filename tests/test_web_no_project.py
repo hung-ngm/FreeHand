@@ -3,27 +3,37 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import threading
 
 import pytest
 
-import test_web_e2e as e2e
 from fakes import FakeResponses, call, say
-from freehand import server, session
-from repl_driver import wait_until
+import home_files
+from web_page import Web, executable, press, type_text
+from web_sessions import record, session_dir
 
-chrome_page = e2e.chrome_page
+MAX_LISTED = 60
 
 
-def test_no_project_browser_turn_navigation_and_restore(tmp_path, chrome_page, isolated_home):
+def made(web, folder=None):
+    if folder is not None:
+        home_files.set_trust(folder, True)
+    status, data = web.request("/api/sessions", {"project": None} if folder is None else {"cwd": str(folder)})
+    assert status == 200, data
+    return session_dir(data["id"])
+
+
+def flag(web, d, name):
+    assert web.request(f"/api/sessions/{d.name}/flag", {"name": name, "on": True})[0] == 200
+
+
+def test_no_project_browser_turn_navigation_and_restore(tmp_path, chrome_page, isolated_home, request):
     api = FakeResponses([[call("bash", 1, command="printf hello > hello.txt")], [say("Saved hello.txt.")],
                          [say("A second session.")]])
-    httpd, hub = server.make_server(tmp_path, 0)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    home_files.save_setting("session_titles", "off")
+    web = Web(tmp_path, executable(request.config))
     try:
-        session.save_setting("api_base", api.url)
-        chrome_page.navigate(server.address(httpd, hub))
+        home_files.save_setting("api_base", api.url)
+        chrome_page.navigate(web.address())
         chrome_page.wait_for("Boolean(view.overview)")
         assert chrome_page.eval("view.cwd") == str(tmp_path)
         assert chrome_page.eval("document.getElementById('conversations-heading').textContent") == "Conversations"
@@ -33,8 +43,8 @@ def test_no_project_browser_turn_navigation_and_restore(tmp_path, chrome_page, i
                              "document.querySelector('.welcome .where')?.textContent === 'Conversation'")
         assert chrome_page.eval("view.session") is None
         assert not (isolated_home / "workspaces").exists()
-        e2e._type(chrome_page, "Make hello.txt in this workspace")
-        e2e._press(chrome_page, "Enter", 13)
+        type_text(chrome_page, "Make hello.txt in this workspace")
+        press(chrome_page, "Enter", 13)
         chrome_page.wait_for("view.session !== null && !view.state.busy && "
                              "log.textContent.includes('Saved hello.txt.')")
         sid = chrome_page.eval("view.session")
@@ -47,7 +57,7 @@ def test_no_project_browser_turn_navigation_and_restore(tmp_path, chrome_page, i
         chrome_page.wait_for("Boolean(document.querySelector('#conversations .row.current'))")
         assert chrome_page.eval("document.querySelectorAll('#projects .row.current').length") == 0
         # File completion must use the active workspace, even though the selected project is null.
-        e2e._type(chrome_page, "@hel")
+        type_text(chrome_page, "@hel")
         chrome_page.wait_for("document.getElementById('popup').textContent.includes('hello.txt')")
         chrome_page.eval("document.getElementById('input').value = ''; hidePopup();")
         chrome_page.eval("document.getElementById('more').click()")
@@ -55,8 +65,8 @@ def test_no_project_browser_turn_navigation_and_restore(tmp_path, chrome_page, i
                          ".find(b => b.textContent === 'More actions…').click()")
         assert "Copy working directory" in chrome_page.eval("document.querySelector('.pop').textContent")
         chrome_page.eval("document.querySelector('.pop')?.remove(); clearSession();")
-        e2e._type(chrome_page, "Start another workspace")
-        e2e._press(chrome_page, "Enter", 13)
+        type_text(chrome_page, "Start another workspace")
+        press(chrome_page, "Enter", 13)
         chrome_page.wait_for("view.session !== null && !view.state.busy && "
                              "log.textContent.includes('A second session.')")
         assert chrome_page.eval("view.state.cwd") != str(workdir)
@@ -73,25 +83,21 @@ def test_no_project_browser_turn_navigation_and_restore(tmp_path, chrome_page, i
         assert chrome_page.eval("view.cwd") is None
         assert chrome_page.eval("view.overview.projects.some(p => p.path.includes('/workspaces/'))") is False
         assert not chrome_page.exceptions
-        assert all(not c.busy for c in hub.controllers.values())
     finally:
-        wait_until(lambda: all(not c.busy for c in hub.controllers.values()), what="browser turns finish")
-        httpd.shutdown()
-        httpd.server_close()
+        web.close()
         api.close()
 
 
 @pytest.mark.parametrize("saved", [None, "project"])
-def test_desktop_restores_selection_or_starts_with_no_project(tmp_path, chrome_page, saved):
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+def test_desktop_restores_selection_or_starts_with_no_project(tmp_path, chrome_page, saved, request):
+    web = Web(tmp_path, executable(request.config))
     try:
         folder = str(tmp_path) if saved else None
         chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {
             "source": "window.freehandDesktop = {rememberFolder() {}, "
                       f"lastFolder: async () => {json.dumps(folder)}}};",
         })
-        chrome_page.navigate(server.address(httpd, hub))
+        chrome_page.navigate(web.address())
         chrome_page.wait_for("Boolean(view.overview)")
         assert chrome_page.eval("view.cwd") == folder
         assert chrome_page.eval("document.getElementById('conversations-heading').textContent") == "Conversations"
@@ -104,34 +110,31 @@ def test_desktop_restores_selection_or_starts_with_no_project(tmp_path, chrome_p
         assert chrome_page.eval("view.cwd") is None
         assert not chrome_page.exceptions
     finally:
-        httpd.shutdown()
-        httpd.server_close()
+        web.close()
 
 
-def test_conversations_pagination_pins_archives_search_and_keyboard(tmp_path, chrome_page):
-    from test_no_project import record
-
+def test_conversations_pagination_pins_archives_search_and_keyboard(tmp_path, chrome_page, request):
     folder = tmp_path / "Atlas"
     folder.mkdir()
-    count = server.MAX_LISTED + 2
+    web = Web(folder, executable(request.config))
+    request.addfinalizer(web.close)
+    count = MAX_LISTED + 2
     loose = []
     for i in range(count):
-        d = session.create(None, interactive=True)
+        d = made(web)
         record(d, f"Shared conversation {i:02d}", i + 1)
         loose.append(d.name)
-    project = session.create(folder, interactive=True)
+    project = made(web, folder)
     record(project, "Shared project session", 3000)
-    archived = session.create(folder, interactive=True)
+    archived = made(web, folder)
     record(archived, "Project archive only", 3001)
-    httpd, hub = server.make_server(folder, 0)
-    hub.flag(archived.name, "archived", True)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    flag(web, archived, "archived")
     page = chrome_page
     pick = "[...document.querySelectorAll('.pop button')].find(b => b.textContent === %r).click()"
     menu = f"document.querySelector('[data-menu=\"session:{loose[0]}\"]').click()"
     rows = "document.querySelectorAll('#conversations .row')"
     try:
-        page.navigate(server.address(httpd, hub))
+        page.navigate(web.address())
         page.wait_for("Boolean(view.overview)")
         assert page.eval("[...document.querySelectorAll('#sessions > section:not([hidden]) > .side-head h2')]"
                          ".map(n => n.textContent)") == ["Conversations", "Projects"]
@@ -184,10 +187,10 @@ def test_conversations_pagination_pins_archives_search_and_keyboard(tmp_path, ch
         assert page.eval("document.querySelectorAll('#session-search .row .name')[1].textContent") \
             .startswith("Shared conversation")
         assert page.eval("document.querySelectorAll('#session-search .row.project').length") == 0
-        e2e._press(page, "ArrowDown", 40)
+        press(page, "ArrowDown", 40)
         assert page.eval("document.activeElement.closest('#session-search') !== null")
         assert page.eval("document.activeElement.querySelector('.name').textContent") == "Shared project session"
-        e2e._press(page, "Enter", 13)
+        press(page, "Enter", 13)
         page.wait_for(f"view.session === {project.name!r}")
         page.eval("search(false)")
         assert page.eval("!$('conversations').hidden && !$('projects').hidden && $('session-search').hidden")
@@ -195,9 +198,9 @@ def test_conversations_pagination_pins_archives_search_and_keyboard(tmp_path, ch
         page.eval("document.querySelector('#conversations .all').click()")
         assert page.eval(f"{rows}.length") == 6
         page.eval("document.querySelector('#conversations .row:last-of-type').focus()")
-        e2e._press(page, "ArrowDown", 40)
+        press(page, "ArrowDown", 40)
         assert page.eval("document.activeElement.closest('#projects') !== null")
-        e2e._press(page, "ArrowUp", 38)
+        press(page, "ArrowUp", 38)
         assert page.eval("document.activeElement.closest('#conversations') !== null")
         page.eval("search(true)")
         page.call("Input.insertText", {"text": "No project"})
@@ -207,31 +210,29 @@ def test_conversations_pagination_pins_archives_search_and_keyboard(tmp_path, ch
         assert page.eval("document.querySelector('#sessions .row .name').textContent").startswith("Shared conversation")
         assert not page.exceptions
     finally:
-        httpd.shutdown()
-        httpd.server_close()
+        web.close()
 
 
-def test_pinned_conversations_activity_and_sticky_section_headings(tmp_path, chrome_page, isolated_home):
-    from test_no_project import record
-
+def test_pinned_conversations_activity_and_sticky_section_headings(tmp_path, chrome_page, isolated_home, request):
     folders = [tmp_path / f"proj{i}" for i in range(8)]
-    made = {}
-    for i, folder in enumerate(folders):
+    for folder in folders:
         folder.mkdir()
+    web = Web(folders[0], executable(request.config))
+    request.addfinalizer(web.close)
+    talks = {}
+    for i, folder in enumerate(folders):
         for j in range(3):
-            d = session.create(folder, interactive=True)
+            d = made(web, folder)
             record(d, f"{folder.name} talk {j}", 10 * i + j + 1)
-            made[(i, j)] = d.name
+            talks[(i, j)] = d.name
     for i in range(6):
-        record(session.create(None, interactive=True), f"Loose {i}", 500 + i)
-    httpd, hub = server.make_server(folders[0], 0)
-    deep = made[(0, 0)]                                  # pinned in a project far down the list
-    hub.flag(deep, "pinned", True)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        record(made(web), f"Loose {i}", 500 + i)
+    deep = talks[(0, 0)]
+    flag(web, session_dir(deep), "pinned")
     page = chrome_page
     try:
         page.set_viewport(1200, 520)
-        page.navigate(server.address(httpd, hub))
+        page.navigate(web.address())
         page.wait_for("Boolean(view.overview) && !$('pinned').hidden")
         # once above both lists, with the name of its project, and still first in its project
         assert page.eval("[...document.querySelectorAll('#sessions > section:not([hidden]) > .side-head h2')]"
@@ -265,7 +266,7 @@ def test_pinned_conversations_activity_and_sticky_section_headings(tmp_path, chr
         assert page.eval("$('inbox').querySelector('.badge').hidden")
         assert page.eval("$('inbox').textContent.trim()") == "Activity"
         page.eval("view.overview.projects[0].sessions[1].busy = true; "
-                  f"seen[{made[(1, 2)]!r}] = 0; drawSessions()")
+                  f"seen[{talks[(1, 2)]!r}] = 0; drawSessions()")
         assert page.eval("$('inbox').querySelector('.badge').textContent") == "2"
         # one working, one unread: the whole trace takes the logo's colours, flowing along it, and a dot of them
         # breathes before the count; read at once, before the next refresh of the list replaces the flag set here
@@ -288,7 +289,7 @@ def test_pinned_conversations_activity_and_sticky_section_headings(tmp_path, chr
         plain = page.eval("$('inbox').classList.remove('unread'); " + colours)
         assert unread[:3] == plain[:3] and unread[2] == "rgba(0, 0, 0, 0)"
         assert unread[3] not in ("", "rgba(0, 0, 0, 0)") and unread[4] == "none" and plain[3] == "rgba(0, 0, 0, 0)"
-        page.eval(f"seen[{made[(1, 2)]!r}] = Date.now() / 1000 + 60; drawSessions()")
+        page.eval(f"seen[{talks[(1, 2)]!r}] = Date.now() / 1000 + 60; drawSessions()")
         assert not page.eval("$('inbox').classList.contains('unread') || $('inbox').classList.contains('live')")
         # unpinned, it leaves the section, which goes when it is empty
         page.eval(f"document.querySelector('#pinned [data-menu=\"session:{deep}\"]').click()")
@@ -296,5 +297,4 @@ def test_pinned_conversations_activity_and_sticky_section_headings(tmp_path, chr
         page.wait_for("$('pinned').hidden")
         assert not page.exceptions
     finally:
-        httpd.shutdown()
-        httpd.server_close()
+        web.close()

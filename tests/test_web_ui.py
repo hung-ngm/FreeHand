@@ -9,15 +9,16 @@ from urllib.parse import quote
 
 import pytest
 
-from freehand import server
-import test_web_e2e as e2e
-import test_web_files as files
 from test_web_math import markdown
 import test_web_timeline as timeline
+import web_sessions as wb
+from web_page import press
 
-client = files.client
+WEB = Path(__file__).resolve().parents[1] / "src" / "freehand" / "web"
+TEXT_PREVIEW_MAX = 2_000_000
+
+client = wb.client
 page = timeline.page
-chrome_page = e2e.chrome_page
 
 
 @pytest.mark.parametrize("name,kind,icon", [
@@ -30,7 +31,7 @@ def test_local_link_type_icons_are_escaped_local_svg(name, kind, icon):
     html = markdown(f"[document]({name})")
     assert f'class="i file-type type-{kind} fi-{icon}"' in html and 'aria-hidden="true"' in html
     assert "style=" not in html                       # the page's CSP allows no style attribute
-    css = (Path(server.__file__).parent / "web" / "file-icons.css").read_text()
+    css = (WEB / "file-icons.css").read_text()
     assert f".fi-{icon} {{ --fi-light: #" in css
     assert '<svg' in html and 'data-file=' in html
     assert 'src=' not in html
@@ -53,7 +54,7 @@ def test_preview_is_readonly_capped_authenticated_and_root_restricted(client):
     assert "sandbox" in headers["Content-Security-Policy"]
     (client.hub.cwd / "binary.bin").write_bytes(b"abc\x00\xff")
     assert client.request(prefix + "binary.bin")[0] == 415
-    (client.hub.cwd / "large.txt").write_bytes(b"x" * (server.TEXT_PREVIEW_MAX + 1))
+    (client.hub.cwd / "large.txt").write_bytes(b"x" * (TEXT_PREVIEW_MAX + 1))
     assert client.request(prefix + "large.txt")[0] == 413
     (client.hub.cwd / "escape.txt").symlink_to("/etc/hosts")
     for path in ("escape.txt", "/etc/hosts", "missing.txt", "file://remote/etc/hosts", "", "%00"):
@@ -131,7 +132,7 @@ def test_preview_tabs_markdown_source_html_and_stale_requests(client, chrome_pag
     sid = client.request("/api/sessions", {})[1]["id"]
     (client.hub.cwd / "readme.md").write_text("# Hello\n\n[file](source.html)")
     (client.hub.cwd / "source.html").write_text('<script>window.pwned=true</script>')
-    page.navigate(server.address(client.httpd, client.hub))
+    page.navigate(client.address())
     page.eval(f"openSession({json.dumps(sid)})")
     page.eval(f"previewFile({json.dumps(sid)}, 'readme.md')")
     page.wait_for("document.querySelector('.preview-markdown h1')?.textContent === 'Hello'")
@@ -205,12 +206,12 @@ def test_palette_keyboard_groups_search_race_and_no_model_command(page):
               "queries[0].resolve({hits:[{id:'one',title:'Stale result'}],projects:[]})")
     page.wait_for("document.querySelector('.palette-results').textContent.includes('Second result')")
     assert not page.eval("document.querySelector('.palette-results').textContent.includes('Stale result')")
-    e2e._press(page, "Escape", 27)
+    press(page, "Escape", 27)
     assert not page.eval("dialog.open")
     page.eval("api=realApi; commandPalette()")
     page.wait_for("document.activeElement.classList.contains('palette-search')")
     page.eval("document.activeElement.value='/new'; document.activeElement.dispatchEvent(new Event('input'))")
-    e2e._press(page, "Enter", 13)
+    press(page, "Enter", 13)
     assert not page.eval("dialog.open")
     assert page.eval("view.session") is None  # /new uses the existing UI action; nothing is sent to a model
 
@@ -391,7 +392,7 @@ def test_switcher_does_not_offer_no_project_as_a_project(page):
     page.wait_for("document.activeElement.matches('.palette-search')")
     page.eval("document.activeElement.value='New conversation'; "
               "document.activeElement.dispatchEvent(new Event('input'))")
-    e2e._press(page, "Enter", 13)
+    press(page, "Enter", 13)
     page.wait_for("!dialog.open && view.cwd === null && view.session === null")
     assert page.eval("$('conversations').hidden")         # no heading over an empty list
     assert page.eval("document.querySelector('#projects .none').textContent") == "No projects yet"
@@ -433,6 +434,6 @@ def test_streamed_text_blocks_share_markdown_fences(page, motion):
 def test_welcome_tagline_is_valid_svg():
     from xml.etree import ElementTree
 
-    root = ElementTree.parse(server.WEB / "welcome-tagline.svg").getroot()
+    root = ElementTree.parse(WEB / "welcome-tagline.svg").getroot()
     assert root.tag == "{http://www.w3.org/2000/svg}svg"
     assert root.get("viewBox")

@@ -1,48 +1,19 @@
 """Reply links use the session's cwd and open only after a click. Native launchers are always mocked."""
 from __future__ import annotations
 
-from pathlib import Path
+import json
 from html import escape
-import subprocess
-import threading
-from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
 
-from freehand import server, session
-from repl_driver import wait_until
-from test_server import Client
+import home_files
+import web_sessions as wb
+from fakes import FakeResponses, say
 from test_web_math import markdown
-import test_web_e2e as e2e
+from web_page import Web, executable, wait_until
 
-chrome_page = e2e.chrome_page
-
-
-@pytest.fixture()
-def client(tmp_path):
-    c = Client(tmp_path / "project")
-    session.set_trust(c.hub.cwd, True)
-    try:
-        yield c
-    finally:
-        c.close()
-
-
-@pytest.fixture()
-def launches(monkeypatch):
-    calls = []
-    real_run = subprocess.run
-
-    def run(args, **kwargs):
-        if args[0] in ("/usr/bin/open", "xdg-open", "explorer.exe"):
-            calls.append((args, kwargs))
-            return subprocess.CompletedProcess(args, 0)
-        return real_run(args, **kwargs)
-
-    monkeypatch.setattr(server.subprocess, "run", run)
-    monkeypatch.setattr(server, "sys", SimpleNamespace(platform="darwin"))
-    return calls
+client, launches = wb.client, wb.launches
 
 
 @pytest.mark.parametrize("destination", [
@@ -195,18 +166,15 @@ def test_bare_urls_do_not_swallow_adjacent_inline_markup_or_nest_links():
 
 
 @pytest.mark.parametrize("no_project", [False, True])
-def test_files_resolve_against_current_workdir_and_survive_reload(client, tmp_path, no_project):
-    sid = client.request("/api/sessions", {"project": None} if no_project else {})[1]["id"]
-    c = client.hub.controller(sid)
-    cwd = Path(c.agent.cfg["workdir"])
+def test_files_resolve_against_current_workdir_and_survive_reload(client, tmp_path, request, no_project):
+    sid = wb.create(client, no_project)
+    cwd = wb.session_cwd(sid)
     name = "图 (7 pages) & '中文'.pdf"
     file = cwd / name
     file.write_bytes(b"%PDF-1.4\nexample")
     for raw in (name, quote(name), str(file), file.as_uri()):
         status, info = client.request(f"/api/sessions/{sid}/file-info?path=" + quote(raw, safe=""))
         assert status == 200 and info["path"] == str(file.resolve()) and info["can_open"]
-    # Nothing here depends on a live conversation/controller (old saved replies work, too).
-    client.hub.controllers.pop(sid)
     headers, body = client.raw(f"/api/sessions/{sid}/download?path=" + quote(name))
     assert body == file.read_bytes()
     assert headers["Content-Type"] == "application/octet-stream"
@@ -214,12 +182,17 @@ def test_files_resolve_against_current_workdir_and_survive_reload(client, tmp_pa
     assert "filename*=UTF-8''" + quote(name, safe="") in headers["Content-Disposition"]
     assert "sandbox" in headers["Content-Security-Policy"] and headers["X-Content-Type-Options"] == "nosniff"
     assert headers["Cache-Control"] == "no-store"
-    # Edited session workdir wins over metadata cwd.
     other = tmp_path / "changed-cwd"
     other.mkdir()
     (other / name).write_bytes(b"different file")
-    client.hub.controller(sid).agent.cfg["workdir"] = str(other)
-    assert client.raw(f"/api/sessions/{sid}/download?path=" + quote(name))[1] == b"different file"
+    config = wb.session_dir(sid) / "config.json"
+    home_files.write_json(config, {**json.loads(config.read_text()), "workdir": str(other)})
+    client.close()
+    later = Web(client.hub.cwd, executable(request.config))
+    try:
+        assert later.raw(f"/api/sessions/{sid}/download?path=" + quote(name))[1] == b"different file"
+    finally:
+        later.close()
 
 
 def test_invalid_missing_outside_and_symlink_paths_are_refused(client, launches):
@@ -237,7 +210,7 @@ def test_invalid_missing_outside_and_symlink_paths_are_refused(client, launches)
 
 
 def test_native_actions_are_authenticated_post_only_and_use_argv(client, launches):
-    sid = client.request("/api/sessions", {})[1]["id"]
+    sid = wb.create(client)
     file = client.hub.cwd / "a ; $(touch nope) '中文'.pdf"
     file.write_bytes(b"%PDF-1.4")
     endpoint = f"/api/sessions/{sid}/file-action"
@@ -248,17 +221,15 @@ def test_native_actions_are_authenticated_post_only_and_use_argv(client, launche
     client.request(f"/api/sessions/{sid}/file-info?path=" + quote(file.name))
     client.raw(f"/api/sessions/{sid}/download?path=" + quote(file.name))
     assert not launches
-    for action, extra in [("open", []), ("preview", ["-a", "Preview"]), ("reveal", ["-R"])]:
+    for action, target in [("open", file), ("reveal", file.parent)]:
         assert client.request(endpoint, {**body, "action": action}) == (200, {"ok": True})
-        args, kwargs = launches[-1]
-        assert args == ["/usr/bin/open", *extra, str(file)]
-        assert not kwargs.get("shell") and kwargs["timeout"] == 10
+        assert launches[-1] == ["xdg-open", str(target)]
     assert client.request(endpoint, {**body, "action": "run"})[0] == 400
-    assert len(launches) == 3
+    assert len(launches) == 2 and not (client.hub.cwd / "nope").exists()
 
 
-def test_programs_cannot_be_opened_and_html_downloads_cannot_execute(client, launches, monkeypatch):
-    sid = client.request("/api/sessions", {})[1]["id"]
+def test_programs_cannot_be_opened_and_html_downloads_cannot_execute(client, launches):
+    sid = wb.create(client)
     at = f"/api/sessions/{sid}"
     for name in ("run.sh", "run.command", "evil.app", "evil.desktop", "evil.html", "macro.docm", "exec.pdf"):
         path = client.hub.cwd / name
@@ -275,49 +246,45 @@ def test_programs_cannot_be_opened_and_html_downloads_cannot_execute(client, lau
         assert "default-src 'none'" in headers["Content-Security-Policy"]
     assert not launches
     assert client.request(at + "/file-action", {"path": "run.sh", "action": "reveal"})[0] == 200
-    monkeypatch.setattr(server, "DOWNLOAD_MAX", 1)
-    assert client.request(at + "/download?path=evil.html")[0] == 413
+    with open(client.hub.cwd / "large.html", "wb") as large:
+        large.truncate(100_000_001)
+    assert client.request(at + "/download?path=large.html")[0] == 413
 
 
-def test_native_failures_and_linux_fallback(client, launches, monkeypatch):
-    sid = client.request("/api/sessions", {})[1]["id"]
+def test_native_failures_and_linux_fallback(client, launches):
+    sid = wb.create(client)
     file = client.hub.cwd / "review.pdf"
     file.touch()
     at = f"/api/sessions/{sid}/file-action"
-    monkeypatch.setattr(server, "sys", SimpleNamespace(platform="linux"))
     assert client.request(at, {"path": file.name, "action": "open"})[0] == 200
-    assert launches[-1][0] == ["xdg-open", str(file)]
+    assert launches[-1] == ["xdg-open", str(file)]
     assert client.request(at, {"path": file.name, "action": "reveal"})[0] == 200
-    assert launches[-1][0] == ["xdg-open", str(file.parent)]
+    assert launches[-1] == ["xdg-open", str(file.parent)]
     assert client.request(at, {"path": file.name, "action": "preview"})[0] == 415
-    for error in (OSError("no opener"), subprocess.TimeoutExpired("xdg-open", 10)):
-        def fail(*args, **kwargs):
-            raise error
-        monkeypatch.setattr(server.subprocess, "run", fail)
-        assert client.request(at, {"path": file.name, "action": "open"})[0] == 409
-    monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1))
+    launches.exit_with(1)
     assert client.request(at, {"path": file.name, "action": "open"})[0] == 409
 
 
 @pytest.mark.parametrize("desktop", [False, True])
-def test_file_links_in_saved_and_streaming_replies(chrome_page, tmp_path, launches, desktop):
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+def test_file_links_in_saved_and_streaming_replies(client, chrome_page, tmp_path, launches, desktop):
+    model = FakeResponses([[say("先看效果：\n- [中文评审稿（7页）](<评审稿 (7 pages).pdf>)")]])
     try:
-        c = hub.create(None)
-        (c.cwd / "评审稿 (7 pages).pdf").write_bytes(b"%PDF-1.4")
-        raw = "先看效果：\n- [中文评审稿（7页）](<评审稿 (7 pages).pdf>)"
-        c.agent.journal("user", text="Review this document")
-        c.agent.journal("assistant", text=raw)
-        c.mine()  # Fixture setup is not an external edit that should redraw the page during a click.
+        home_files.save_setting("api_base", model.url)
+        sid = wb.create(client, True)
+        cwd = wb.session_cwd(sid)
+        (cwd / "评审稿 (7 pages).pdf").write_bytes(b"%PDF-1.4")
+        sent = client.request(f"/api/sessions/{sid}/message", {"text": "Review this document", "mode": "steer"})
+        assert sent[0] == 200
+        wait_until(lambda: client.request(f"/api/sessions/{sid}")[1]["history"][-1:] != []
+                   and not client.request(f"/api/sessions/{sid}")[1]["state"]["busy"], what="the reply")
         if desktop:
             chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {"source": """
                 window.freehandDesktop = {platform: 'darwin', lastFolder: async () => null,
                   rememberFolder: () => {}, onCommand: () => {}, attention: () => {}};
             """})
-        chrome_page.navigate(server.address(httpd, hub))
+        chrome_page.navigate(client.address())
         chrome_page.wait_for("Boolean(view.overview)")
-        chrome_page.eval(f"openSession({c.dir.name!r})")
+        chrome_page.eval(f"openSession({sid!r})")
         chrome_page.wait_for("Boolean(log.querySelector('.file-open'))")
         assert chrome_page.eval("view.cwd") is None
         assert not launches
@@ -329,22 +296,20 @@ def test_file_links_in_saved_and_streaming_replies(chrome_page, tmp_path, launch
         chrome_page.eval("[...document.querySelectorAll('.pop button')]"
                          ".find(b => b.textContent === 'Open with default app').click()")
         wait_until(lambda: len(launches) == 1, what="explicit default application request")
-        assert launches[-1][0] == ["/usr/bin/open", str(c.cwd / "评审稿 (7 pages).pdf")]
+        assert launches[-1] == ["xdg-open", str(cwd / "评审稿 (7 pages).pdf")]
         chrome_page.eval("log.querySelector('.file-more').click()")
         chrome_page.wait_for("Boolean(document.querySelector('.pop'))")
         menu = chrome_page.eval("document.querySelector('.pop').textContent")
-        assert all(label in menu for label in ["Open in Preview", "Show in Finder", "Download", "Copy path"])
-        chrome_page.eval("[...document.querySelectorAll('.pop button')].find(b => b.textContent === 'Open in Preview')"
-                         ".click()")
-        wait_until(lambda: len(launches) == 2, what="Preview request")
-        assert launches[-1][0][1:3] == ["-a", "Preview"]
+        assert all(label in menu for label in ["Show in folder", "Download", "Copy path"])
+        assert "Open in Preview" not in menu
+        chrome_page.eval("document.querySelector('.pop').remove()")
         chrome_page.eval("log.querySelector('.file-open').dispatchEvent(new MouseEvent('contextmenu', "
                          "{bubbles: true, cancelable: true}))")
         chrome_page.wait_for("Boolean(document.querySelector('.pop'))")
-        chrome_page.eval("[...document.querySelectorAll('.pop button')].find(b => b.textContent === 'Show in Finder')"
+        chrome_page.eval("[...document.querySelectorAll('.pop button')].find(b => b.textContent === 'Show in folder')"
                          ".click()")
-        wait_until(lambda: len(launches) == 3, what="Finder request")
-        assert launches[-1][0][1] == "-R"
+        wait_until(lambda: len(launches) == 2, what="Show in folder request")
+        assert launches[-1] == ["xdg-open", str(cwd)]
         downloads = tmp_path / "downloads"
         downloads.mkdir()
         chrome_page.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(downloads)})
@@ -362,7 +327,7 @@ def test_file_links_in_saved_and_streaming_replies(chrome_page, tmp_path, launch
         chrome_page.wait_for("Boolean(document.querySelector('.pop'))")
         chrome_page.eval("[...document.querySelectorAll('.pop button')].find(b => b.textContent === 'Copy path')"
                          ".click()")
-        assert chrome_page.eval("window.copiedPath") == str(c.cwd / "评审稿 (7 pages).pdf")
+        assert chrome_page.eval("window.copiedPath") == str(cwd / "评审稿 (7 pages).pdf")
         # Event delegation also handles DOM replaced during streaming, without attaching listeners to each link.
         chrome_page.eval("(() => { const n = log.querySelector('.say'); "
                          "view.text = paced(n, (raw) => renderMarkdown(n, raw), () => {}); "
@@ -381,42 +346,30 @@ def test_file_links_in_saved_and_streaming_replies(chrome_page, tmp_path, launch
         chrome_page.call("Page.reload")
         chrome_page.wait_for("!window.beforeReload && Boolean(document.querySelector('.file-open'))")
         assert chrome_page.eval("document.querySelector('.file-open').textContent") == "中文评审稿（7页）"
-        (c.cwd / "评审稿 (7 pages).pdf").unlink()
+        (cwd / "评审稿 (7 pages).pdf").unlink()
         chrome_page.eval("log.querySelector('.file-open').click()")
         chrome_page.wait_for("document.querySelector('.preview-error')?.textContent.includes('no longer exists')")
         assert not chrome_page.exceptions
     finally:
-        httpd.shutdown()
-        httpd.server_close()
+        model.close()
 
 
-def test_a_site_icon_that_fails_becomes_the_globe_and_stays_one(chrome_page, tmp_path):
-    httpd, hub = server.make_server(tmp_path, 0)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    try:
-        chrome_page.navigate(server.address(httpd, hub))
-        chrome_page.wait_for("typeof markdown === 'function' && typeof faviconFailed === 'object'")
-        # an image that cannot decode stands in for an offline or blocked icon service
-        chrome_page.eval("""(() => {
-          const box = document.createElement('div'); box.id = 'favicon-box';
-          box.innerHTML = markdown('[docs](https://pypi.org/a)');
-          document.body.append(box);
-          box.querySelector('img.web-favicon').src = 'data:image/png;base64,AAAA';
-        })()""")
-        chrome_page.wait_for("Boolean(document.querySelector('#favicon-box svg.web-icon'))")
-        assert chrome_page.eval("document.querySelector('#favicon-box img') === null")
-        assert chrome_page.eval("faviconFailed.has('pypi.org') && !markdown('[r](https://pypi.org/b)')"
-                                ".includes('<img')")
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_a_site_icon_that_fails_becomes_the_globe_and_stays_one(client, chrome_page):
+    chrome_page.navigate(client.address())
+    chrome_page.wait_for("typeof markdown === 'function' && typeof faviconFailed === 'object'")
+    chrome_page.eval("""(() => {
+      const box = document.createElement('div'); box.id = 'favicon-box';
+      box.innerHTML = markdown('[docs](https://pypi.org/a)');
+      document.body.append(box);
+      box.querySelector('img.web-favicon').src = 'data:image/png;base64,AAAA';
+    })()""")
+    chrome_page.wait_for("Boolean(document.querySelector('#favicon-box svg.web-icon'))")
+    assert chrome_page.eval("document.querySelector('#favicon-box img') === null")
+    assert chrome_page.eval("faviconFailed.has('pypi.org') && !markdown('[r](https://pypi.org/b)')"
+                            ".includes('<img')")
 
 
-def test_the_page_may_load_site_icons_and_nothing_else_remote(tmp_path):
-    c = Client(tmp_path / "project")
-    try:
-        policy = c.raw("/")[0]["Content-Security-Policy"]
-    finally:
-        c.close()
+def test_the_page_may_load_site_icons_and_nothing_else_remote(client):
+    policy = client.raw("/")[0]["Content-Security-Policy"]
     assert "img-src 'self' data: blob: https://www.google.com https://*.gstatic.com;" in policy
     assert "default-src 'self';" in policy

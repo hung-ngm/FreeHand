@@ -4,20 +4,15 @@ from __future__ import annotations
 import pytest
 
 from browser_ui import click
-from test_rewind_preview import conversation, message, project as project_fixture
-from test_web_workbench import start
-import test_web_e2e as e2e
+from fakes import call
+import web_sessions as wb
+from web_sessions import ask, start
 
-project = project_fixture
-chrome_page = e2e.chrome_page
+project, model = wb.client, wb.model
 
 
-def finish(c, commit, *, journal=True):
-    changes = c.snaps.diff(commit, max_chars=0)
-    c.snaps.finish(commit, changes['to'])
-    if journal:
-        c.agent.journal('changes', files=changes['files'], commit=commit, to=changes['to'])
-        c.mine()  # Fixture setup is not an external edit that should redraw the page during a click.
+def writes(name, n):
+    return [call('bash', n, command=f"printf '{name.split('.')[0]}\\n' > {name}")], 'Done.'
 
 
 def old_service(page):
@@ -38,16 +33,13 @@ def open_rewind(page, n):
 
 
 @pytest.mark.parametrize('selected', [0, 1])
-def test_old_service_previews_the_selected_checkpoint_and_rewinds_real_files(project, chrome_page, selected):
-    c = conversation(project)
-    first = message(c, 'First message')
-    (c.cwd / 'first.txt').write_text('first\n')
-    finish(c, first)
-    second = message(c, 'Second message')
-    (c.cwd / 'second.txt').write_text('second\n')
-    finish(c, second)
-    (c.cwd / 'personal.txt').write_text('not owned by the conversation\n')
-    start(chrome_page, project, c.dir.name)
+def test_old_service_previews_the_selected_checkpoint_and_rewinds_real_files(project, model, chrome_page, selected):
+    sid, cwd = wb.create(project), project.hub.cwd
+    ask(project, model, sid, 'First message', *writes('first.txt', 1))
+    ask(project, model, sid, 'Second message', *writes('second.txt', 2))
+    asked = len(model.requests)
+    (cwd / 'personal.txt').write_text('not owned by the conversation\n')
+    start(chrome_page, project, sid)
     old_service(chrome_page)
     open_rewind(chrome_page, selected)
     paths = chrome_page.eval("[...dialog.querySelectorAll('.rewind-file .file-name')].map(n=>n.textContent)")
@@ -57,20 +49,18 @@ def test_old_service_previews_the_selected_checkpoint_and_rewinds_real_files(pro
     assert chrome_page.eval("previewRequests.some(path=>path.includes('/changes?commit='))")
     click(chrome_page, '.rewind-confirm')
     chrome_page.wait_for("!dialog.open && input.value.includes('message')")
-    assert not (c.cwd / 'second.txt').exists()
-    assert (c.cwd / 'first.txt').exists() == (selected == 1)
-    assert (c.cwd / 'personal.txt').read_text() == 'not owned by the conversation\n'
-    assert c.agent.meta['model_calls'] == 0 and not chrome_page.exceptions
+    assert not (cwd / 'second.txt').exists()
+    assert (cwd / 'first.txt').exists() == (selected == 1)
+    assert (cwd / 'personal.txt').read_text() == 'not owned by the conversation\n'
+    assert len(model.requests) == asked and not chrome_page.exceptions
 
 
-def test_old_service_does_not_substitute_the_latest_checkpoint_for_an_unrecorded_earlier_one(project, chrome_page):
-    c = conversation(project)
-    first = message(c, 'First, no file changes')
-    finish(c, first, journal=False)
-    second = message(c, 'Second, changed files')
-    (c.cwd / 'second.txt').write_text('second\n')
-    finish(c, second)
-    start(chrome_page, project, c.dir.name)
+def test_old_service_does_not_substitute_the_latest_checkpoint_for_an_unrecorded_earlier_one(
+        project, model, chrome_page):
+    sid, cwd = wb.create(project), project.hub.cwd
+    ask(project, model, sid, 'First, no file changes', 'Nothing to change.')
+    ask(project, model, sid, 'Second, changed files', *writes('second.txt', 1))
+    start(chrome_page, project, sid)
     old_service(chrome_page)
     open_rewind(chrome_page, 0)
     assert chrome_page.eval("dialog.querySelector('[name=revert-files]').checked && "
@@ -81,15 +71,14 @@ def test_old_service_does_not_substitute_the_latest_checkpoint_for_an_unrecorded
                             "!previewRequests.some(path=>path.includes('/changes?commit='))")
     click(chrome_page, '.rewind-confirm')
     chrome_page.wait_for("!dialog.open && input.value.includes('First')")
-    assert not (c.cwd / 'second.txt').exists()
+    assert not (cwd / 'second.txt').exists()
     assert not chrome_page.exceptions
 
 
-def test_old_service_no_changes_is_not_reported_as_a_preview_failure(project, chrome_page):
-    c = conversation(project)
-    commit = message(c, 'No changes')
-    finish(c, commit, journal=False)
-    start(chrome_page, project, c.dir.name)
+def test_old_service_no_changes_is_not_reported_as_a_preview_failure(project, model, chrome_page):
+    sid = wb.create(project)
+    ask(project, model, sid, 'No changes', 'Nothing to change.')
+    start(chrome_page, project, sid)
     old_service(chrome_page)
     open_rewind(chrome_page, 0)
     assert chrome_page.eval("dialog.textContent.includes('No file changes to revert.')")

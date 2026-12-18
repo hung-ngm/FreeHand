@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import subprocess
 import time
-from urllib.parse import quote
 
 import pytest
 
@@ -14,6 +12,7 @@ from freehand.runtime import auth
 from freehand.snapshots import SnapshotError
 from repl_driver import wait_until
 from test_server import BinaryClient, Client
+from web_sessions import create, get, git, post, record
 
 
 @pytest.fixture()
@@ -26,12 +25,6 @@ def client(tmp_path, request):
     c.close()
 
 
-def create(client, no_project=False):
-    status, data = client.request("/api/sessions", {"project": None} if no_project else {})
-    assert status == 200, data
-    return data["id"]
-
-
 def model_calls(client, sid):
     if isinstance(client, BinaryClient):
         try:
@@ -40,22 +33,6 @@ def model_calls(client, sid):
             return 0
         return meta.get("model_calls", 0)
     return client.hub.controller(sid).agent.meta["model_calls"]
-
-
-def get(client, action, sid=None, **data):
-    args = {**({"session": sid} if sid else {}), **data}
-    query = "&".join(f"{key}={quote(str(value))}" for key, value in args.items())
-    return client.request(f"/api/workbench/{action}?{query}")
-
-
-def post(client, route, sid=None, **data):
-    return client.request(f"/api/workbench/{route}", {"session": sid, **data})
-
-
-def git(cwd, *args):
-    return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                           "-c", "commit.gpgsign=false", *args], cwd=cwd, capture_output=True,
-                          text=True, check=True).stdout
 
 
 def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path):
@@ -349,7 +326,6 @@ def test_editor_argv_and_busy_folder_writes(client, monkeypatch):
 
 
 def test_app_inbox_keeps_outcomes_and_usage_is_local(client):
-    from test_no_project import record
     sid = create(client, True)
     c = client.hub.controller(sid)
     record(c.dir, "Failed task", 1)

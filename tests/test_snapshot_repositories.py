@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from freehand.snapshots import SnapshotError, Snapshots
+from web_sessions import contents
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -35,10 +36,6 @@ def advance(path: Path) -> None:
 
 def finish(snaps: Snapshots, commit: str) -> None:
     snaps.finish(commit, snaps.diff(commit, max_chars=0)["to"])
-
-
-def contents(path: Path) -> dict[str, bytes]:
-    return {str(p.relative_to(path)): p.read_bytes() for p in path.rglob("*") if p.is_file()}
 
 
 @pytest.fixture
