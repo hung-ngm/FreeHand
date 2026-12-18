@@ -1158,6 +1158,10 @@ pseudo-terminal checks only the executable; neither imports the Python harness.
 
 ### 34c: The browser suite against the executable
 
+Split by test file into 34c, 34c2, 34c3 and 34c4, because the browser suite (about 460 tests in 46 files) does not
+fit one context window. Instructions 1 to 3 below hold for all four; each part moves the files it names and is green
+on its own, and 34c4 turns on instruction 3.
+
 - [ ] Done
 
 **Delivers:** every kept real-browser test runs against `build/freehand web` and imports nothing from `freehand`.
@@ -1172,13 +1176,76 @@ pseudo-terminal checks only the executable; neither imports the Python harness.
    instead. A test of server internals with no page in it is covered by its TypeScript twin; delete it here and name
    it in the commit message.
 3. Run the whole browser suite with `--web-binary build/freehand` in CI.
-4. If this does not fit one context window, split it by test file into 34c, 34c2, and so on, editing this plan
-   first.
 
 **Verify**
 
 - [ ] `uv run pytest -q --suite=browser --require-browser --web-binary build/freehand` passes with the Python harness
       modules moved away.
+
+#### 34c: The shared page fixture and the files that use it
+
+- [ ] Done
+
+**Delivers:** `tests/web_page.py` (Chrome over the DevTools Protocol, `freehand web` from the executable kept off
+the network, no `freehand` import), the `page` fixture of `test_web_timeline.py` on the executable, and these files
+on it with no `freehand` import: `test_web_timeline`, `test_web_tool_titles`, `test_web_math_ui`, `test_web_toasts`,
+`test_web_images`, `test_web_polish`, `test_web_suggestions`, `test_web_no_reasoning`, `test_web_progress`,
+`test_web_feel`, `test_web_composer`, `test_web_streamed_images`, `test_browser_driver`, `test_browser_harness`.
+`test_web_dialogs`, `test_web_ui` and `test_web_retry` use the fixture and pass on the executable; their remaining
+imports move in 34c2 and 34c4.
+
+**Verify**
+
+- [ ] The files above pass with `--require-browser` and import nothing from `freehand`, directly or through another
+      test module.
+
+#### 34c2: The workbench and project files
+
+- [ ] Done
+
+**Blocked by:** 34c.
+
+**Delivers:** the `client` fixture of `test_workbench.py` on `web_page.Web`, and `test_web_daily`,
+`test_web_workbench`, `test_web_layout`, `test_web_interactions`, `test_web_notices`, `test_web_dialogs`,
+`test_web_ui`, `test_web_files`, `test_web_preview`, `test_web_file_review`, `test_worktree_files`,
+`test_web_branch_picker`, `test_web_usage`, `test_desktop_service_ui`, `test_web_rewind_compatibility`,
+`test_web_snapshot_repositories`, `test_web_no_project` and `test_web_copilot` on the executable with no `freehand`
+import. The helpers they take from core test modules (`test_no_project.record`, `test_gitflow.repo`,
+`test_rewind_preview`, `test_snapshot_repositories.contents`) move to test-side modules.
+
+**Verify**
+
+- [ ] The files above pass with `--require-browser` and import nothing from `freehand`.
+
+#### 34c3: The model and connection files
+
+- [ ] Done
+
+**Blocked by:** 34c2.
+
+**Delivers:** `test_web_model_picker`, `test_web_model_picker_groups`, `test_web_model_settings`,
+`test_web_saved_model_lists`, `test_web_model_metadata`, `test_web_connection_checks` and `test_web_service_tier` on
+the executable with no `freehand` import: the model lists come from a scripted `/models` endpoint instead of a
+patched `freehand.ui._fetch_models`, and the connections are saved through `/api/workbench/connection`. These are
+most of the tests that fail on the executable today (about 70 of the 82).
+
+**Verify**
+
+- [ ] The files above pass with `--require-browser` and import nothing from `freehand`.
+
+#### 34c4: The end-to-end files, and the suite on the executable in CI
+
+- [ ] Done
+
+**Blocked by:** 34c3.
+
+**Delivers:** `test_web_e2e`, `test_web_e2e_more`, `test_web_attachments`, `test_web_sent_files`,
+`test_large_attachments`, `test_desktop_notice_page` and `test_web_retry` on the executable with no `freehand`
+import (no `server.make_server`, no hub or controller reads), and instruction 3.
+
+**Verify**
+
+- [ ] The browser jobs in CI run `--web-binary build/freehand`, and the 34c Verify item holds.
 
 ### 34d: Removal of the Python harness
 
@@ -1186,7 +1253,7 @@ pseudo-terminal checks only the executable; neither imports the Python harness.
 
 **Delivers:** the repository contains no Python harness; the Python project holds only what the kept tests need.
 
-**Blocked by:** 34c.
+**Blocked by:** 34c4.
 
 **Instructions**
 
@@ -1277,8 +1344,11 @@ pseudo-terminal checks only the executable; neither imports the Python harness.
 | 34 | Release pipeline, install script, and removal of the Python harness | 26, 29, 30, 31, 32d2, 33 |
 | 34a | Release pipeline and install script | 26, 29, 30, 31, 32d2, 33 |
 | 34b | Conformance and pseudo-terminal checks without the Python harness | 34a |
-| 34c | The browser suite against the executable | 34b |
-| 34d | Removal of the Python harness | 34c |
+| 34c | The browser suite against the executable: the shared page fixture | 34b |
+| 34c2 | The browser suite against the executable: workbench and project files | 34c |
+| 34c3 | The browser suite against the executable: model and connection files | 34c2 |
+| 34c4 | The browser suite against the executable: end-to-end files and CI | 34c3 |
+| 34d | Removal of the Python harness | 34c4 |
 | 34e | Documentation for the TypeScript project | 34d |
 
 Tickets that can start immediately: 01 and 02. After 06, up to seven runtime tickets can proceed in parallel.
