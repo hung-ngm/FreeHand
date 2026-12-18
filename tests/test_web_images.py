@@ -7,7 +7,7 @@ import json
 import pytest
 
 from browser_ui import click, key, review_screenshots
-from repl_driver import wait_until
+from web_page import wait_until
 import test_web_timeline as timeline
 
 page = timeline.page

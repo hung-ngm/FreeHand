@@ -5,23 +5,24 @@ import json
 
 import pytest
 
-import test_web_e2e as e2e
+import home_files
+from web_page import CDPPage, Web, executable, press
 
 
 @pytest.fixture()
 def page(tmp_path, isolated_home, chrome_binary, request):
-    page = e2e.CDPPage(chrome_binary)
-    address, httpd = e2e._serve(tmp_path, request)
+    page = CDPPage(chrome_binary)
+    home_files.save_setting("session_titles", "off")
+    web = Web(tmp_path, executable(request.config))
     try:
-        page.navigate(address)
-        page.wait_for("Boolean(view.overview) && document.querySelector('#log .welcome') !== null")
         page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
+        page.navigate(web.address())
+        page.wait_for("Boolean(view.overview) && document.querySelector('#log .welcome') !== null")
         yield page
         assert not page.exceptions
     finally:
         page.close()
-        httpd.shutdown()
-        httpd.server_close()
+        web.close()
 
 
 def history(count):
@@ -109,15 +110,15 @@ def test_long_chat_groups_preview_list_keyboard_and_mobile(page):
     assert page.eval("document.querySelector('.timeline-mark[aria-current]').classList.contains('group')")
     assert page.eval("document.querySelectorAll('.timeline-mark').length") == len(marks)
     page.eval("document.querySelector('.timeline-mark[aria-current]').focus()")
-    e2e._press(page, "End", 35)
+    press(page, "End", 35)
     assert page.eval("document.activeElement.dataset.start") == "142"
-    e2e._press(page, "Home", 36)
+    press(page, "Home", 36)
     assert page.eval("document.activeElement.classList.contains('group')")
-    e2e._press(page, "ArrowRight", 39)
+    press(page, "ArrowRight", 39)
     assert page.eval("document.activeElement.classList.contains('timeline-row')")
     page.eval("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', isComposing:true}))")
     assert page.eval("!document.querySelector('.timeline-preview').hidden")
-    e2e._press(page, "Escape", 27)
+    press(page, "Escape", 27)
     assert page.eval("document.querySelector('.timeline-preview').hidden && "
                      "document.activeElement.classList.contains('timeline-mark')")
     for width, height in [(390, 600), (740, 460)]:

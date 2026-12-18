@@ -14,7 +14,7 @@ quick checks ──┴─► core + browser + typescript + delivery + release fi
 | --- | --- |
 | Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
 | Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
-| Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards, on Python 3.10 |
+| Browser | Chrome journeys and UI interactions, Linux × 3 shards; pages served by `build/freehand` or Python |
 | TypeScript | Lint, type-check, tests, dependency and test-name checks, both compiled executables: Linux/macOS |
 | Container delivery | The four Linux runtimes run a scenario in glibc and musl containers with no interpreters (arm64 under qemu); one Harbor task completes on each libc |
 | Release files | `bun run build:release`: six executables, four Linux runtimes and `SHA256SUMS` |

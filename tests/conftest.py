@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+import web_page
+
 
 def shard(value):
     try:
@@ -64,11 +66,19 @@ def pytest_collection_modifyitems(config, items):
 @pytest.fixture
 def chrome_binary():
     # The dependency follows a page fixture when another module imports or renames it.
-    from test_web_e2e import _find_chrome
-    chrome = _find_chrome()
+    chrome = web_page.find_chrome()
     if not chrome:
         pytest.skip("Chrome/Chromium not installed")
     return chrome
+
+
+@pytest.fixture()
+def chrome_page(chrome_binary):
+    page = web_page.CDPPage(chrome_binary)
+    try:
+        yield page
+    finally:
+        page.close()
 
 
 def pytest_sessionstart(session):
@@ -78,8 +88,7 @@ def pytest_sessionstart(session):
     if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
         signal.signal(signal.SIGINT, signal.default_int_handler)
     if session.config.getoption("--require-browser"):
-        from test_web_e2e import _find_chrome
-        if not _find_chrome():
+        if not web_page.find_chrome():
             raise pytest.UsageError("UI tests require Chrome/Chromium. Install it or set FREEHAND_CHROME.")
 
 
@@ -89,8 +98,7 @@ def pytest_runtest_makereport(item, call):
     report = outcome.get_result()
     directory = os.environ.get("FREEHAND_UI_ARTIFACTS")
     if report.failed and directory:
-        from test_web_e2e import CDPPage
-        for index, page in enumerate(CDPPage.live):
+        for index, page in enumerate(web_page.CDPPage.live):
             try:
                 page.capture_failure(directory, f"{item.nodeid}-{index}")
             except Exception as error:

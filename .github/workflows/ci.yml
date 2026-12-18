@@ -119,6 +119,11 @@ jobs:
       - name: Install MathML font on Linux
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-lmodern
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Build the executable the browser tests serve the page from
+        run: |
+          bun install --frozen-lockfile
+          bun run build
       - name: Browser interactions and journeys
         env:
           FREEHAND_UI_ARTIFACTS: test-results/failures
@@ -126,15 +131,11 @@ jobs:
         run: >-
           uv run --no-sync pytest -q --suite=browser --require-browser --shard=${{ matrix.shard }}/3
           --durations=20 --junitxml=test-results/browser.xml -o faulthandler_timeout=120
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        if: matrix.shard == 1
       - name: Browser interactions against the compiled executable
         if: matrix.shard == 1
         env:
           FREEHAND_UI_ARTIFACTS: test-results/failures-executable
         run: |
-          bun install --frozen-lockfile
-          bun run build
           uv run --no-sync pytest -q tests/test_web_interactions.py tests/test_web_notices.py \
             "tests/test_web_e2e.py::test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed" \
             "tests/test_web_e2e.py::test_web_e2e_a_queued_message_is_taken_back_before_the_model_reads_it" \

@@ -6,8 +6,8 @@ import json
 import pytest
 
 import browser_ui as ui
+import home_files
 import test_web_timeline as timeline
-from freehand import session
 
 page = timeline.page
 
@@ -15,8 +15,8 @@ page = timeline.page
 @pytest.mark.parametrize("legacy_setting", [None, "full", "titles", "off"])
 def test_live_reasoning_is_not_rendered_or_used_as_status_regardless_of_old_preferences(page, legacy_setting):
     if legacy_setting is not None:
-        session.save_setting("show_thinking", legacy_setting)
-    before = session.read_settings()
+        home_files.save_setting("show_thinking", legacy_setting)
+    before = home_files.read_settings()
     page.eval("loadOverview().then(() => true)")
     page.eval("setState({busy:true,model:'fake',project:null}); show({type:'user',text:'Check tests',n:0}); "
               "show({type:'model_call'}); show({type:'reasoning',delta:'**Secret reasoning title**'}); "
@@ -34,7 +34,7 @@ def test_live_reasoning_is_not_rendered_or_used_as_status_regardless_of_old_pref
     assert page.eval("document.querySelector('.say').textContent").startswith("The tests passed.")
     ui.click(page, ".turn.live > summary")
     assert page.eval("document.querySelector('.step .cmd').textContent") == "检查回归测试"
-    assert session.read_settings() == before
+    assert home_files.read_settings() == before
 
 
 def test_history_hides_thoughts_while_preserving_answers_tool_titles_source_and_output(page):

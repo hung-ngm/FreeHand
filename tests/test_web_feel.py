@@ -4,8 +4,9 @@ from __future__ import annotations
 import json
 
 import browser_ui as ui
+import home_files
 import test_web_timeline as timeline
-from freehand import session as sessions
+from web_page import api
 
 page = timeline.page
 
@@ -21,7 +22,7 @@ def moving(page, selector):
 
 def session(page, folder):
     """A session of this page's own, made without a model call."""
-    sessions.set_trust(folder, True)
+    home_files.set_trust(folder, True)
     page.eval("api('/api/sessions', {}).then((made) => openSession(made.id)).then(() => true)")
     page.wait_for("Boolean(view.session && view.state)")
     return page.eval("view.session")
@@ -153,17 +154,14 @@ def test_back_to_latest_travels_and_keeps_following(page, tmp_path):
     page.wait_for("fromBottom() < 2 && $('latest').hidden")
 
 
-def test_making_a_connection_the_default_moves_its_badge_and_says_so(page, monkeypatch):
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
-    from freehand import connections
-    from freehand.runtime import auth, providers
-    for env in ("OPENROUTER_API_KEY", "DEEPSEEK_API_KEY"):
-        auth.Store().set_api_key(env, "sk-x")
-    chat = {"provider": providers.CHAT}
-    connections.mutate({"operation": "save", "name": "OpenRouter", "default": True, "config": {**chat,
-        "api_base": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY", "model": "a/b"}})
-    connections.mutate({"operation": "save", "name": "DeepSeek", "config": {**chat,
-        "api_base": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY", "model": "deepseek-v4-pro"}})
+def test_making_a_connection_the_default_moves_its_badge_and_says_so(page):
+    chat = {"provider": "openai-chat"}
+    api(page, "/api/workbench/connection", {"operation": "save", "name": "OpenRouter", "default": True, "key": "sk-x",
+                                            "config": {**chat, "api_base": "https://openrouter.ai/api/v1",
+                                                       "api_key_env": "OPENROUTER_API_KEY", "model": "a/b"}})
+    api(page, "/api/workbench/connection", {"operation": "save", "name": "DeepSeek", "key": "sk-x", "config": {
+        **chat, "api_base": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY",
+        "model": "deepseek-v4-pro"}})
     page.eval("void openSettings('account')")
     page.wait_for("Boolean(document.querySelector('#dialog .model-conn .svc-default'))")
     row = "[...document.querySelectorAll('#dialog .model-conn')].find(c => c.querySelector('b').textContent === NAME)"
@@ -177,7 +175,7 @@ def test_making_a_connection_the_default_moves_its_badge_and_says_so(page, monke
     page.wait_for("[...document.querySelectorAll('.toast')].some(t => t.textContent.includes('will use DeepSeek'))")
     assert page.eval(f"Boolean({deepseek}.querySelector('.svc-default'))")
     assert page.eval(f"{openrouter}.querySelector('button').textContent") == "Make default"
-    assert "deepseek" in sessions.read_settings()["api_base"]
+    assert "deepseek" in home_files.read_settings()["api_base"]
 
 
 def test_chinese_covers_the_settings_pages_and_the_pickers(page):

@@ -4,8 +4,8 @@ from __future__ import annotations
 import json
 
 import browser_ui as ui
+import home_files
 import test_web_timeline as timeline
-from freehand import session
 
 page = timeline.page
 SWITCH = "#dialog .progress-setting .switch"
@@ -28,23 +28,23 @@ def no_question(page):
 def test_on_by_default_and_switches_without_a_cost_question(page):
     settings(page)
     assert checked(page) is True
-    assert session.read_settings().get("progress_updates") is None
+    assert home_files.read_settings().get("progress_updates") is None
     ui.click(page, SWITCH)
     page.wait_for(f"document.querySelector('{SWITCH}').getAttribute('aria-checked') === 'false'")
-    assert session.read_settings()["progress_updates"] is False and no_question(page)
+    assert home_files.read_settings()["progress_updates"] is False and no_question(page)
     ui.click(page, SWITCH)
     page.wait_for(f"document.querySelector('{SWITCH}').getAttribute('aria-checked') === 'true'")
-    assert session.read_settings()["progress_updates"] is True and no_question(page)
+    assert home_files.read_settings()["progress_updates"] is True and no_question(page)
     assert "On by default" in page.eval("document.querySelector('.progress-setting').textContent")
     ui.review_screenshots(page, "progress-settings")
 
 
 def test_scope_can_change_defaults_without_changing_the_open_conversation(page, tmp_path):
-    session.set_trust(tmp_path, True)
+    home_files.set_trust(tmp_path, True)
     page.eval("api('/api/sessions', {}).then(made => openSession(made.id)).then(() => true)")
     page.wait_for("Boolean(view.session && view.state)")
     sid = page.eval("view.session")
-    config = session.sessions_dir() / sid / "config.json"
+    config = home_files.sessions_dir() / sid / "config.json"
     assert page.eval("view.state.progress_updates") is True
     settings(page)
     assert page.eval("document.querySelector('.progress-scope select').value") == "current"
@@ -53,7 +53,7 @@ def test_scope_can_change_defaults_without_changing_the_open_conversation(page, 
     assert checked(page) is True
     ui.click(page, SWITCH)
     page.wait_for(f"document.querySelector('{SWITCH}').getAttribute('aria-checked') === 'false'")
-    assert session.read_settings()["progress_updates"] is False
+    assert home_files.read_settings()["progress_updates"] is False
     assert page.eval("view.state.progress_updates") is True
     assert json.loads(config.read_text())["progress_updates"] is True
     page.eval("const scope2 = document.querySelector('.progress-scope select'); scope2.value = 'current'; "
@@ -79,7 +79,7 @@ def test_failed_save_leaves_the_switch_as_it_was(page):
     ui.click(page, SWITCH)
     page.wait_for("Boolean(document.querySelector('.toast'))")
     assert checked(page) is True
-    assert session.read_settings().get("progress_updates") is None
+    assert home_files.read_settings().get("progress_updates") is None
     assert page.eval(f"!document.querySelector('{SWITCH}').disabled")
     page.eval("api = progressApi")
 

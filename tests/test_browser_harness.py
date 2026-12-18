@@ -5,13 +5,11 @@ from types import SimpleNamespace
 import pytest
 
 import conftest
-import test_web_e2e as e2e
-
-chrome_page = e2e.chrome_page
+import web_page
 
 
 def test_required_browser_rejects_missing_chrome(monkeypatch):
-    monkeypatch.setattr(e2e, "_find_chrome", lambda: None)
+    monkeypatch.setattr(web_page, "find_chrome", lambda: None)
     config = SimpleNamespace(getoption=lambda name: True)
     with pytest.raises(pytest.UsageError, match="require Chrome/Chromium"):
         conftest.pytest_sessionstart(SimpleNamespace(config=config))

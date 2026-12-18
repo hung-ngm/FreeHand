@@ -10,6 +10,12 @@ from pathlib import Path
 def click(page, selector):
     page.actions.append({"click": selector})
     point = page.eval("""(async () => {
+      const loading = [...document.images].filter(i => !i.complete && i.loading !== 'lazy');
+      await Promise.all(loading.map(i => new Promise(done => {
+        i.addEventListener('load', done, {once: true});
+        i.addEventListener('error', done, {once: true});
+        setTimeout(done, 1000);
+      })));
       let node = document.querySelector(SELECTOR);
       if (!node || !node.checkVisibility() || node.disabled) return null;
       // Wait only for short transform animations (e.g. drawer slide-in) so the control does not move under the pointer.

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
 import browser_ui as ui
+import home_files
 import test_web_timeline as timeline
-from freehand import session
+from fakes import FakeResponses, say
+from web_page import api, wait_until
 
 page = timeline.page
 
@@ -168,7 +171,7 @@ def test_failed_turn_returns_queued_text_and_images_to_the_composer(page):
 
 @pytest.mark.parametrize("busy", [False, True])
 def test_old_backend_cannot_silently_turn_queue_into_steer(page, busy, tmp_path):
-    session.set_trust(tmp_path, True)
+    home_files.set_trust(tmp_path, True)
     page.eval("api('/api/sessions', {}).then(made => openSession(made.id)).then(() => true)")
     page.eval("delete view.overview.message_modes; "
               f"setState({{...view.state,busy:{str(busy).lower()}}}); "
@@ -191,7 +194,7 @@ def test_old_backend_cannot_silently_turn_queue_into_steer(page, busy, tmp_path)
 
 @pytest.mark.parametrize("mode,supported", [("steer", True), ("queue", True), ("steer", False)])
 def test_composer_sends_explicit_intent_and_keeps_old_backend_steering(page, mode, supported, tmp_path):
-    session.set_trust(tmp_path, True)
+    home_files.set_trust(tmp_path, True)
     page.eval("api('/api/sessions', {}).then(made => openSession(made.id)).then(() => true)")
     page.eval("setState({...view.state,busy:true}); "
               "input.value='follow up'; window.sentRequests=[]; window.composerApi=api; "
@@ -210,30 +213,52 @@ def test_composer_sends_explicit_intent_and_keeps_old_backend_steering(page, mod
         page.eval("api=composerApi")
 
 
+class Busy:
+    """A conversation whose turn waits on the scripted model until the test lets each answer go."""
+
+    def __init__(self, page, tmp_path, answers):
+        self.page, self.answers = page, [threading.Event() for _ in range(answers)]
+        self.model = FakeResponses([self.held(event) for event in self.answers])
+        home_files.save_setting("api_base", self.model.url)
+        home_files.set_trust(tmp_path, True)
+        self.id = page.eval("api('/api/sessions', {}).then(made => made.id)")
+        self.dir = home_files.sessions_dir() / self.id
+        api(page, f"/api/sessions/{self.id}/message", {"text": "Initial request", "mode": "steer"})
+        wait_until(lambda: self.model.requests and self.state()["busy"], what="the turn to start")
+
+    @staticmethod
+    def held(event):
+        def answer(body):
+            event.wait(30)
+            return [say("Working on the initial request.")]
+        return answer
+
+    def state(self):
+        return api(self.page, f"/api/sessions/{self.id}")["state"]
+
+    def deferred(self):
+        return [m for m in self.state()["queued_messages"] if m.get("mode") == "queue"]
+
+    def send(self, text, mode):
+        return api(self.page, f"/api/sessions/{self.id}/message", {"text": text, "mode": mode})
+
+    def answer(self):
+        next(event for event in self.answers if not event.is_set()).set()
+
+    def close(self):
+        for event in self.answers:
+            event.set()
+        self.model.close()
+
+
 @pytest.fixture()
-def queued_session(page, tmp_path, monkeypatch):
-    from freehand.control import Controller
-
-    session.set_trust(tmp_path, True)
-    controllers = []
-    original = Controller.__init__
-
-    def capture(self, *args, **kwargs):
-        original(self, *args, **kwargs)
-        controllers.append(self)
-
-    monkeypatch.setattr(Controller, "__init__", capture)
-    sid = page.eval("api('/api/sessions', {}).then(made => made.id)")
-    controller = controllers[-1]
-    controller.agent.journal("user", text="Initial request")
-    controller.agent.journal("assistant", text="Working on the initial request.")
-    controller.mine()  # Fixture setup is not an external edit that should redraw the page during a click.
-    controller.busy = True
-    page.eval(f"openSession({json.dumps(sid)}).then(() => true)")
+def queued_session(page, tmp_path):
+    busy = Busy(page, tmp_path, 2)
+    page.eval(f"openSession({json.dumps(busy.id)}).then(() => true)")
     try:
-        yield controller
+        yield busy
     finally:
-        controller.busy = False
+        busy.close()
 
 
 def queue_text(page, text):
@@ -287,7 +312,7 @@ def test_switching_conversations_and_reloading_restores_authoritative_queue(page
     text = "Keep waiting\nThis full message must survive navigation."
     queue_text(page, text)
     queue_id = page.eval("view.waiting[0].dataset.id")
-    sid = controller.dir.name
+    sid = controller.id
     page.eval("api('/api/sessions', {}).then(made => openSession(made.id)).then(() => true)")
     assert page.eval("$('outbox').hidden && view.waiting.length === 0")
     page.eval(f"openSession({json.dumps(sid)}).then(() => true)")
@@ -310,11 +335,11 @@ def test_restored_queue_can_take_back_exact_duplicate_with_files_and_images(page
               f"view.images=[{{name:'shot.png',data:'{png}',url:'data:image/png;base64,{png}'}}]")
     queue_text(page, "identical")
     first = controller.state()["queued_messages"][0]
-    controller.send(first["text"], mode="queue")
+    controller.send(first["text"], "queue")
     page.wait_for("view.waiting.length === 2")
     second_id = controller.state()["queued_messages"][1]["id"]
     page.eval("clearSession()")
-    page.eval(f"openSession({json.dumps(controller.dir.name)}).then(() => true)")
+    page.eval(f"openSession({json.dumps(controller.id)}).then(() => true)")
     assert page.eval("view.waiting.length") == 2
     page.eval("input.value='Draft already here'")
     ui.click(page, "#outbox .queued:first-child .link")
@@ -326,23 +351,19 @@ def test_restored_queue_can_take_back_exact_duplicate_with_files_and_images(page
     assert page.eval("view.images[0].data") == png
     assert not (controller.dir / "images").exists()
     assert controller.state()["queued_messages"][0]["id"] == second_id
-    assert len(controller.deferred) == 1
+    assert len(controller.deferred()) == 1
 
 
 def test_delivery_does_not_remove_identical_deferred_followup_or_resurrect_it(page, queued_session):
     controller = queued_session
     queue_text(page, "same")
-    deferred_id = controller.state()["queued_messages"][0]["id"]
-    controller.send("same", mode="steer")
+    deferred_id = controller.deferred()[0]["id"]
+    controller.send("same", "steer")
     page.wait_for("view.waiting.length === 2")
-    controller.agent.take_pending()
-    controller.observe("delivered", {"text": "same"})
+    controller.answer()
     page.wait_for("view.waiting.length === 1")
     assert page.eval("view.waiting[0].dataset.id") == deferred_id
-    with controller.lock:
-        controller.deferred.pop(0)
-        controller.forget_waiting("same", "queue")
-        controller.emit({"type": "user", "text": "same", "queue_id": deferred_id, "n": 1})
+    controller.answer()
     page.wait_for("view.waiting.length === 0")
     page.eval("setState({...view.state,busy:true})")
     assert page.eval("$('outbox').hidden && view.waiting.length === 0")
@@ -356,11 +377,8 @@ def test_late_send_acknowledgement_cannot_recreate_delivered_queue_card(page, qu
               "return result; }; input.value='quick follow-up'; void send('queue')")
     try:
         page.wait_for("view.waiting.length === 1 && typeof releaseQueueAck === 'function'")
-        entry = controller.state()["queued_messages"][0]
-        with controller.lock:
-            controller.deferred.pop(0)
-            controller.forget_waiting(entry["text"], "queue")
-            controller.emit({"type": "user", "text": entry["text"], "queue_id": entry["id"], "n": 1})
+        controller.answer()
+        controller.answer()
         page.wait_for("view.waiting.length === 0")
         page.eval("releaseQueueAck()")
         page.wait_for("!view.sending")
@@ -381,11 +399,11 @@ def test_withdrawal_during_navigation_restores_the_original_conversation_draft(p
         page.wait_for("typeof releaseWithdrawal === 'function'")
         page.eval("api('/api/sessions', {}).then(made => openSession(made.id)).then(() => true)")
         page.eval("input.value='Other conversation draft'; releaseWithdrawal()")
-        page.wait_for(f"drafts[{json.dumps(controller.dir.name)}] === 'Return to the right conversation'")
+        page.wait_for(f"drafts[{json.dumps(controller.id)}] === 'Return to the right conversation'")
         assert page.eval("input.value") == "Other conversation draft"
-        page.eval(f"openSession({json.dumps(controller.dir.name)}).then(() => true)")
+        page.eval(f"openSession({json.dumps(controller.id)}).then(() => true)")
         assert page.eval("input.value") == "Return to the right conversation"
         assert page.eval("$('outbox').hidden")
-        assert not controller.deferred
+        assert not controller.deferred()
     finally:
         page.eval("api=originalWithdrawalApi")
