@@ -8,9 +8,8 @@ from io import BytesIO
 import pytest
 from PIL import Image
 
+import home_files
 from fakes import FakeResponses, say
-from freehand import attachments, inputs, session
-from repl_driver import Driver
 import test_web_e2e_more as web
 
 page = web.page
@@ -37,36 +36,10 @@ def sent_image(model):
     return data
 
 
-@pytest.mark.parametrize('kind', ['named', 'clipboard', 'drop'])
-def test_terminal_large_image(tmp_path, screenshot, monkeypatch, kind):
-    original = screenshot.read_bytes()
-    model = FakeResponses([[say('A screenshot.')]])
-    try:
-        session.save_setting('api_base', model.url)
-        driver = Driver(session.create(tmp_path, interactive=True), tmp_path)
-        try:
-            if kind == 'clipboard':
-                monkeypatch.setattr(inputs, 'clipboard_image', lambda: original)
-                token = driver.app.paste_image()
-                assert token
-            elif kind == 'drop':
-                token = driver.app.on_paste(str(screenshot))
-                assert token.strip() == '[Image #1]'
-            else:
-                token = screenshot.name
-            driver.turn('Review ' + token)
-        finally:
-            driver.quit()
-        sent_image(model)
-        assert screenshot.read_bytes() == original
-    finally:
-        model.close()
-
-
 @pytest.mark.parametrize('switch', [False, True])
 def test_browser_large_image(tmp_path, isolated_home, page, screenshot, switch):
     model = FakeResponses([[say('A screenshot.')]])
-    httpd, _ = web.serve(tmp_path, model.url, page)
+    httpd = web.serve(tmp_path, model.url, page)
     try:
         root = page.call('DOM.getDocument')['root']['nodeId']
         node = page.call('DOM.querySelector', {'nodeId': root, 'selector': '#file'})['nodeId']
@@ -77,7 +50,7 @@ def test_browser_large_image(tmp_path, isolated_home, page, screenshot, switch):
         size = page.eval('view.images[0].size')
         assert '→' in page.eval("document.querySelector('.image-preview').title")
         if switch:
-            session.save_setting('image_max_bytes', 500_000)
+            home_files.save_setting('image_max_bytes', 500_000)
             page.eval('ensureSession()')
             page.wait_for('view.state?.image_max_bytes === 500000')
         page.eval('send()')
@@ -92,34 +65,9 @@ def test_browser_large_image(tmp_path, isolated_home, page, screenshot, switch):
         web.stop(httpd, model)
 
 
-def test_fitting_bytes_are_untouched_and_smaller_gateway_budgets_keep_jpeg():
-    out = BytesIO()
-    image = Image.frombytes('RGB', (640, 320), random.Random(23).randbytes(640 * 320 * 3))
-    image.save(out, 'JPEG', quality=98)
-    original = out.getvalue()
-    assert attachments.prepare(original, len(original)) is original
-    copy = attachments.prepare(original, 50_000)
-    assert len(copy) <= 50_000
-    with Image.open(BytesIO(copy)) as small:
-        assert small.format == 'JPEG' and abs(small.width - 2 * small.height) <= 1
-
-
-def test_large_corrupt_and_oversize_terminal_images_are_not_attached(tmp_path):
-    path = tmp_path / 'bad.png'
-    with path.open('wb') as stream:
-        stream.write(b'\x89PNG\r\n\x1a\n')
-        stream.truncate(20_000_001)
-    found, notes = inputs.find_images(path.name, tmp_path)
-    assert not found and '20 MB' in notes[0]
-    with path.open('r+b') as stream:
-        stream.truncate(20_000_000)
-    found, notes = inputs.find_images(path.name, tmp_path)
-    assert not found and 'could not read' in notes[0]
-
-
 def test_large_image_errors_and_cancellation(tmp_path, isolated_home, page):
     model = FakeResponses([])
-    httpd, _ = web.serve(tmp_path, model.url, page)
+    httpd = web.serve(tmp_path, model.url, page)
     try:
         page.eval("""setInput('Keep this draft');
             attach([new File([new Uint8Array(20000001)], 'huge.png', {type:'image/png'}),
@@ -138,19 +86,11 @@ def test_large_image_errors_and_cancellation(tmp_path, isolated_home, page):
         web.stop(httpd, model)
 
 
-def test_multiple_named_images_respect_the_space_left_by_pastes(tmp_path):
-    for number in range(3):
-        (tmp_path / f'{number}.png').write_bytes(web.PNG)
-    found, notes = inputs.find_images('0.png 1.png 2.png', tmp_path, remaining=2)
-    assert [data for _, data in found] == [web.PNG, web.PNG]
-    assert len(notes) == 1 and '8 images' in notes[0]
-
-
 def test_small_attachment_does_not_overtake_large_one(tmp_path, isolated_home, page, screenshot):
     tiny = tmp_path / 'tiny.png'
     Image.new('RGB', (4, 4), 'red').save(tiny)
     model = FakeResponses([])
-    httpd, _ = web.serve(tmp_path, model.url, page)
+    httpd = web.serve(tmp_path, model.url, page)
     try:
         root = page.call('DOM.getDocument')['root']['nodeId']
         node = page.call('DOM.querySelector', {'nodeId': root, 'selector': '#file'})['nodeId']

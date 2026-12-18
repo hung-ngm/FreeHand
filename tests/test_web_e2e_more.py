@@ -7,21 +7,27 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
 import threading
 import time
-import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
+import home_files
 import test_web_e2e as e2e
+import web_models
+import web_page
 from fakes import FakeResponses, call, say, send_json, send_sse, stream_events
-from freehand import server, session
-from freehand.runtime.agent import Agent
+from web_sessions import create, record, session_dir
+
+MAX_LISTED = 60
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5E"
                        "rkJggg==")
 _type, _press = e2e._type, e2e._press
+lists = web_models.lists
 
 
 @pytest.fixture()
@@ -33,32 +39,38 @@ def page(chrome_binary):
         p.close()
 
 
-def serve(tmp_path, url, page, before=None, request=None):
+def serve(tmp_path, url, page, before=None):
     """The page of a server on *tmp_path*, its model at *url*; *before*: a script run in the page before its own."""
-    session.save_setting("api_base", url)
-    session.set_trust(tmp_path, True)
-    if request is not None and request.config.getoption("--web-binary"):
-        address, httpd = e2e._serve(tmp_path, request)
-        hub = None
-    else:
-        httpd, hub = server.make_server(tmp_path, 0)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        address = server.address(httpd, hub)
+    web = e2e._serve(tmp_path, SimpleNamespace(url=url))
     if before:
         page.call("Page.addScriptToEvaluateOnNewDocument", {"source": before})
+    load(page, web.address())
+    return web
+
+
+def load(page, address):
     page.navigate(address)
     page.wait_for("typeof view !== 'undefined' && Boolean(view.overview)"
                   " && Boolean(document.querySelector('#log .welcome'))"
                   " && [...document.querySelectorAll('#log .welcome img')].filter(i => i.checkVisibility())"
                   ".every(i => i.complete && i.naturalHeight > 0)")
-    return httpd, hub
 
 
-def stop(httpd, *fakes):
-    httpd.shutdown()
-    httpd.server_close()
+def stop(web, *fakes):
+    web.close()
     for f in fakes:
         f.close()
+
+
+def idle(web):
+    deadline = time.time() + 20
+    while web.request("/api/ping")[1]["busy"] and time.time() < deadline:
+        time.sleep(0.1)
+
+
+def message(web, sid, text):
+    sent = web.request(f"/api/sessions/{sid}/message", {"text": text, "mode": "steer"})
+    assert sent[0] == 200, sent
 
 
 def send(page, text):
@@ -80,14 +92,14 @@ def test_a_turn_run_by_another_process_is_followed_and_what_is_sent_meanwhile_st
         time.sleep(2.5)
         return [say("answered in the terminal")]
     srv = FakeResponses([[say("first")], slow])
-    httpd, hub = serve(tmp_path, srv.url, page)
+    httpd = serve(tmp_path, srv.url, page)
+    other = None
     try:
         send(page, "hello")
         page.wait_for(f"{IDLE} && view.sent.length === 1")
-        other = Agent(session.sessions_dir() / page.eval("view.session"))       # the terminal, on this session
-        other.log_to_stderr = False
-        other.start()
-        threading.Thread(target=other.submit, args=("asked in the terminal",), daemon=True).start()
+        other = subprocess.Popen([str(web_page.EXECUTABLE), "-p", "asked in the terminal", "--resume",
+                                  page.eval("view.session")], cwd=tmp_path, env=web_page.offline(),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         page.wait_for("view.state.elsewhere && document.body.innerText.includes('asked in the terminal')")
         assert page.eval("document.getElementById('composer').classList.contains('busy')")
         assert page.eval("Boolean(document.querySelector('.turn.live'))")              # Working, with its time
@@ -101,7 +113,10 @@ def test_a_turn_run_by_another_process_is_followed_and_what_is_sent_meanwhile_st
         assert not page.eval("Boolean(document.querySelector('.turn.live'))")
         assert not page.eval("document.title").startswith("● ")
         assert not page.exceptions, page.exceptions
+        assert other.wait(20) == 0
     finally:
+        if other is not None and other.poll() is None:
+            other.kill()
         stop(httpd, srv)
 
 
@@ -116,22 +131,21 @@ def test_a_session_that_finishes_in_the_background_notifies_and_its_notification
         time.sleep(2)
         return [say("done in the background")]
     srv = FakeResponses([slow])
-    session.save_setting("notify", "system")
-    httpd, hub = serve(tmp_path, srv.url, page, before=NOTIFY)
+    home_files.save_setting("notify", "system")
+    httpd = serve(tmp_path, srv.url, page, before=NOTIFY)
     try:
-        c = hub.create(tmp_path)
-        c.send("work on it")
+        sid = create(httpd)
+        message(httpd, sid, "work on it")
         page.eval("document.hasFocus = () => false")             # the person is in another window
         page.eval("loadOverview()")
-        page.wait_for(f"view.busyIds.has({c.dir.name!r}) && document.title.startsWith('● ')")
-        while hub.busy():
-            time.sleep(0.1)
+        page.wait_for(f"view.busyIds.has({sid!r}) && document.title.startsWith('● ')")
+        idle(httpd)
         page.eval("loadOverview()")
         page.wait_for("__notes.length === 1")
         assert page.eval("[__notes[0].title, __notes[0].body]") == ["work on it", "The model is done."]
         assert page.eval("document.title").startswith("✓ ")                 # finished, not seen yet
         page.eval("__notes[0].onclick()")
-        page.wait_for(f"view.session === {c.dir.name!r} && document.body.innerText.includes('done in the background')")
+        page.wait_for(f"view.session === {sid!r} && document.body.innerText.includes('done in the background')")
         page.wait_for("!document.title.startsWith('✓ ')")
         assert not page.exceptions, page.exceptions
     finally:
@@ -153,35 +167,34 @@ def test_in_the_desktop_app_a_finished_session_notifies_through_the_app(tmp_path
         time.sleep(2)
         return [say("done in the background")]
     srv = FakeResponses([slow])
-    httpd, hub = serve(tmp_path, srv.url, page, before=DESKTOP_NOTIFY)
+    httpd = serve(tmp_path, srv.url, page, before=DESKTOP_NOTIFY)
     pane = "document.querySelector('#dialog .pane')"
     try:
         page.eval("void openSettings('defaults')")
         page.wait_for(f"Boolean({pane}) && {pane}.textContent.includes('Notifications')")
         page.eval("document.querySelector('#dialog .switch[aria-label=\"Notify when a reply is ready\"]').click()")
         deadline = time.time() + 10
-        while session.load_settings().get("notify") != "system" and time.time() < deadline:
+        while home_files.read_settings().get("notify") != "system" and time.time() < deadline:
             time.sleep(0.05)
-        assert session.load_settings().get("notify") == "system"     # on, though the page's permission is denied
+        assert home_files.read_settings().get("notify") == "system"
         assert "Notifications are blocked" not in page.eval(f"{pane}.textContent")
         page.eval("document.getElementById('dialog').close()")
         page.wait_for("view.notify === 'system'")
 
-        c = hub.create(tmp_path)
-        c.send("work on it")
+        sid = create(httpd)
+        message(httpd, sid, "work on it")
         page.eval("document.hasFocus = () => false")
         page.eval("loadOverview()")
-        page.wait_for(f"view.busyIds.has({c.dir.name!r})")
-        while hub.busy():
-            time.sleep(0.1)
+        page.wait_for(f"view.busyIds.has({sid!r})")
+        idle(httpd)
         page.eval("loadOverview()")
         page.wait_for("__desk.length === 1")
-        assert page.eval("__desk[0].slice(0, 3)") == ["work on it", "The model is done.", c.dir.name]
+        assert page.eval("__desk[0].slice(0, 3)") == ["work on it", "The model is done.", sid]
         dark = page.eval("getComputedStyle(document.documentElement).colorScheme === 'dark'")
         assert page.eval("__desk[0][3]") == {"ok": True, "dark": dark, "lang": "en"}    # the card's look
         assert page.eval("__notes.length") == 0                  # not the page's own, which the app would lose
-        page.eval(f"__command('session', {c.dir.name!r})")       # its notification was clicked
-        page.wait_for(f"view.session === {c.dir.name!r} && document.body.innerText.includes('done in the background')")
+        page.eval(f"__command('session', {sid!r})")
+        page.wait_for(f"view.session === {sid!r} && document.body.innerText.includes('done in the background')")
         assert not page.exceptions, page.exceptions
     finally:
         stop(httpd, srv)
@@ -189,7 +202,7 @@ def test_in_the_desktop_app_a_finished_session_notifies_through_the_app(tmp_path
 
 def test_the_drawer_leaves_the_input_in_sight_and_closes_from_beside_it(tmp_path, isolated_home, page):
     srv = FakeResponses([[call("bash", 1, command="echo hi > made.txt")], [say("made it")]])
-    httpd, hub = serve(tmp_path, srv.url, page)
+    httpd = serve(tmp_path, srv.url, page)
     clear = """(() => { const d = $('drawer').getBoundingClientRect();
         return ['send', 'model', 'composer'].every((id) => $(id).getBoundingClientRect().right <= d.left + 0.5); })()"""
     try:
@@ -231,7 +244,7 @@ def test_overview_changes_follow_a_running_turn_and_an_undo(tmp_path, isolated_h
                          [call("bash", 2, command="echo 3 > b1")], finish])
     work = tmp_path / "work"                              # not the home the fixture made beside it
     work.mkdir()
-    httpd, hub = serve(work, srv.url, page)
+    httpd = serve(work, srv.url, page)
     count = "document.querySelector('.overview-changes .overview-hint')?.textContent"
     title = "document.querySelector('.overview-changes').title"
     try:
@@ -266,10 +279,9 @@ def test_overview_changes_follow_a_running_turn_and_an_undo(tmp_path, isolated_h
         stop(httpd, srv)
 
 
-def test_settings_ask_before_removing_or_replacing_and_say_what_they_did(tmp_path, isolated_home, page, monkeypatch):
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
+def test_settings_ask_before_removing_or_replacing_and_say_what_they_did(tmp_path, isolated_home, page):
     srv = FakeResponses([])
-    httpd, hub = serve(tmp_path, srv.url, page)
+    httpd = serve(tmp_path, srv.url, page)
     pane = "document.querySelector('#dialog .pane')"
     click = "[...document.querySelectorAll('#dialog button')].find(b => b.textContent === %s).click()"
     try:
@@ -303,22 +315,21 @@ def test_settings_ask_before_removing_or_replacing_and_say_what_they_did(tmp_pat
         page.wait_for(f"{pane}.textContent.includes('There is a server named files already. Replace it?')")
         page.eval(click % "'Replace'")
         page.wait_for(f"{pane}.textContent.includes('echo two')")
-        assert session.load_settings()["mcp_servers"]["files"]["command"] == "echo"
-        assert session.load_settings()["mcp_servers"]["files"]["args"] == ["two"]
+        assert home_files.read_settings()["mcp_servers"]["files"]["command"] == "echo"
+        assert home_files.read_settings()["mcp_servers"]["files"]["args"] == ["two"]
         page.eval(click % "'Remove'")
         page.wait_for(f"{pane}.textContent.includes('Remove files?')")
         page.eval(click % "'Remove'")
         page.wait_for(f"{pane}.textContent.includes('No MCP servers yet.')")
         page.eval("document.getElementById('dialog').close()")
 
-        base = server.address(httpd, hub).split("/?")[0]
         page.call("Browser.setPermission", {"permission": {"name": "notifications"}, "setting": "denied",
-                                            "origin": base})
+                                            "origin": httpd.base})
         page.eval("void openSettings('defaults')")
         page.wait_for(f"Boolean({pane}) && {pane}.textContent.includes('Notifications')")
         page.eval("document.querySelector('#dialog .switch[aria-label=\"Notify when a reply is ready\"]').click()")
         page.wait_for(f"{pane}.textContent.includes('Notifications are blocked for this page')")
-        assert session.load_settings().get("notify") is None
+        assert home_files.read_settings().get("notify") is None
         assert not page.exceptions, page.exceptions
     finally:
         stop(httpd, srv)
@@ -360,10 +371,9 @@ class Stalls:
         self.httpd.server_close()
 
 
-def test_a_reply_stopped_midway_stays_and_the_model_goes_on_from_it(tmp_path, isolated_home, page,
-                                                                    request):
+def test_a_reply_stopped_midway_stays_and_the_model_goes_on_from_it(tmp_path, isolated_home, page):
     srv = Stalls()
-    httpd, hub = serve(tmp_path, srv.url, page, request=request)
+    httpd = serve(tmp_path, srv.url, page)
     try:
         send(page, "tell me")
         page.wait_for("document.body.innerText.includes('Half of a reply')")
@@ -398,7 +408,7 @@ def test_try_again_sends_the_images_of_the_message_again(tmp_path, isolated_home
     threading.Thread(target=fake.serve_forever, daemon=True).start()
     project = tmp_path / "project"
     project.mkdir()                                  # rewind snapshots must not capture the test's own state
-    httpd, hub = serve(project, f"http://127.0.0.1:{fake.server_address[1]}", page)
+    httpd = serve(project, f"http://127.0.0.1:{fake.server_address[1]}", page)
     try:
         page.eval(f"view.images.push({{name: 'dot.png', data: {base64.b64encode(PNG).decode()!r}, "
                   "url: 'data:image/png;base64,' + " + repr(base64.b64encode(PNG).decode()) + "}); drawThumbs()")
@@ -422,7 +432,7 @@ def test_text_files_go_with_a_message_and_other_files_are_refused_or_given_as_pa
     notes.write_text("print('```')\n")
     pdf = tmp_path / "paper.pdf"
     pdf.write_bytes(b"%PDF-1.4 binary")
-    httpd, hub = serve(tmp_path, srv.url, page)
+    httpd = serve(tmp_path, srv.url, page)
     try:
         doc = page.call("DOM.getDocument")["root"]["nodeId"]
         node = page.call("DOM.querySelector", {"nodeId": doc, "selector": "#file"})["nodeId"]
@@ -444,7 +454,7 @@ def test_text_files_go_with_a_message_and_other_files_are_refused_or_given_as_pa
 def test_older_desktop_bridges_show_file_cards_without_native_previews(tmp_path, isolated_home, page):
     srv = FakeResponses([])
     stub = "window.freehandDesktop = { platform: 'linux', pathFor: (f) => '/data/' + f.name };"
-    httpd, hub = serve(tmp_path, srv.url, page, before=stub)
+    httpd = serve(tmp_path, srv.url, page, before=stub)
     try:
         page.eval("attach([new File(['%PDF'], 'my paper.pdf', {type: 'application/pdf'})])")
         assert page.eval("$('input').value") == ''
@@ -456,33 +466,37 @@ def test_older_desktop_bridges_show_file_cards_without_native_previews(tmp_path,
         stop(httpd, srv)
 
 
-def _listed(d, title, asked):
-    session.set_title(d, title)
-    (d / "messages.json").write_text(json.dumps([{"items": 0, "commit": None, "text": title, "time": asked}]))
+def _listed(folder, title, asked):
+    sid = f"20260101-000000-{os.urandom(3).hex()}"
+    d = home_files.sessions_dir() / sid
+    home_files.write_json(d / "session.json", {"id": sid, "cwd": str(folder), "project": str(folder),
+                                               "created": "2026-01-01T00:00:00+0000", "interactive": True})
+    record(d, title, asked)
+    return d
 
 
 def test_the_sidebar_lists_every_project_and_session_and_search_finds_projects(tmp_path, isolated_home, page):
     srv = FakeResponses([])
     here = (tmp_path / "here").resolve()
     here.mkdir()
-    for i in range(server.MAX_LISTED + 2):
+    for i in range(MAX_LISTED + 2):
         folder = (tmp_path / f"proj-{i:02d}").resolve()
         folder.mkdir()
-        _listed(session.create(folder, interactive=True), f"in {i}", 2000.0 + i)
+        _listed(folder, f"in {i}", 2000.0 + i)
     crowded = (tmp_path / "proj-00").resolve()
-    for i in range(server.MAX_LISTED):
-        _listed(session.create(crowded, interactive=True), f"more {i}", 500.0 + i)
-    httpd, hub = serve(here, srv.url, page)
+    for i in range(MAX_LISTED):
+        _listed(crowded, f"more {i}", 500.0 + i)
+    httpd = serve(here, srv.url, page)
     try:
         page.set_viewport(1280, 900)
         assert page.eval("document.querySelector('#conversations h2').textContent") == "Conversations"
-        assert page.eval("document.querySelectorAll('#sessions .proj').length") == server.MAX_LISTED
+        assert page.eval("document.querySelectorAll('#sessions .proj').length") == MAX_LISTED
         page.eval("[...document.querySelectorAll('#sessions .all.projects')][0].click()")
-        page.wait_for(f"document.querySelectorAll('#sessions .proj').length === {server.MAX_LISTED + 3}")
+        page.wait_for(f"document.querySelectorAll('#sessions .proj').length === {MAX_LISTED + 3}")
         box = "[...document.querySelectorAll('#sessions .proj')].find(p => p.querySelector('.proj-head').title"
         box += ".endsWith('proj-00'))"
         page.eval(f"{box}.querySelector('.all').click()")
-        page.wait_for(f"{box}.querySelectorAll('.row').length === {server.MAX_LISTED + 1}")
+        page.wait_for(f"{box}.querySelectorAll('.row').length === {MAX_LISTED + 1}")
         page.eval("search(true)")
         page.call("Input.insertText", {"text": "proj-01"})
         page.wait_for("Boolean(document.querySelector('#sessions .row.project'))")
@@ -496,12 +510,8 @@ def test_the_sidebar_lists_every_project_and_session_and_search_finds_projects(t
 def test_sessions_are_pinned_and_archived_from_their_menu(tmp_path, isolated_home, page):
     srv = FakeResponses([])
     here = tmp_path.resolve()
-    ids = []
-    for i in range(3):
-        d = session.create(here, interactive=True)
-        _listed(d, f"talk {i}", 1000.0 + i)
-        ids.append(d.name)
-    httpd, hub = serve(tmp_path, srv.url, page)
+    ids = [_listed(here, f"talk {i}", 1000.0 + i).name for i in range(3)]
+    httpd = serve(tmp_path, srv.url, page)
     rows = "[...document.querySelectorAll('#sessions .proj .row')].map(r => r.querySelector('.name').textContent)"
     pick = "[...document.querySelectorAll('.pop button')].find(b => b.textContent === %r).click()"
     menu = "document.querySelector('[data-menu=\"session:%s\"]').click()"
@@ -535,7 +545,7 @@ def test_slash_commands_that_are_messages_are_offered_and_sent_as_their_text(tmp
     mine = isolated_home / "commands"
     mine.mkdir(parents=True)
     (mine / "hello.md").write_text("---\ndescription: say hello\n---\nSay hello to $ARGUMENTS.\n")
-    httpd, hub = serve(tmp_path, srv.url, page)
+    httpd = serve(tmp_path, srv.url, page)
     try:
         page.wait_for("view.commands.some(c => c.name === 'hello')")
         _type(page, "/hell")
@@ -555,7 +565,7 @@ def test_slash_commands_that_are_messages_are_offered_and_sent_as_their_text(tmp
 
 def test_keys_toggle_the_sidebar_list_the_keys_rename_and_return_from_menus(tmp_path, isolated_home, page):
     srv = FakeResponses([[say("hi")]])
-    httpd, hub = serve(tmp_path, srv.url, page)
+    httpd = serve(tmp_path, srv.url, page)
     meta = 4                                                  # ⌘; the page takes Ctrl alike
     try:
         page.set_viewport(1400, 860)
@@ -596,7 +606,7 @@ def test_keys_toggle_the_sidebar_list_the_keys_rename_and_return_from_menus(tmp_
 
 def test_the_conversation_is_not_read_out_word_by_word_and_every_button_has_a_name(tmp_path, isolated_home, page):
     srv = FakeResponses([[call("bash", 1, command="echo hi")], [say("All done.")]])
-    httpd, hub = serve(tmp_path, srv.url, page)
+    httpd = serve(tmp_path, srv.url, page)
     try:
         page.eval("view.images.push({name: 'a.png', data: '', url: 'data:,'}); drawThumbs()")
         send(page, "do it")
@@ -614,18 +624,13 @@ def test_the_conversation_is_not_read_out_word_by_word_and_every_button_has_a_na
         stop(httpd, srv)
 
 
-def test_the_model_chip_opens_one_panel_at_once_with_the_models_and_the_effort(tmp_path, page, monkeypatch):
+def test_the_model_chip_opens_one_panel_at_once_with_the_models_and_the_effort(tmp_path, page, lists):
     # A gateway's model list takes seconds. The page asks for it when it opens and the server keeps it, so the
     # chip shows the models at once: a search, the list (the current one marked), a name it does not list, the effort.
-    fetched = []
-
-    def slow(cfg):
-        fetched.append(1)
-        time.sleep(1.5)
-        return ["claude-haiku", "gpt-luna", "gpt-sol"]
-    monkeypatch.setattr("freehand.ui._fetch_models", slow)
-    srv = FakeResponses([[say("on luna")]])
-    httpd, hub = serve(tmp_path, srv.url, page)
+    lists.answers["chip"] = ["claude-haiku", "gpt-luna", "gpt-sol"]
+    threading.Timer(1.5, lists.gate("chip").set).start()
+    home_files.save_setting("auth", "none")
+    httpd = serve(tmp_path, lists.base("chip"), page)
     # each row says the model's name as people say it; the service's own spelling is its tooltip
     names = "[...document.querySelectorAll('.pop.models .model-list button')].map(b => b.title)"
     try:
@@ -649,21 +654,17 @@ def test_the_model_chip_opens_one_panel_at_once_with_the_models_and_the_effort(t
         e2e._press(page, "Escape", 27)
         page.wait_for("!document.querySelector('.pop')")
         assert page.eval("$('model').title").startswith("gpt-sol")              # Esc picked nothing
-        assert len(fetched) == 1                                                # the server kept the list
+        assert lists.count("chip") == 1
         assert not page.exceptions, f"JS exceptions: {page.exceptions}"
     finally:
-        stop(httpd, srv)
+        stop(httpd)
 
 
-def test_before_the_list_comes_the_panel_says_so_and_fills_in(tmp_path, page, monkeypatch):
-    gate = threading.Event()
-
-    def held(cfg):
-        gate.wait(10)
-        return ["only-one"]
-    monkeypatch.setattr("freehand.ui._fetch_models", held)
-    srv = FakeResponses([])
-    httpd, hub = serve(tmp_path, srv.url, page)
+def test_before_the_list_comes_the_panel_says_so_and_fills_in(tmp_path, page, lists):
+    lists.answers["held"] = ["only-one"]
+    gate = lists.gate("held")
+    home_files.save_setting("auth", "none")
+    httpd = serve(tmp_path, lists.base("held"), page)
     try:
         page.eval("$('model').click()")
         page.wait_for("document.querySelector('.pop.models .empty')?.textContent === 'Loading models…'")
@@ -671,7 +672,7 @@ def test_before_the_list_comes_the_panel_says_so_and_fills_in(tmp_path, page, mo
         page.wait_for("document.querySelector('.pop.models .model-list button')?.title === 'only-one'")
     finally:
         gate.set()
-        stop(httpd, srv)
+        stop(httpd)
 
 
 def test_a_message_sent_while_a_chosen_project_loads_goes_there_and_its_conversation_stays_open(
@@ -682,8 +683,8 @@ def test_a_message_sent_while_a_chosen_project_loads_goes_there_and_its_conversa
     first, other = tmp_path / "first", tmp_path / "other"
     first.mkdir()
     other.mkdir()
-    httpd, hub = serve(first, srv.url, page)
-    session.set_trust(other, True)
+    httpd = serve(first, srv.url, page)
+    home_files.set_trust(other, True)
     try:
         page.eval("window.realApi = api; window.api = (path, body) => path.startsWith('/api/state?') "
                   "? new Promise((ok) => setTimeout(() => ok(realApi(path, body)), 700)) : realApi(path, body)")
@@ -691,8 +692,8 @@ def test_a_message_sent_while_a_chosen_project_loads_goes_there_and_its_conversa
         page.eval("setInput('hello there')")
         _press(page, "Enter", 13)
         page.wait_for(f"{IDLE} && Boolean(view.session) && document.body.innerText.includes('done there')", timeout=20)
-        made = session.info(session.sessions_dir() / page.eval("view.session"))
-        assert os.path.realpath(session.project_path(made)) == os.path.realpath(other)
+        made = json.loads((session_dir(page.eval("view.session")) / "session.json").read_text(encoding="utf-8"))
+        assert os.path.realpath(made["project"]) == os.path.realpath(other)
         assert os.path.realpath(page.eval("view.cwd")) == os.path.realpath(other)
         assert page.eval("document.querySelector('#log .you').textContent").startswith("hello there")
         assert page.eval("input.value") == ""
@@ -701,8 +702,7 @@ def test_a_message_sent_while_a_chosen_project_loads_goes_there_and_its_conversa
         stop(httpd, srv)
 
 
-def test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered(tmp_path, isolated_home, page,
-                                                                      request):
+def test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered(tmp_path, isolated_home, page):
     entered, release = threading.Event(), threading.Event()
 
     def held(body):
@@ -711,7 +711,7 @@ def test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered(tmp_path, 
         return [call("bash", 1, command="echo hi")]
 
     srv = FakeResponses([held, [say("Saw the screenshot.")]])
-    httpd, hub = serve(tmp_path, srv.url, page, request=request)
+    httpd = serve(tmp_path, srv.url, page)
     try:
         send(page, "start")
         assert entered.wait(10)
@@ -740,10 +740,9 @@ def test_an_image_queued_mid_turn_is_withdrawn_restored_and_delivered(tmp_path, 
         stop(httpd, srv)
 
 
-def test_stopping_returns_a_queued_image_to_the_composer(tmp_path, isolated_home, page,
-                                                         request):
+def test_stopping_returns_a_queued_image_to_the_composer(tmp_path, isolated_home, page):
     srv = FakeResponses([[call("bash", 1, command="echo begun; sleep 30")]])
-    httpd, hub = serve(tmp_path, srv.url, page, request=request)
+    httpd = serve(tmp_path, srv.url, page)
     try:
         send(page, "wait")
         page.wait_for("Boolean(document.querySelector('[data-kind=tool].running'))")
@@ -762,15 +761,14 @@ def test_stopping_returns_a_queued_image_to_the_composer(tmp_path, isolated_home
         stop(httpd, srv)
 
 
-def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, monkeypatch):
+def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, lists):
     # Levels come from the catalog for this service: three, on/off, none at all, or (unknown) every level but off.
     # A model that does not take the effort set gets the nearest one it does, and the page says so.
-    srv = FakeResponses([])
-    host = urllib.parse.urlparse(srv.url).hostname
-    monkeypatch.setattr("freehand.modelmetadata.bundled_efforts",
-                        lambda: {host: {"gpt-sol": "low high max", "gpt-luna": "none high", "gpt-fixed": ""}})
-    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: ["gpt-sol", "gpt-luna", "gpt-fixed", "gpt-other"])
-    httpd, hub = serve(tmp_path, srv.url, page)
+    home_files.write_json(home_files.home() / "models.json", {"efforts": {
+        "127.0.0.1": {"gpt-sol": "low high max", "gpt-luna": "none high", "gpt-fixed": ""}}})
+    lists.answers["efforts"] = ["gpt-sol", "gpt-luna", "gpt-fixed", "gpt-other"]
+    home_files.save_setting("auth", "none")
+    httpd = serve(tmp_path, lists.base("efforts"), page)
     seg = "[...document.querySelectorAll('.pop.models .seg button')].map(b => b.textContent)"
 
     def pick(model):
@@ -806,4 +804,4 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
         assert offered("gpt-other")[0] == ["Low", "Medium", "High", "Extra high", "Max"]
         assert not page.exceptions, f"JS exceptions: {page.exceptions}"
     finally:
-        stop(httpd, srv)
+        stop(httpd)

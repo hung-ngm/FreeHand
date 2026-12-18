@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 
-from freehand import control, session
 import test_web_timeline as timeline
 
 page = timeline.page
@@ -104,18 +103,3 @@ def test_terminal_failure_discards_unaccepted_streamed_blocks(page):
         assert "Unaccepted" not in page.eval("log.textContent")
         assert "The provider rejected the response." in page.eval("log.querySelector('.receipt').textContent")
 
-
-def test_controller_snapshot_keeps_retry_until_progress_or_turn_end(tmp_path):
-    c = control.Controller(session.create(tmp_path, interactive=True), tmp_path)
-    try:
-        c.busy = True
-        data = {"attempt": 2, "max_retries": 5, "retry_at": 2000, "reason": "cut", "detail": "explanation"}
-        c.observe("retry", data)
-        assert c.state()["retry"]["detail"] == "explanation"
-        c.observe("stream", {"event": "response.created", "data": {}})
-        assert c.state()["retry"] is None and c.buffer[-1]["type"] == "retry_end"
-        c.observe("retry", data)
-        c.emit({"type": "turn_end", "status": "error"})
-        assert c.state()["retry"] is None
-    finally:
-        c.closed = True
